@@ -2096,7 +2096,7 @@ typedef struct { const char* bytes; size_t length; } KuHttpPart;
 typedef struct {
   KuStruct___ku_http_response response;
   size_t charge;
-  uint8_t* header_storage; size_t header_capacity;
+  uint8_t* header_storage;
   /* Status is normalized to 100..599 before formatting. The longest private
      reason is 31 bytes, so the complete status line including NUL needs 47. */
   char first[64]; char last[128];
@@ -2326,7 +2326,10 @@ static void ku_http_connection_close(KuHttpConnection* connection) {
   free(connection->carry); connection->carry = NULL;
   ku_http_buffer_refund(connection->budget, connection->carry_length); connection->carry_length = 0;
   ku_http_input_drop(&connection->input);
-  free(connection->output.header_storage); connection->output.header_storage=NULL;
+  if (connection->output.header_storage) {
+    free(connection->output.header_storage);
+    connection->output.header_storage=NULL;
+  }
   ku_drop_struct___ku_http_response(&connection->output.response);
   ku_http_buffer_refund(connection->budget, connection->output.charge); connection->output.charge = 0;
   if (connection->job) ku_http_queue_cancel_job(connection->job);
@@ -2405,7 +2408,7 @@ static void ku_http_connection_response(KuHttpConnection* connection, KuHttpServ
   free(connection->header); connection->header = NULL;
   ku_http_buffer_refund(connection->budget, connection->capacity); connection->capacity = 0;
   ku_http_input_drop(&connection->input);
-  free(connection->output.header_storage); connection->output.header_storage=NULL;
+  if (connection->output.header_storage) free(connection->output.header_storage);
   ku_drop_struct___ku_http_response(&connection->output.response);
   ku_http_buffer_refund(connection->budget, connection->output.charge); connection->output.charge = 0;
   memset(&connection->output, 0, sizeof(connection->output));
@@ -2420,13 +2423,17 @@ static void ku_http_connection_response(KuHttpConnection* connection, KuHttpServ
   }
   if (!admitted) response_charge = ku_http_buffer_admit_response(connection->budget, &response, &connection->failure);
   const char* header_bytes=NULL;size_t header_length=0;
-  int header_status=__ku_http_wire_headers(response.headers,connection->budget,&connection->output.header_storage,&connection->output.header_capacity,&header_bytes,&header_length);
-  if(header_status!=1) {
-    ku_drop_struct___ku_http_response(&response);ku_http_buffer_refund(connection->budget,response_charge);response_charge=0;
-    response=ku_http_status_response(header_status<0?500:503,header_status<0?"Internal Server Error":"Service Unavailable");
-    connection->failure.reason=header_status<0?KU_HTTP_ERROR_INVALID_RESPONSE:KU_HTTP_ERROR_PROJECTION;connection->failure.stage=4;
+  if (response.headers) {
+    size_t header_capacity=0;
+    int header_status=__ku_http_wire_headers(response.headers,connection->budget,&connection->output.header_storage,&header_capacity,&header_bytes,&header_length);
+    if(header_status!=1) {
+      ku_drop_struct___ku_http_response(&response);ku_http_buffer_refund(connection->budget,response_charge);response_charge=0;
+      response=ku_http_status_response(header_status<0?500:503,header_status<0?"Internal Server Error":"Service Unavailable");
+      connection->failure.reason=header_status<0?KU_HTTP_ERROR_INVALID_RESPONSE:KU_HTTP_ERROR_PROJECTION;connection->failure.stage=4;
+    }
+    response_charge+=header_capacity;
   }
-  connection->output.charge = response_charge+connection->output.header_capacity;
+  connection->output.charge = response_charge;
   connection->keep_alive = connection->keep_alive && response.status >= 200 && response.status < 400;
   KuHttpOutput* output = &connection->output;
   output->response = response;
@@ -2499,7 +2506,7 @@ static void ku_http_connection_next_request(KuHttpConnection* connection, KuHttp
   }
   if (connection->job) { ku_http_job_release(connection->job); connection->job = NULL; }
   ku_http_request_lease_release(connection);
-  free(connection->output.header_storage); connection->output.header_storage=NULL;
+  if (connection->output.header_storage) free(connection->output.header_storage);
   ku_drop_struct___ku_http_response(&connection->output.response);
   ku_http_buffer_refund(connection->budget, connection->output.charge); connection->output.charge = 0;
   memset(&connection->output, 0, sizeof(connection->output));

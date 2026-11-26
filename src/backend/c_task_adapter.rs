@@ -350,7 +350,7 @@ fn result_aliases(
             .map(|name| format!("ku_task_adapter_string_buffer(({place}).{name})"))
             .collect::<Vec<_>>()
             .join(",");
-        return Ok(format!("  {{ KuObject* maps[1]={{({place}).headers}}; KuTaskAdapterBufferV1 strings[3]={{{leaves}}}; size_t ignored=0; uint32_t alias_checked=ku_task_adapter_http_ranges(instance->ticket.driver,maps,1u,strings,3u,NULL,0,NULL,0,{extra},{extra_count}u,1,&ignored); if(alias_checked!=KU_TASK_DRIVER_OK)return KU_TASK_CONTROL_INVALID_ARGUMENT; }}\n")+&active_strings(ty,place,body));
+        return Ok(format!("  if (({place}).headers) {{ KuObject* maps[1]={{({place}).headers}}; KuTaskAdapterBufferV1 strings[3]={{{leaves}}}; size_t ignored=0; uint32_t alias_checked=ku_task_adapter_http_ranges(instance->ticket.driver,maps,1u,strings,3u,NULL,0,NULL,0,{extra},{extra_count}u,1,&ignored); if(alias_checked!=KU_TASK_DRIVER_OK)return KU_TASK_CONTROL_INVALID_ARGUMENT; }}\n")+&active_strings(ty,place,body));
     }
     if let IrType::Result(inner) = ty {
         if crate::ir::task::http_response_type(inner) {
@@ -1321,7 +1321,14 @@ static int ku_task_adapter_range_compare(const void* left,const void* right) {
   return a<b ? -1 : a>b ? 1 : 0;
 }
 static uint32_t ku_task_adapter_ranges_disjoint(KuTaskAdapterBufferV1* ranges,size_t count) {
-  if (count>1u) qsort(ranges,count,sizeof(*ranges),ku_task_adapter_range_compare);
+  if (count==2u) {
+    /* A single key/value entry needs only one comparison before the usual check. */
+    if (ku_task_adapter_range_compare(&ranges[0],&ranges[1])>0) {
+      KuTaskAdapterBufferV1 first=ranges[0];
+      ranges[0]=ranges[1];
+      ranges[1]=first;
+    }
+  } else if (count>2u) qsort(ranges,count,sizeof(*ranges),ku_task_adapter_range_compare);
   uintptr_t all_end=0,owned_end=0;
   for (size_t i=0;i<count;i++) {
     KuTaskAdapterBufferV1 range=ranges[i];
