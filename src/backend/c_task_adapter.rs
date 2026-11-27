@@ -79,10 +79,30 @@ pub(super) fn emit_adapters_with_layouts(
     }) {
         out.push_str(FINALLY_CLOCK);
     }
+    // Share only identical Result<HttpResponse> checks. Each adapter keeps its
+    // own type/identity, external-storage checks, charge transfer and move.
+    let mut responses = tasks.functions.iter().filter(|f| {
+        matches!(&f.result, IrType::Result(inner) if crate::ir::task::http_response_type(inner))
+    });
+    let shared_http = if let (Some(first), Some(_)) = (responses.next(), responses.next()) {
+        let (request, payload) = take_alias_checks(
+            layouts,
+            &first.result,
+            "(*payload)",
+            "driver",
+            "instance_bytes",
+        )?;
+        let result = c_type(&first.result)?;
+        out.push_str(&format!("static uint32_t ku_task_http_guards_request(KuTaskDriverV1* driver,void* instance,size_t instance_bytes,{result}* payload,KuTaskAdapterTakeRequestV1* request) {{\n{request}return KU_TASK_CONTROL_OK;\n}}\n"));
+        out.push_str(&format!("static uint32_t ku_task_http_guards_payload(KuTaskDriverV1* driver,void* instance,size_t instance_bytes,{result}* payload,KuTaskAdapterTakeRequestV1* request,KuTaskAdapterOutcomeV1* outcome) {{\n{payload}return KU_TASK_CONTROL_OK;\n}}\n"));
+        true
+    } else {
+        false
+    };
     let kinds = host::OutcomeKinds::new(tasks);
     for function in &tasks.functions {
         out.check()?;
-        emit_function(out, function, layouts, &kinds)?;
+        emit_function(out, function, layouts, &kinds, shared_http)?;
     }
     emit_value_dispatch(out, tasks, &kinds)?;
     out.check()
@@ -337,6 +357,7 @@ fn result_aliases(
     layouts: &IrLayoutTable,
     ty: &IrType,
     place: &str,
+    driver: &str,
     extra: &str,
     extra_count: usize,
     body: &impl Fn(&str) -> String,
@@ -350,7 +371,7 @@ fn result_aliases(
             .map(|name| format!("ku_task_adapter_string_buffer(({place}).{name})"))
             .collect::<Vec<_>>()
             .join(",");
-        return Ok(format!("  if (({place}).headers) {{ KuObject* maps[1]={{({place}).headers}}; KuTaskAdapterBufferV1 strings[3]={{{leaves}}}; size_t ignored=0; uint32_t alias_checked=ku_task_adapter_http_ranges(instance->ticket.driver,maps,1u,strings,3u,NULL,0,NULL,0,{extra},{extra_count}u,1,&ignored); if(alias_checked!=KU_TASK_DRIVER_OK)return KU_TASK_CONTROL_INVALID_ARGUMENT; }}\n")+&active_strings(ty,place,body));
+        return Ok(format!("  if (({place}).headers) {{ KuObject* maps[1]={{({place}).headers}}; KuTaskAdapterBufferV1 strings[3]={{{leaves}}}; size_t ignored=0; uint32_t alias_checked=ku_task_adapter_http_ranges({driver},maps,1u,strings,3u,NULL,0,NULL,0,{extra},{extra_count}u,1,&ignored); if(alias_checked!=KU_TASK_DRIVER_OK)return KU_TASK_CONTROL_INVALID_ARGUMENT; }}\n")+&active_strings(ty,place,body));
     }
     if let IrType::Result(inner) = ty {
         if crate::ir::task::http_response_type(inner) {
@@ -358,6 +379,7 @@ fn result_aliases(
                 layouts,
                 inner,
                 &format!("({place}).value"),
+                driver,
                 extra,
                 extra_count,
                 body,
@@ -377,7 +399,7 @@ fn result_aliases(
                 .map(|field| body(&format!("({place}).error.{field}")))
                 .collect::<String>();
             return Ok(format!(
-                "  if (({place}).ok) {{\n    uint32_t alias_checked=ku_task_adapter_array_excludes(instance->ticket.driver,({place}).value.data,({place}).value.len,({place}).value.capacity,sizeof({c_element}),KU_TASK_FRAME_ALIGNOF({c_element}),{strings},{extra},{extra_count}u);\n    if (alias_checked!=KU_TASK_DRIVER_OK) return KU_TASK_CONTROL_INVALID_ARGUMENT;\n  }} else {{\n{error_checks}  }}\n",
+                "  if (({place}).ok) {{\n    uint32_t alias_checked=ku_task_adapter_array_excludes({driver},({place}).value.data,({place}).value.len,({place}).value.capacity,sizeof({c_element}),KU_TASK_FRAME_ALIGNOF({c_element}),{strings},{extra},{extra_count}u);\n    if (alias_checked!=KU_TASK_DRIVER_OK) return KU_TASK_CONTROL_INVALID_ARGUMENT;\n  }} else {{\n{error_checks}  }}\n",
                 strings = usize::from(element.as_ref() == &IrType::Str)
             ));
         }
@@ -386,6 +408,36 @@ fn result_aliases(
         }
     }
     Ok(active_strings(ty, place, body))
+}
+
+// The request's deep aliases must be excluded before reading its parent or
+// outcome. Keep these two stages separate even when the guards are shared.
+fn take_alias_checks(
+    layouts: &IrLayoutTable,
+    ty: &IrType,
+    place: &str,
+    driver: &str,
+    instance_bytes: &str,
+) -> KuResult<(String, String)> {
+    let payload_aliases = result_aliases(layouts, ty, place, driver,
+        &"(KuTaskAdapterBufferV1[]){{instance,INSTANCE_BYTES,0},{request,sizeof(*request),0},{outcome,sizeof(*outcome),0},{request->parent,request->parent ? sizeof(*request->parent) : 0,0}}".replace("INSTANCE_BYTES",instance_bytes), 4, &|place| {
+        format!(
+            "  if (ku_task_adapter_string_overlaps({place}, outcome, sizeof(*outcome)) || ku_task_adapter_string_overlaps({place}, request, sizeof(*request)) || (request->parent && ku_task_adapter_string_overlaps({place},request->parent,sizeof(*request->parent)))) return KU_TASK_CONTROL_INVALID_ARGUMENT;\n"
+        )
+    })?;
+    let request_aliases = result_aliases(
+        layouts,
+        ty,
+        place,
+        driver,
+        &"(KuTaskAdapterBufferV1[]){{instance,INSTANCE_BYTES,0},{request,sizeof(*request),0}}"
+            .replace("INSTANCE_BYTES", instance_bytes),
+        2,
+        &|place| {
+            format!("  if (ku_task_adapter_string_overlaps({place},request,sizeof(*request))) return KU_TASK_CONTROL_INVALID_ARGUMENT;\n")
+        },
+    )?;
+    Ok((request_aliases, payload_aliases))
 }
 
 pub(super) fn parameter_c_type(ty: &TaskSlotType) -> KuResult<String> {
@@ -784,6 +836,7 @@ fn emit_function(
     function: &TaskFunction,
     layouts: &IrLayoutTable,
     kinds: &host::OutcomeKinds<'_>,
+    shared_http: bool,
 ) -> KuResult<()> {
     let IrType::Result(inner) = &function.result else {
         return Err(unsupported(
@@ -1058,22 +1111,20 @@ fn emit_function(
         hosted_ticket_aliases.push_str(&format!("  checked=ku_task_{id}_inputs(NULL,{extra},5u,1{arguments},NULL); if (checked!=KU_TASK_DRIVER_OK) return checked;\n"));
         hosted_runtime_inputs=format!("  checked=ku_task_{id}_inputs(driver,{extra},5u,1{arguments},&charge); if (checked!=KU_TASK_DRIVER_OK) return checked;\n");
     }
-    let payload_aliases = result_aliases(layouts, &function.result, "instance->payload",
-        "(KuTaskAdapterBufferV1[]){{instance,sizeof(*instance),0},{request,sizeof(*request),0},{outcome,sizeof(*outcome),0},{request->parent,request->parent ? sizeof(*request->parent) : 0,0}}", 4, &|place| {
-        format!(
-            "  if (ku_task_adapter_string_overlaps({place}, outcome, sizeof(*outcome)) || ku_task_adapter_string_overlaps({place}, request, sizeof(*request)) || (request->parent && ku_task_adapter_string_overlaps({place},request->parent,sizeof(*request->parent)))) return KU_TASK_CONTROL_INVALID_ARGUMENT;\n"
-        )
-    })?;
-    let request_aliases = result_aliases(
-        layouts,
-        &function.result,
-        "instance->payload",
-        "(KuTaskAdapterBufferV1[]){{instance,sizeof(*instance),0},{request,sizeof(*request),0}}",
-        2,
-        &|place| {
-            format!("  if (ku_task_adapter_string_overlaps({place},request,sizeof(*request))) return KU_TASK_CONTROL_INVALID_ARGUMENT;\n")
-        },
-    )?;
+    let (request_aliases, payload_aliases) = if shared_http
+        && crate::ir::task::http_response_type(inner)
+    {
+        ("  if(ku_task_http_guards_request(instance->ticket.driver,instance,sizeof(*instance),&instance->payload,request)!=KU_TASK_CONTROL_OK) return KU_TASK_CONTROL_INVALID_ARGUMENT;\n".to_owned(),
+             "  if(ku_task_http_guards_payload(instance->ticket.driver,instance,sizeof(*instance),&instance->payload,request,outcome)!=KU_TASK_CONTROL_OK) return KU_TASK_CONTROL_INVALID_ARGUMENT;\n".to_owned())
+    } else {
+        take_alias_checks(
+            layouts,
+            &function.result,
+            "instance->payload",
+            "instance->ticket.driver",
+            "sizeof(*instance)",
+        )?
+    };
     let payload_charge = charge_with_layouts(
         layouts,
         &function.result,

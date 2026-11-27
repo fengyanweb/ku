@@ -609,6 +609,12 @@ fn native_task_http_headers_guard_validates_owners_aliases_and_active_results() 
         ],
     });
     let c = c::generate_task_frame_c_source(&sync, &tasks).unwrap();
+    // Three different frame layouts share one pair of staged deep checks.
+    // The real driver/ownership fault cases below exercise their call sites.
+    for stage in ["request", "payload"] {
+        let symbol = format!("static uint32_t ku_task_http_guards_{stage}(");
+        assert_eq!(c.matches(&symbol).count(), 1);
+    }
     let hook = allocation::ALLOCATION_HOOK.replacen(
         "  ku_perf_calls++;",
         "  if(ku_perf_calls++ == ku_test_fail_at)return NULL;",
@@ -681,6 +687,21 @@ int main(void) {
   if(ku_task_1_inputs(NULL,NULL,0,1,&wrapped,&bytes)!=KU_TASK_DRIVER_OK || bytes!=expected)return 91;
   KuTaskAdapterOutcomeV1 outcome={0};outcome.value.http_response.value.headers=input.headers;
   if(ku_task_outcome_empty(&outcome,8u))return 92;
+  /* An untrusted take request can point directly into a returned header
+   * allocation. The first stage may not read such a request, and the second
+   * must reject an alias with the outcome or parent before any move. */
+  char frame_marker[16]={0}; KuTaskAdapterTakeRequestV1 receipt={0};
+  KuTaskAdapterOutcomeV1 clean_out={0}; receipt.outcome=&clean_out;
+  if(ku_task_http_guards_request(NULL,frame_marker,sizeof(frame_marker),&wrapped,(KuTaskAdapterTakeRequestV1*)input.headers->entries)!=KU_TASK_CONTROL_INVALID_ARGUMENT)return 151;
+  if(ku_task_http_guards_request(NULL,frame_marker,sizeof(frame_marker),&wrapped,&receipt)!=KU_TASK_CONTROL_OK)return 152;
+  if(ku_task_http_guards_payload(NULL,frame_marker,sizeof(frame_marker),&wrapped,&receipt,(KuTaskAdapterOutcomeV1*)input.headers->entries)!=KU_TASK_CONTROL_INVALID_ARGUMENT)return 153;
+  receipt.parent=(KuTaskDriverTicketV1*)input.headers;
+  if(ku_task_http_guards_payload(NULL,frame_marker,sizeof(frame_marker),&wrapped,&receipt,&clean_out)!=KU_TASK_CONTROL_INVALID_ARGUMENT)return 154;
+  receipt.parent=NULL;
+  if(ku_task_http_guards_payload(NULL,frame_marker,sizeof(frame_marker),&wrapped,&receipt,&clean_out)!=KU_TASK_CONTROL_OK)return 155;
+  wrapped=(KuResult_struct___ku_http_response){0};wrapped.value.headers=(KuObject*)(uintptr_t)1;
+  wrapped.error.domain=ku_string_static((const uint8_t*)&receipt,1);
+  if(ku_task_http_guards_request(NULL,frame_marker,sizeof(frame_marker),&wrapped,&receipt)!=KU_TASK_CONTROL_INVALID_ARGUMENT)return 156;
   ku_drop_struct___ku_http_response(&input);
   KuStruct___ku_http_response boundary={0};boundary.headers=ku_object_new(65536u);
   for(size_t i=0;i<49151u;i++) {
