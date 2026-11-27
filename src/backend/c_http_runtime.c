@@ -2400,7 +2400,14 @@ static int __ku_http_wire_managed(KuString name) {
 }
 /* 1 success, 0 quota/allocation failure, -1 invalid response. One owned block
  * holds temporary sort pointers and final bytes; the old NULL path allocates 0. */
-static int __ku_http_wire_headers(KuObject* map,KuHttpBufferBudget* budget,uint8_t** storage,size_t* capacity,const char** bytes,size_t* length) {
+/* Keep custom header validation and serialization out of the ordinary response's stack frame. */
+static
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, cold))
+#endif
+int __ku_http_wire_headers(KuObject* map,KuHttpBufferBudget* budget,uint8_t** storage,size_t* capacity,const char** bytes,size_t* length) {
   *storage=NULL;*capacity=0;*bytes=NULL;*length=0;if(!map)return 1;
   size_t count=0,wire=0;
   for(size_t i=0;i<map->cap;i++)if(map->entries[i].used&&map->entries[i].value.tag==KU_STR) {
