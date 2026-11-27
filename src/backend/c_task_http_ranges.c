@@ -1,7 +1,17 @@
+/* Specialize the common single-backing-map shape using the identical
+ * validation core. Inline it at these two call sites so zero-length
+ * descriptor sets never turn back into runtime loops. */
+#if defined(_MSC_VER)
+#define KU_TASK_HTTP_INLINE static __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define KU_TASK_HTTP_INLINE static inline __attribute__((always_inline))
+#else
+#define KU_TASK_HTTP_INLINE static inline
+#endif
 /* Private, bounded HTTP aggregate validation. Only string-valued maps are
  * accepted. Caller-owned raw pointers retain the adapter's readable-extent
  * precondition; known headers/runtime/owned allocations may never alias. */
-static uint32_t ku_task_adapter_http_range_excludes(KuTaskAdapterBufferV1 value,
+KU_TASK_HTTP_INLINE uint32_t ku_task_adapter_http_range_excludes(KuTaskAdapterBufferV1 value,
     const KuTaskAdapterBufferV1* base,size_t base_count,
     KuObject* const* objects,size_t object_count,size_t entry_count,
     const KuTaskAdapterBufferV1* headers,size_t header_count,
@@ -19,7 +29,7 @@ static uint32_t ku_task_adapter_http_range_excludes(KuTaskAdapterBufferV1 value,
   }
   return KU_TASK_DRIVER_OK;
 }
-static uint32_t ku_task_adapter_http_ranges(KuTaskDriverV1* driver,
+KU_TASK_HTTP_INLINE uint32_t ku_task_adapter_http_ranges_impl(KuTaskDriverV1* driver,
     KuObject* const* objects,size_t object_count,
     const KuTaskAdapterBufferV1* base,size_t base_count,
     const KuTaskAdapterStringVectorV1* vectors,size_t vector_count,
@@ -78,4 +88,17 @@ static uint32_t ku_task_adapter_http_ranges(KuTaskDriverV1* driver,
   }
   if(driver && status==KU_TASK_DRIVER_OK)status=at==count?ku_task_adapter_ranges_disjoint(leaves,count):KU_TASK_DRIVER_INVALID_ARGUMENT;
   return scratch_bytes?ku_task_adapter_scratch_free(driver,leaves,scratch_bytes,status):status;
+}
+
+#undef KU_TASK_HTTP_INLINE
+static uint32_t ku_task_adapter_http_ranges(KuTaskDriverV1* driver,
+    KuObject* const* objects,size_t object_count,
+    const KuTaskAdapterBufferV1* base,size_t base_count,
+    const KuTaskAdapterStringVectorV1* vectors,size_t vector_count,
+    const KuTaskAdapterBufferV1* headers,size_t header_count,
+    const KuTaskAdapterBufferV1* extra,size_t extra_count,int read_leaves,size_t* total) {
+  if(object_count==1u && base_count==0u && vector_count==0u) {
+    return ku_task_adapter_http_ranges_impl(driver,objects,1u,NULL,0u,NULL,0u,headers,header_count,extra,extra_count,read_leaves,total);
+  }
+  return ku_task_adapter_http_ranges_impl(driver,objects,object_count,base,base_count,vectors,vector_count,headers,header_count,extra,extra_count,read_leaves,total);
 }
