@@ -1058,6 +1058,15 @@ fn generate_c_source_with_frames_attempt(
         out.push_str(include_str!("c_runtime_config.c"));
     }
     if program_uses_http_server(program) {
+        // Only native route registrations with a structural or checked Value
+        // return ABI can reach the corresponding worker dispatch.
+        if program_has_intrinsic(program, |name, _| {
+            name.strip_prefix("__ku_http_route:")
+                .and_then(|route| route.rsplit(':').next())
+                .is_some_and(|abi| matches!(abi, "3" | "4" | "5" | "6"))
+        }) {
+            out.push_str("#define KU_HTTP_DYNAMIC_ROUTE_RESPONSE 1\n");
+        }
         if let Some((tasks, _, None)) = frames {
             out.push_str("#define KU_HTTP_HAS_TASK_RUNTIME 1\n");
             if task::uses_blocking_net(tasks) {

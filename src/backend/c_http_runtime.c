@@ -828,6 +828,7 @@ static KuStruct___ku_http_response ku_http_response_from_result(KuResult_struct_
   ku_error_drop(&r.error);
   return v;
 }
+#if defined(KU_HTTP_DYNAMIC_ROUTE_RESPONSE)
 /* Object-returning handlers retain their original callable ABI and ownership.
  * Adapt only after their one invocation, before the owner's ordinary finish
  * poll, response admission and output handoff. No environment is replaced. */
@@ -847,6 +848,7 @@ static KuStruct___ku_http_response __ku_http_response_from_value_result(KuResult
   failure.error=ku_error_move(&result.error);
   return ku_http_response_from_result(failure);
 }
+#endif
 static int ku_http_field_value_safe(const uint8_t* ptr, size_t len) {
   for (size_t i = 0; i < len; i++) {
     uint8_t c = ptr[i];
@@ -1430,14 +1432,17 @@ static KuStruct___ku_http_response ku_http_execute_request(KuHttpServer* server,
         ku_http_job_begin(job,(unsigned long long)server->handler_timeout_ms);
         if(route->returns_result==0) resp=route->view.response(route->env,&req);
         else if(route->returns_result==1) resp=ku_http_response_from_result(route->view.result(route->env,&req));
+#if defined(KU_HTTP_DYNAMIC_ROUTE_RESPONSE)
         else if(route->returns_result==3) resp=__ku_http_response_from_object_owned(route->view.object(route->env,&req));
         else if(route->returns_result==4) resp=__ku_http_response_from_object_result(route->view.object_result(route->env,&req));
         else if(route->returns_result==5) resp=__ku_http_response_from_value_owned(route->view.value(route->env,&req));
         else resp=__ku_http_response_from_value_result(route->view.value_result(route->env,&req));
+#endif
         /* The callback only borrowed this one projection. Its owner remains on
          * this worker through return, including every failure/deadline edge. */
         ku_drop_struct___ku_http_request(&req);
         handler_timed_out=__ku_sync_finish_request(&handler_signal);
+#if defined(KU_HTTP_DYNAMIC_ROUTE_RESPONSE)
       } else if(route->returns_result==5 || route->returns_result==6) {
         ku_http_job_begin(job,(unsigned long long)server->handler_timeout_ms);
         resp=route->returns_result==6
@@ -1450,6 +1455,7 @@ static KuStruct___ku_http_response ku_http_execute_request(KuHttpServer* server,
           ? __ku_http_response_from_object_result(((KuResult_struct___ku_object(*)(void*,KuStruct___ku_http_request))route->invoke)(route->env,req))
           : __ku_http_response_from_object_owned(((KuObject*(*)(void*,KuStruct___ku_http_request))route->invoke)(route->env,req));
         handler_timed_out=__ku_sync_finish_request(&handler_signal);
+#endif
       } else if (route->returns_result) {
         ku_http_job_begin(job, (unsigned long long)server->handler_timeout_ms);
         KuResult_struct___ku_http_response rr = ((KuResult_struct___ku_http_response(*)(void*, KuStruct___ku_http_request))route->invoke)(route->env, req);
@@ -1462,6 +1468,7 @@ static KuStruct___ku_http_response ku_http_execute_request(KuHttpServer* server,
         handler_timed_out = __ku_sync_finish_request(&handler_signal);
       }
     } else {
+#if defined(KU_HTTP_DYNAMIC_ROUTE_RESPONSE)
       if(route->returns_result==5 || route->returns_result==6) {
         ku_http_job_begin(job,(unsigned long long)server->handler_timeout_ms);
         resp=route->returns_result==6
@@ -1474,7 +1481,9 @@ static KuStruct___ku_http_response ku_http_execute_request(KuHttpServer* server,
           ? __ku_http_response_from_object_result(((KuResult_struct___ku_object(*)(void*))route->invoke)(route->env))
           : __ku_http_response_from_object_owned(((KuObject*(*)(void*))route->invoke)(route->env));
         handler_timed_out=__ku_sync_finish_request(&handler_signal);
-      } else if (route->returns_result) {
+      } else
+#endif
+      if (route->returns_result) {
         ku_http_job_begin(job, (unsigned long long)server->handler_timeout_ms);
         KuResult_struct___ku_http_response rr = ((KuResult_struct___ku_http_response(*)(void*))route->invoke)(route->env);
         handler_timed_out = __ku_sync_finish_request(&handler_signal);

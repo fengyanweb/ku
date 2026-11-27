@@ -53,8 +53,16 @@ fn main() { app=http.server(); app.get("/dynamic",Dynamic); app.get("/",Reply) }
     );
     assert!(c.contains("ku_http_server_add_view_route("));
     assert!(c.contains("(KuHttpViewInvoke){.response="));
+    assert!(c.contains("#define KU_HTTP_DYNAMIC_ROUTE_RESPONSE 1"));
     assert!(c.contains("__ku_http_response_from_value_result("));
     assert!(!c.contains("View callbacks are not implemented"));
+    let typed = generated(
+        r#"
+fn Reply(&req:HttpRequest):HttpResponse { return http.text(req.path.clone()) }
+fn main() { app=http.server(); app.get("/",Reply) }
+"#,
+    );
+    assert!(!typed.contains("#define KU_HTTP_DYNAMIC_ROUTE_RESPONSE 1"));
 }
 
 fn run_c(label: &str, source: &str) -> Option<String> {
