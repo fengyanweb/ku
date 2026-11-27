@@ -2614,6 +2614,38 @@ static void ku_http_connection_submit(KuHttpConnection* connection, KuHttpServer
     ku_http_connection_close(connection);
   } else ku_http_count_admitted();
 }
+/* Skip only bytes which cannot end or violate CRLF framing. memcpy keeps the
+ * word load alignment-safe and the remaining/max-header bounds keep it inside
+ * already received bytes. Every CR/LF and the byte at max_header+1 still take
+ * the original scalar checks, including cross-recv CR and 431 precedence. */
+static int ku_http_header_framing(const char* header, size_t scan_from, size_t needed,
+    long long max_header, size_t* header_end) {
+  size_t ordinary_end=needed;
+  if (max_header<0) ordinary_end=0;
+  else if ((unsigned long long)max_header<(unsigned long long)ordinary_end)
+    ordinary_end=(size_t)max_header;
+  for (size_t index=scan_from; index<needed; index++) {
+    if (index<ordinary_end && ordinary_end-index>=sizeof(uint64_t)
+        && (!index || header[index-1]!='\r')) {
+      uint64_t word;
+      memcpy(&word,header+index,sizeof(word));
+      uint64_t cr=word^UINT64_C(0x0d0d0d0d0d0d0d0d);
+      uint64_t lf=word^UINT64_C(0x0a0a0a0a0a0a0a0a);
+      uint64_t marks=(((cr-UINT64_C(0x0101010101010101))&~cr)
+          |((lf-UINT64_C(0x0101010101010101))&~lf))&UINT64_C(0x8080808080808080);
+      if (!marks) { index+=sizeof(word)-1u; continue; }
+    }
+    char byte=header[index];
+    if ((long long)(index+1)>max_header) return 431;
+    if (byte=='\n' && (!index || header[index-1]!='\r')) return 400;
+    if (index && header[index-1]=='\r' && byte!='\n') return 400;
+    if (index>=3 && header[index-3]=='\r' && header[index-2]=='\n'
+        && header[index-1]=='\r' && byte=='\n') {
+      *header_end=index+1u;return 0;
+    }
+  }
+  return 0;
+}
 static void ku_http_connection_read_header(KuHttpConnection* connection, KuHttpServer* server, KuHttpQueue* queue, int workers) {
   if (ku_http_now_ms() >= connection->deadline) { ku_http_connection_status(connection, server, 408); return; }
   if (!ku_http_request_prepare(connection,server)) return;
@@ -2672,24 +2704,20 @@ static void ku_http_connection_read_header(KuHttpConnection* connection, KuHttpS
     connection->deadline = ku_http_deadline_ms((uint32_t)(server->read_header_timeout_ms > 0 ? server->read_header_timeout_ms : 5000));
   }
   long long max_header = server->max_header_bytes > 0 ? server->max_header_bytes : (16 * 1024);
-  for (size_t index = scan_from; index < needed; index++) {
-    const char* header = connection->header;
-    char byte = header[index];
-    /* Preserve the original byte max_header+1 => 431 precedence even when
-       that same byte would also violate a CRLF framing rule. */
-    if ((long long)(index + 1) > max_header) { ku_http_connection_status(connection, server, 431); return; }
-    if (byte == '\n' && (index < 1 || header[index - 1] != '\r')) { ku_http_connection_status(connection, server, 400); return; }
-    if (index >= 1 && header[index - 1] == '\r' && byte != '\n') { ku_http_connection_status(connection, server, 400); return; }
-    if (index < 3 || header[index - 3] != '\r' || header[index - 2] != '\n' || header[index - 1] != '\r' || byte != '\n') continue;
-    size_t header_length = index - 3;
+  size_t header_end=0;
+  int framing=ku_http_header_framing(connection->header,scan_from,needed,max_header,&header_end);
+  if (framing) { ku_http_connection_status(connection,server,framing); return; }
+  if (header_end) {
+    const char* header=connection->header;
+    size_t header_length=header_end-4u;
     connection->input.budget = connection->budget;
     int status = ku_http_parse_complete_header(server, header, header_length, &connection->input);
     if (status) { if(status==500) connection->failure.reason=KU_HTTP_ERROR_ALLOCATION; else if(status==503) connection->failure.reason=KU_HTTP_ERROR_PROJECTION; ku_http_connection_status(connection, server, status); return; }
     connection->deadline = ku_http_deadline_ms((uint32_t)(server->read_body_timeout_ms > 0 ? server->read_body_timeout_ms : 10000));
     connection->keep_alive = connection->input.keep_alive;
-    size_t prefix = needed - (index + 1);
+    size_t prefix = needed - header_end;
     if (prefix > connection->input.body_len) prefix = connection->input.body_len;
-    size_t extra = needed - (index + 1) - prefix;
+    size_t extra = needed - header_end - prefix;
     if (extra && connection->keep_alive) {
       /* At most this one finite recv chunk can be ahead of the current body. */
       if (extra > KU_HTTP_READ_CHUNK) { connection->failure.reason=KU_HTTP_ERROR_PARSER_INVARIANT; ku_http_connection_status(connection, server, 500); return; }
@@ -2700,10 +2728,10 @@ static void ku_http_connection_read_header(KuHttpConnection* connection, KuHttpS
         connection->failure.reason=KU_HTTP_ERROR_ALLOCATION;
         ku_http_connection_status(connection, server, 500); return;
       }
-      memcpy(connection->carry, header + index + 1 + prefix, extra);
+      memcpy(connection->carry, header + header_end + prefix, extra);
       connection->carry_length = extra;
     }
-    if (prefix) memcpy(connection->input.body, header + index + 1, prefix);
+    if (prefix) memcpy(connection->input.body, header + header_end, prefix);
     connection->body_received = prefix;
     free(connection->header); connection->header = NULL;
   ku_http_buffer_refund(connection->budget, connection->capacity); connection->capacity = 0;
