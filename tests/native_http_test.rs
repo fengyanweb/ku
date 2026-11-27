@@ -5491,7 +5491,7 @@ static void fixture_note_submit(void) {
 }
 /* The actual generated accept call stays on its real owner OS thread. The
  * call boundary is gated; accept still returns a real connected descriptor. */
-static KuHttpSocket fixture_accept(KuHttpLoopGroup* group,KuHttpLoopOwner* owner,KuHttpSocket listener) {
+static KuHttpSocket fixture_accept(KuHttpLoopGroup* group,KuHttpLoopOwner* owner,KuHttpSocket listener,int* atomic_nonblock) {
   pthread_mutex_lock(&fixture_lock);
   int first=++fixture_calls==1;
   fixture_inflight++;if(fixture_inflight>fixture_peak)fixture_peak=fixture_inflight;
@@ -5502,8 +5502,14 @@ static KuHttpSocket fixture_accept(KuHttpLoopGroup* group,KuHttpLoopOwner* owner
       pthread_mutex_lock(&fixture_lock);fixture_gate_failed=1;pthread_mutex_unlock(&fixture_lock);
     }
   }
-  KuHttpSocket result=accept(listener,NULL,NULL);
+  KuHttpSocket result=ku_http_accept_data(listener,atomic_nonblock);
   int saved_errno=errno;
+  /* Test actual accepted flags, before the portable configuration path. */
+  if(result!=KU_HTTP_INVALID_SOCKET) {
+    int open_flags=fcntl(result,F_GETFL),fd_flags=fcntl(result,F_GETFD);
+    if(open_flags<0 || fd_flags<0 || (fd_flags&FD_CLOEXEC)
+        || (*atomic_nonblock && !(open_flags&O_NONBLOCK))) abort();
+  }
   pthread_mutex_lock(&fixture_lock);
   fixture_inflight--;if(result!=KU_HTTP_INVALID_SOCKET)fixture_returned_fd=result;
   pthread_mutex_unlock(&fixture_lock);
@@ -5518,6 +5524,16 @@ static void fixture_note_exit(KuHttpLoopOwner* owner) {
   pthread_mutex_unlock(&fixture_lock);
 }
 "#;
+    #[cfg(target_os = "linux")]
+    {
+        let edge = "KuHttpSocket fd=accept4(listener,NULL,NULL,SOCK_NONBLOCK);";
+        assert_eq!(generated.matches(edge).count(), 1);
+        generated = generated.replacen(
+            edge,
+            "KuHttpSocket fd=getenv(\"KU_FIXTURE_NO_ACCEPT4\")?(errno=ENOSYS,-1):accept4(listener,NULL,NULL,SOCK_NONBLOCK);",
+            1,
+        );
+    }
     let loop_edge = "static const char* ku_http_loop_run(KuHttpLoopOwner* owner) {";
     assert_eq!(generated.matches(loop_edge).count(), 1);
     generated = generated.replacen(
@@ -5542,11 +5558,11 @@ static void fixture_note_exit(KuHttpLoopOwner* owner) {
         &format!("static void fixture_note_submit(void);\n{submit_edge}\n  fixture_note_submit();"),
         1,
     );
-    let accept_edge = "KuHttpSocket cli = accept(srv, NULL, NULL);";
+    let accept_edge = "KuHttpSocket cli = ku_http_accept_data(srv, &atomic_nonblock);";
     assert_eq!(generated.matches(accept_edge).count(), 1);
     generated = generated.replacen(
         accept_edge,
-        "KuHttpSocket cli = fixture_accept(group,owner,srv);",
+        "KuHttpSocket cli = fixture_accept(group,owner,srv,&atomic_nonblock);",
         1,
     );
     let exit_edge = "owner->ready = 0; owner->exited = 1;";
@@ -5666,9 +5682,17 @@ int main(int argc,char** argv) {
         return;
     };
     fs::remove_file(path).unwrap();
-    for mode in ["normal", "drain"] {
+    for mode in ["normal", "drain", "fallback"] {
+        if mode == "fallback" && !cfg!(target_os = "linux") {
+            continue;
+        }
+        let mut command = Command::new(&executable);
+        command.arg(mode).env_remove("KU_FIXTURE_NO_ACCEPT4");
+        if mode == "fallback" {
+            command.env("KU_FIXTURE_NO_ACCEPT4", "1");
+        }
         let output = run_bounded(
-            Command::new(&executable).arg(mode),
+            &mut command,
             RUN_TIMEOUT,
             RUN_OUTPUT_LIMITS,
         )

@@ -145,6 +145,22 @@ static int ku_http_socket_last_error(void) {
 #endif
 }
 
+/* Linux can set O_NONBLOCK as part of accept instead of reading/updating
+   descriptor flags for every new transport. The fallback is per owner so a
+   host without accept4 keeps the old configuration and error path. Do not
+   change FD_CLOEXEC: this is only the previous O_NONBLOCK setup. */
+static KuHttpSocket ku_http_accept_data(KuHttpSocket listener, int* atomic_nonblock) {
+#if defined(__linux__) && defined(SOCK_NONBLOCK)
+  if (*atomic_nonblock) {
+    KuHttpSocket fd=accept4(listener,NULL,NULL,SOCK_NONBLOCK);
+    if (fd!=KU_HTTP_INVALID_SOCKET ||
+        (errno!=ENOSYS && errno!=EINVAL && errno!=EPERM && errno!=EACCES)) return fd;
+  }
+#endif
+  *atomic_nonblock=0;
+  return accept(listener,NULL,NULL);
+}
+
 static int ku_http_socket_error_interrupted(int error) {
 #if defined(_WIN32)
   return error == WSAEINTR;
@@ -4318,6 +4334,7 @@ static const char* ku_http_loop_run(KuHttpLoopOwner* owner) {
     if(!ku_http_worker_spawn(&ctx)) {worker_start_failed=1;break;}
   int listening = 1;
   int failure_handled = 0;
+  int atomic_nonblock = 1;
   int peer_accept_errors = 0;
   int resource_accept_errors = 0;
   unsigned long long accept_retry_deadline = 0;
@@ -4871,7 +4888,7 @@ static const char* ku_http_loop_run(KuHttpLoopOwner* owner) {
        * hold the lifecycle/admission mutex across that syscall. The listener
        * itself survives until all owner threads have joined. */
       ku_http_mutex_unlock(&group->lock);
-      KuHttpSocket cli = accept(srv, NULL, NULL);
+      KuHttpSocket cli = ku_http_accept_data(srv, &atomic_nonblock);
       int accept_error = cli == KU_HTTP_INVALID_SOCKET ? ku_http_socket_last_error() : 0;
       ku_http_mutex_lock(&group->lock);
       /* Drain/failure may have linearized while accept was outside the lock.
@@ -4916,7 +4933,7 @@ static const char* ku_http_loop_run(KuHttpLoopOwner* owner) {
       }
       peer_accept_errors = resource_accept_errors = 0;
       accept_retry_deadline = 0;
-      if (ku_http_socket_suppress_sigpipe(cli) != 0 || !ku_http_socket_nonblocking(cli)) {
+      if (ku_http_socket_suppress_sigpipe(cli) != 0 || (!atomic_nonblock && !ku_http_socket_nonblocking(cli))) {
         ku_http_socket_close(cli);
         listen_failure = "accepted socket configuration failed";
         break;
