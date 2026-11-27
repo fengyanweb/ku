@@ -4908,7 +4908,14 @@ static const char* ku_http_loop_run(KuHttpLoopOwner* owner) {
           if(group->loops[next].slots) {group->accept_turn=next;break;}
         }
         KuHttpWake* next_wake = group->loops[group->accept_turn].wake;
+        /* The accepting thread is already executing this turn and will rebuild
+         * its interests before its next epoll wait. Only another owner needs a
+         * wake byte to observe the handoff. Leave unrelated pending bytes alone. */
+#if defined(__linux__)
+        if (next_wake && next_wake != &wake) ku_http_wake_notify(next_wake);
+#else
         if (next_wake) ku_http_wake_notify(next_wake);
+#endif
         if (group->max_requests && group->accepted >= group->max_requests) {
           group->draining = 1; group->drain_deadline = ku_http_deadline_ms(group->drain_ms);
         }
