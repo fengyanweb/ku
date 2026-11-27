@@ -5776,12 +5776,7 @@ int main(int argc,char** argv) {
         if mode == "fallback" {
             command.env("KU_FIXTURE_NO_ACCEPT4", "1");
         }
-        let output = run_bounded(
-            &mut command,
-            RUN_TIMEOUT,
-            RUN_OUTPUT_LIMITS,
-        )
-        .unwrap();
+        let output = run_bounded(&mut command, RUN_TIMEOUT, RUN_OUTPUT_LIMITS).unwrap();
         assert!(output.status.success(), "{mode}: {output:?}");
         assert_eq!(output.stdout, b"http-accept-fd-wait-lock-turn-drain-ok\n");
         assert!(output.stderr.is_empty(), "{mode}: {output:?}");
@@ -10550,8 +10545,7 @@ int main(void) {
     .unwrap();
     assert!(output.status.success(), "{output:?}");
     assert!(
-        String::from_utf8_lossy(&output.stdout)
-            .contains("header-framing-word-scan-equivalence-ok"),
+        String::from_utf8_lossy(&output.stdout).contains("header-framing-word-scan-equivalence-ok"),
         "{output:?}"
     );
     assert!(output.stderr.is_empty(), "{output:?}");
