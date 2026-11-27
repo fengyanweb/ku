@@ -627,6 +627,13 @@ fn http_input_guard(
             "  headers[{index}]=(KuTaskAdapterBufferV1){{arg_{index},sizeof(*arg_{index}),0}};\n"
         ));
     }
+    // Unprojected HTTP strings and maps have null backing and cannot overlap
+    // any live storage. Validate the string even on this path: an invalid tag
+    // or an owned/null descriptor with nonzero length/capacity must still fail.
+    // Retain non-null zero-length statics (including pointers inside a header).
+    let append_string = |leaf: &str| {
+        format!("  checked=ku_task_adapter_string_charge({leaf},&total); if(checked!=KU_TASK_DRIVER_OK)return checked; if(({leaf}).ptr)base[base_count++]=ku_task_adapter_string_buffer({leaf});\n")
+    };
     for (index, (_, slot)) in parameters.iter().enumerate() {
         if let Some((element, result)) = parameter_array(slot) {
             let element_c = c_type(element)?;
@@ -645,24 +652,21 @@ fn http_input_guard(
             if result {
                 code.push_str("  } else {\n");
                 for field in ["domain", "code", "message"] {
-                    code.push_str(&format!("  checked=ku_task_adapter_string_charge(arg_{index}->error.{field},&total); if(checked!=KU_TASK_DRIVER_OK)return checked; base[base_count++]=ku_task_adapter_string_buffer(arg_{index}->error.{field});\n"));
+                    code.push_str(&append_string(&format!("arg_{index}->error.{field}")));
                 }
                 code.push_str("  }\n");
             }
         } else {
             let place = format!("(*arg_{index})");
-            let add_leaf = |leaf: &str| {
-                format!("  checked=ku_task_adapter_string_charge({leaf},&total); if(checked!=KU_TASK_DRIVER_OK)return checked; base[base_count++]=ku_task_adapter_string_buffer({leaf});\n")
-            };
             if let Some(record) = parameter_record(slot) {
-                code.push_str(&record_strings(layouts, record, &place, &add_leaf)?);
+                code.push_str(&record_strings(layouts, record, &place, &append_string)?);
             } else {
-                code.push_str(&parameter_strings(slot, &place, &add_leaf));
+                code.push_str(&parameter_strings(slot, &place, &append_string));
             }
         }
         if let TaskSlotType::Value { ty, .. } = slot {
             code.push_str(&active_http_maps(ty, &format!("(*arg_{index})"), &|map| {
-                format!("  maps[map_count++]={map};\n")
+                format!("  if({map})maps[map_count++]={map};\n")
             }));
         }
     }
