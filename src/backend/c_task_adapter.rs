@@ -1140,7 +1140,36 @@ fn emit_function(
     // Keep its wait/timer and empty-scope state, but omit the unused span and
     // every C expression that would refer to it (including zero-trip loops).
     let has_children = task_count != 0;
+    let single_request = matches!(
+        parameters.as_slice(),
+        [(_, TaskSlotType::Value { ty, borrowed: false })]
+            if crate::ir::task::http_request_type(ty)
+    );
+    let (start_helper, start_commit, start_publish, value_start, value_publish) = if single_request
+    {
+        (
+            HTTP_START_HELPER,
+            HTTP_START_HANDLE,
+            "  *out_owner = owner;\n  *out_ticket = ticket;",
+            HTTP_ROOT_START,
+            "  if (source) { output->owner=handle.owner; output->ticket=handle.ticket; }",
+        )
+    } else {
+        (
+            "",
+            "@START_BODY@",
+            "  output->owner = owner;\n  output->ticket = ticket;",
+            VALUE_START,
+            "  output->owner=handle.owner; output->ticket=handle.ticket;",
+        )
+    };
     let source = ADAPTER_FUNCTION
+        .replace("@HTTP_START_HELPER@", start_helper)
+        .replace("@START_COMMIT@", start_commit)
+        .replace("@START_BODY@", START_BODY)
+        .replace("@START_PUBLISH@", start_publish)
+        .replace("@VALUE_START@", value_start)
+        .replace("@VALUE_PUBLISH@", value_publish)
         .replace("@BLOCKING_CANCEL@", if blocking { "  if (instance->blocking.pool && ku_task_blocking_cancel(&instance->ticket,&instance->blocking)!=KU_TASK_DRIVER_OK) return KU_TASK_CONTROL_INVALID_STATE;" } else { "" })
         .replace("@BLOCKING_FIELD@", if blocking { "  KuTaskBlockingTokenV1 blocking;" } else { "" })
         .replace("@BLOCKING_HOST@", if blocking { "&instance->blocking" } else { "NULL" })
@@ -1207,6 +1236,72 @@ fn emit_function(
     out.push_str(&source);
     out.check()
 }
+
+const START_BODY: &str = r#"  KuTaskDriverTicketV1 ticket = {0};
+  checked = source ? ku_task_driver_reserve_child(driver, source, sizeof(KuTaskInstance_@ID@), &ticket)
+      : ku_task_driver_reserve(driver, charge, &ticket);
+  if (checked != KU_TASK_DRIVER_OK) return checked;
+  KuTaskInstance_@ID@* instance = (KuTaskInstance_@ID@*)calloc(1, sizeof(*instance));
+  if (!instance) return ku_task_adapter_rollback(&ticket, KU_TASK_ADAPTER_OUT_OF_MEMORY);
+  instance->ticket = ticket;
+#if defined(KU_TASK_OUTBOUND_HTTP)
+  instance->request_deadline=ku_task_http_entry_deadline;
+#endif
+  KuTaskControlOwnerV1 owner = {0};
+  checked = ku_task_control_init(&instance->control, sizeof(instance->control), KU_TASK_CONTROL_ABI_VERSION, &ku_task_@ID@_ops, instance, &owner);
+  if (checked != KU_TASK_CONTROL_OK) {
+    free(instance);
+    return ku_task_adapter_rollback(&ticket, checked);
+  }
+  checked = ku_task_frame_@ID@_init(&instance->frame, sizeof(instance->frame), KU_TASK_FRAME_ABI_VERSION@PARAM_ARGS@);
+  if (checked != KU_TASK_FRAME_OK) {
+    uint32_t failure = ku_task_adapter_frame_status(checked);
+    if (ku_task_@ID@_discard_private(&owner) != KU_TASK_DRIVER_OK) return KU_TASK_DRIVER_INTERNAL;
+    return ku_task_adapter_rollback(&ticket, failure);
+  }
+  instance->frame_initialized = true;
+  /* Publish immutable metadata BEFORE commit can make this instance runnable. */
+  instance->registered = true;
+  checked = source ? ku_task_driver_commit_child(&ticket, &owner, source, sizeof(*instance))
+      : ku_task_driver_commit(&ticket, &owner, KU_TASK_DRIVER_START, UINT64_MAX);
+  if (checked != KU_TASK_DRIVER_OK) {
+    /* A failed R3 commit did not publish any registry/execution lease. Restore
+     * only Owned entry arguments; Copy caller headers were never consumed. */
+    instance->registered = false;
+@RESTORE@
+    if (ku_task_@ID@_discard_private(&owner) != KU_TASK_DRIVER_OK) return KU_TASK_DRIVER_INTERNAL;
+    return ku_task_adapter_rollback(&ticket, checked);
+  }
+  /* No fallible operation remains. Local owner protects a fast completion. */
+@START_PUBLISH@
+  return KU_TASK_DRIVER_OK;"#;
+
+const HTTP_START_HELPER: &str = r#"
+static uint32_t ku_task_@ID@_start_validated(KuTaskDriverV1* driver,
+    const KuTaskDriverStartChargeV1* source, size_t charge@PARAM_DECLS@,
+    KuTaskControlOwnerV1* out_owner, KuTaskDriverTicketV1* out_ticket) {
+  uint32_t checked;
+@START_BODY@
+}
+"#;
+
+const HTTP_START_HANDLE: &str = r#"  return ku_task_@ID@_start_validated(driver,source,charge@PARAM_ARGS@,&output->owner,&output->ticket);"#;
+
+const HTTP_ROOT_START: &str = r#"  KuTaskHandle_@ID@ handle={0};
+  uint32_t status;
+  if (!source) {
+    /* The unhosted value start already validated the complete final output
+     * and exclusive, unchanged arguments. There is no intermediate Handle
+     * destination on this path. Reserve still checks live driver capacity. */
+    status=charge>SIZE_MAX-sizeof(KuTaskInstance_@ID@) ? KU_TASK_DRIVER_LIMIT
+      : ku_task_@ID@_start_validated(driver,NULL,charge+sizeof(KuTaskInstance_@ID@)@PARAM_ARGS@,&output->owner,&output->ticket);
+  } else {
+    status=ku_task_@ID@_try_start_impl(driver,source@PARAM_ARGS@,&handle);
+  }"#;
+
+const VALUE_START: &str = r#"  (void)charge;
+  KuTaskHandle_@ID@ handle={0};
+  uint32_t status=ku_task_@ID@_try_start_impl(driver,source@PARAM_ARGS@,&handle);"#;
 
 const ADAPTER_ABI: &str = r#"
 /* Internal typed adapter ABI; not source Task syntax or a stable C FFI.
@@ -1959,6 +2054,7 @@ static uint32_t ku_task_@ID@_discard_private(KuTaskControlOwnerV1* owner) {
   if (status != KU_TASK_CONTROL_OK) { ku_task_adapter_fault(driver, 0); return KU_TASK_DRIVER_INTERNAL; }
   return KU_TASK_DRIVER_OK;
 }
+@HTTP_START_HELPER@
 static uint32_t ku_task_@ID@_try_start_impl(KuTaskDriverV1* driver,
     const KuTaskDriverStartChargeV1* source@PARAM_DECLS@, KuTaskHandle_@ID@* output) {
   uint32_t checked = ku_task_driver_check(driver);
@@ -1979,45 +2075,7 @@ static uint32_t ku_task_@ID@_try_start_impl(KuTaskDriverV1* driver,
    * an input int/string buffer need not actually contain a full Handle. */
   if (output->owner.lease.control || output->ticket.driver || output->ticket.slot || output->ticket.generation)
     return KU_TASK_DRIVER_INVALID_STATE;
-  KuTaskDriverTicketV1 ticket = {0};
-  checked = source ? ku_task_driver_reserve_child(driver, source, sizeof(KuTaskInstance_@ID@), &ticket)
-      : ku_task_driver_reserve(driver, charge, &ticket);
-  if (checked != KU_TASK_DRIVER_OK) return checked;
-  KuTaskInstance_@ID@* instance = (KuTaskInstance_@ID@*)calloc(1, sizeof(*instance));
-  if (!instance) return ku_task_adapter_rollback(&ticket, KU_TASK_ADAPTER_OUT_OF_MEMORY);
-  instance->ticket = ticket;
-#if defined(KU_TASK_OUTBOUND_HTTP)
-  instance->request_deadline=ku_task_http_entry_deadline;
-#endif
-  KuTaskControlOwnerV1 owner = {0};
-  checked = ku_task_control_init(&instance->control, sizeof(instance->control), KU_TASK_CONTROL_ABI_VERSION, &ku_task_@ID@_ops, instance, &owner);
-  if (checked != KU_TASK_CONTROL_OK) {
-    free(instance);
-    return ku_task_adapter_rollback(&ticket, checked);
-  }
-  checked = ku_task_frame_@ID@_init(&instance->frame, sizeof(instance->frame), KU_TASK_FRAME_ABI_VERSION@PARAM_ARGS@);
-  if (checked != KU_TASK_FRAME_OK) {
-    uint32_t failure = ku_task_adapter_frame_status(checked);
-    if (ku_task_@ID@_discard_private(&owner) != KU_TASK_DRIVER_OK) return KU_TASK_DRIVER_INTERNAL;
-    return ku_task_adapter_rollback(&ticket, failure);
-  }
-  instance->frame_initialized = true;
-  /* Publish immutable metadata BEFORE commit can make this instance runnable. */
-  instance->registered = true;
-  checked = source ? ku_task_driver_commit_child(&ticket, &owner, source, sizeof(*instance))
-      : ku_task_driver_commit(&ticket, &owner, KU_TASK_DRIVER_START, UINT64_MAX);
-  if (checked != KU_TASK_DRIVER_OK) {
-    /* A failed R3 commit did not publish any registry/execution lease. Restore
-     * only Owned entry arguments; Copy caller headers were never consumed. */
-    instance->registered = false;
-@RESTORE@
-    if (ku_task_@ID@_discard_private(&owner) != KU_TASK_DRIVER_OK) return KU_TASK_DRIVER_INTERNAL;
-    return ku_task_adapter_rollback(&ticket, checked);
-  }
-  /* No fallible operation remains. Local owner protects a fast completion. */
-  output->owner = owner;
-  output->ticket = ticket;
-  return KU_TASK_DRIVER_OK;
+@START_COMMIT@
 }
 static uint32_t ku_task_@ID@_try_start(KuTaskDriverV1* driver@PARAM_DECLS@, KuTaskHandle_@ID@* output) {
   return ku_task_@ID@_try_start_impl(driver,NULL@PARAM_ARGS@,output);
@@ -2036,10 +2094,8 @@ static uint32_t ku_task_@ID@_start_value_impl(KuTaskDriverV1* driver,
 @CHARGE@
 @SOURCE_BUFFERS@
 @PARAMETER_VALUE_CHECKS@
-  (void)charge;
   if (output->tag || output->owner.lease.control || output->ticket.driver) return KU_TASK_DRIVER_INVALID_STATE;
-  KuTaskHandle_@ID@ handle={0};
-  uint32_t status=ku_task_@ID@_try_start_impl(driver,source@PARAM_ARGS@,&handle);
+@VALUE_START@
   if (status!=KU_TASK_DRIVER_OK) {
     if (status!=KU_TASK_DRIVER_LIMIT && status!=KU_TASK_DRIVER_CLOSED && status!=KU_TASK_ADAPTER_OUT_OF_MEMORY) return status;
 @REJECTED_DROPS@
@@ -2047,7 +2103,7 @@ static uint32_t ku_task_@ID@_start_value_impl(KuTaskDriverV1* driver,
     return KU_TASK_DRIVER_OK;
   }
   output->tag=KU_TASK_VALUE_LIVE; output->result_kind=@KIND@u; output->function_id=@ID@u;
-  output->owner=handle.owner; output->ticket=handle.ticket;
+@VALUE_PUBLISH@
   return KU_TASK_DRIVER_OK;
 }
 static uint32_t ku_task_@ID@_start_value(KuTaskDriverV1* driver@PARAM_DECLS@, KuTaskValueV1* output) {
