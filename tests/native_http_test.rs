@@ -6647,7 +6647,8 @@ static void fixture_late_wait(KuHttpLoopOwner* owner,int* wait,int* urgent,int* 
   *wait=wait_ms;*urgent=task_io_structural_urgent;*bootstrap=task_io_probe_can_bootstrap;
 }
 int main(void) {
-  KuHttpLoopGroup group={0},other={0}; KuHttpWake wakes[2];
+  KuHttpLoopOwner owners[2]={0};
+  KuHttpLoopGroup group={.loops=owners},other={0}; KuHttpWake wakes[2];
   CHECK(!pthread_mutex_init(&group.lock,NULL));CHECK(ku_http_wake_init(&group.wake));
   CHECK(ku_test_event_init(&fixture_notify_entered));CHECK(ku_test_event_init(&fixture_notify_release));
   group.created=2;
@@ -9995,7 +9996,8 @@ static void fixture_transport_pair(KuHttpSocket* accepted,KuHttpSocket* peer) {
 static void fixture_elastic_transport(KuHttpServer* server) {
   KuHttpBufferBudget budget={0};budget.limit=1048576;CHECK(ku_http_mutex_init(&budget.lock));
   server->buffer_budget=&budget;
-  KuHttpLoopGroup group={0};group.server=server;group.count=group.created=1;CHECK(ku_http_mutex_init(&group.lock));
+  KuHttpLoopOwner storage={0};KuHttpLoopGroup group={.loops=&storage};
+  group.server=server;group.count=group.created=1;CHECK(ku_http_mutex_init(&group.lock));
   KuHttpWake wake={0};CHECK(ku_http_wake_init(&wake));
   KuHttpQueue queue={0};CHECK(ku_http_queue_init(&queue,4,&wake));
   KuHttpWorkerThread handles[1];
@@ -10064,7 +10066,8 @@ int main(void) {
   /* Zero physical slots/workers are legal for a non-accepting owner. Force
    * every affected zero-size reserve to return NULL, as libc may legally do. */
   for(int fixed=0;fixed<2;fixed++) {
-    KuHttpLoopGroup group={0};group.server=server;group.listener=KU_HTTP_INVALID_SOCKET;
+    KuHttpLoopOwner storage={0};KuHttpLoopGroup group={.loops=&storage};
+    group.server=server;group.listener=KU_HTTP_INVALID_SOCKET;
     group.count=group.created=1;group.started=group.draining=1;
     CHECK(ku_http_mutex_init(&group.lock));CHECK(ku_http_wake_init(&group.wake));
     group.loops[0].group=&group;group.loops[0].pending=4;group.loops[0].request_limit=4;

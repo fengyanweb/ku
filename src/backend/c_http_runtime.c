@@ -3209,7 +3209,7 @@ struct KuHttpLoopGroup {
     unsigned char request_id[48]; uint32_t request_id_length,request_id_truncated;
     int phase,status;
   } error_samples[8];
-  KuHttpLoopOwner loops[KU_HTTP_MAX_LOOPS];
+  KuHttpLoopOwner* loops;
 };
 /* Called only by this owner's event thread with group->lock held. A failed or
    backwards clock sample keeps the last valid CPU counter and marks the error. */
@@ -5226,7 +5226,7 @@ static KuResult_null ku_http_listen(KuHttpServer* server, KuString address) {
     if (group.count > server->max_pending_requests) group.count = (int)server->max_pending_requests;
     if (group.count > blocking) group.count = blocking;
   }
-  if (group.count<1 || blocking<1 || group.count > server->max_active_requests || group.count > server->max_pending_requests || blocking < group.count) {
+  if (group.count<1 || group.count>KU_HTTP_MAX_LOOPS || blocking<1 || group.count > server->max_active_requests || group.count > server->max_pending_requests || blocking < group.count) {
     ku_http_socket_close(srv); ku_http_net_cleanup();
     return ku_http_listen_err(server, "event loops must fit active/pending limits and blocking_threads must cover every loop");
   }
@@ -5243,6 +5243,22 @@ static KuResult_null ku_http_listen(KuHttpServer* server, KuString address) {
     ku_http_wake_close(&group.wake); ku_http_mutex_destroy(&group.lock);
     ku_http_socket_close(srv); ku_http_net_cleanup(); return ku_http_listen_err(server, "buffer budget initialization failed");
   }
+  /* Publish stable, zeroed owner storage before starting any Tasks or loops.
+     One owner stays on this frame. Multiple owners share an exact-size array
+     held until all owner threads and Task callbacks have retired. */
+  KuHttpLoopOwner inline_owner;
+  KuHttpLoopOwner* allocated_owners = NULL;
+  if (group.count == 1) {
+    inline_owner = (KuHttpLoopOwner){0};
+    group.loops = &inline_owner;
+  } else {
+    allocated_owners = (KuHttpLoopOwner*)calloc((size_t)group.count, sizeof(*allocated_owners));
+    if (!allocated_owners) {
+      ku_http_mutex_destroy(&budget.lock); ku_http_wake_close(&group.wake); ku_http_mutex_destroy(&group.lock);
+      ku_http_socket_close(srv); ku_http_net_cleanup(); return ku_http_listen_err(server, "event loop owner allocation failed");
+    }
+    group.loops = allocated_owners;
+  }
   server->buffer_budget = &budget;
   ku_http_atomic_store(&ku_http_active_conns, 0);
   ku_http_live_group = &group;
@@ -5254,7 +5270,8 @@ static KuResult_null ku_http_listen(KuHttpServer* server, KuString address) {
   if (!group.tasks) {
     ku_http_live_group=NULL; ku_http_mutex_destroy(&budget.lock); server->buffer_budget=NULL;
     ku_http_wake_close(&group.wake); ku_http_mutex_destroy(&group.lock);
-    ku_http_socket_close(srv); ku_http_net_cleanup(); return ku_http_listen_err(server,"HTTP Task runtime startup failed; verify KU_TASK_MAX_BYTES against configured request capacity");
+    ku_http_socket_close(srv); ku_http_net_cleanup(); free(allocated_owners);
+    return ku_http_listen_err(server,"HTTP Task runtime startup failed; verify KU_TASK_MAX_BYTES against configured request capacity");
   }
 #endif
   const int native_only_routes = server->has_native_task_route && !server->has_sync_route;
@@ -5411,6 +5428,7 @@ static KuResult_null ku_http_listen(KuHttpServer* server, KuString address) {
   ku_http_mutex_destroy(&budget.lock); server->buffer_budget = NULL;
   ku_http_wake_close(&group.wake); ku_http_mutex_destroy(&group.lock);
   ku_http_net_cleanup();
+  free(allocated_owners);
   if (group.failure) return ku_http_listen_err(server, group.failure);
   ku_http_server_free(server);
   return (KuResult_null){ true, 0, (KuError){0} };
