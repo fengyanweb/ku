@@ -1404,6 +1404,13 @@ static KuStruct___ku_http_response ku_http_execute_request(KuHttpServer* server,
     return ku_http_status_response(500,"Internal Server Error");
   }
   if (route) {
+#if defined(KU_HTTP_ONLY_PROVEN_TASK_ROUTES)
+    /* A recognized Task route is handled before worker admission. The worker
+       still returns routing errors through the existing job/lease path. */
+    (void)job;
+    ku_http_failure_current.reason=KU_HTTP_ERROR_PARSER_INVARIANT;
+    return ku_http_status_response(500,"Internal Server Error");
+#else
     KuStruct___ku_http_response resp = (KuStruct___ku_http_response){0};
     int handler_timed_out = 0;
     KuSyncExitSignal handler_signal = {0};
@@ -1507,6 +1514,7 @@ static KuStruct___ku_http_response ku_http_execute_request(KuHttpServer* server,
     } else {
       return resp;
     }
+#endif
   } else {
     if (route_status==405) {
       return ku_http_status_response(405, "Method Not Allowed");

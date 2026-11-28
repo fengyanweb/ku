@@ -1084,6 +1084,7 @@ fn generate_c_source_with_frames_attempt(
             }
             out.push_str("static void* ku_http_async_factory(void* invoke) {\n");
             let thunk_targets = closure_thunk_targets(program);
+            let mut async_factory_targets = HashSet::new();
             for function in handlers {
                 if let Some(setup) = program
                     .functions
@@ -1100,6 +1101,7 @@ fn generate_c_source_with_frames_attempt(
                     }
                     let invoke = closure_invoke_symbol(setup.id)
                         .ok_or_else(|| unsupported("missing async handler signature thunk"))?;
+                    async_factory_targets.insert(setup.id);
                     out.push_str(&format!(
                         "  if (invoke == (void*){invoke}) return (void*)ku_http_task_start_{};\n",
                         function.id.0
@@ -1107,6 +1109,14 @@ fn generate_c_source_with_frames_attempt(
                 }
             }
             out.push_str("  return NULL;\n}\n");
+            // Only direct closures with a generated native factory are proven
+            // to become Task routes. Untyped/indirect targets keep all dispatch.
+            if !async_factory_targets.is_empty()
+                && program_has_intrinsic(program, |name, _| name.starts_with("__ku_http_route:"))
+                && !program_uses_unproven_http_task_route(program, &async_factory_targets)
+            {
+                out.push_str("#define KU_HTTP_ONLY_PROVEN_TASK_ROUTES 1\n");
+            }
         }
     }
     if program_uses_http_server(program) {
@@ -16492,6 +16502,44 @@ fn emit_string_chars_helper(out: &mut COutput, program: &IrProgram) -> KuResult<
     Ok(())
 }
 
+fn program_uses_unproven_http_task_route(
+    program: &IrProgram,
+    factories: &HashSet<FunctionId>,
+) -> bool {
+    let unproven = |name: &str, args: &[IrExpr]| {
+        name.strip_prefix("__ku_http_route:").is_some_and(|route| {
+            let proved_abi = route
+                .split_once(':')
+                .is_some_and(|(_, abi)| matches!(abi, "0:1" | "1:1"));
+            !proved_abi
+                || !matches!(args.get(2).map(|arg| &arg.kind),
+                    Some(IrExprKind::MakeClosure { function_id, .. })
+                        if factories.contains(function_id))
+        })
+    };
+    if program_has_intrinsic(program, unproven) {
+        return true;
+    }
+    // The general intrinsic visitor skips error bindings and Store lvalue
+    // projections. Both can still emit expressions in native C.
+    program.functions.iter().any(|function| {
+        function.blocks.iter().any(|block| {
+            block.instructions.iter().any(|inst| match inst {
+                IrInst::BindError { result, .. } => expr_has_intrinsic(result, &unproven),
+                IrInst::Store { target, .. } => match target {
+                    IrLValue::Local(_) => false,
+                    IrLValue::Field { target, .. } => expr_has_intrinsic(target, &unproven),
+                    IrLValue::Index { target, index } => {
+                        expr_has_intrinsic(target, &unproven)
+                            || expr_has_intrinsic(index, &unproven)
+                    }
+                },
+                _ => false,
+            })
+        })
+    })
+}
+
 fn program_uses_intrinsic(program: &IrProgram, intrinsic: &str) -> bool {
     program_has_intrinsic(program, |name, _| name == intrinsic)
 }
@@ -18753,6 +18801,75 @@ mod tests {
     use super::*;
     use crate::ir::task as task_ir;
     use crate::ir::TempId;
+
+    #[test]
+    fn native_http_task_route_proof_checks_store_projections_and_error_bindings() {
+        let literal = IrExpr {
+            kind: IrExprKind::Literal("0".into()),
+            ty: IrType::Int,
+        };
+        let unproven_route = IrExpr {
+            kind: IrExprKind::Call {
+                callee: Box::new(literal.clone()),
+                args: vec![
+                    literal.clone(),
+                    literal.clone(),
+                    IrExpr {
+                        kind: IrExprKind::Local("opaque_handler".into()),
+                        ty: IrType::Function,
+                    },
+                ],
+                kind: IrCallKind::Intrinsic("__ku_http_route:GET:0:1".into()),
+            },
+            ty: IrType::Null,
+        };
+        let mut program = IrProgram {
+            functions: vec![IrFunction {
+                id: FunctionId(0),
+                name: "main".into(),
+                params: vec![],
+                return_type: IrType::Null,
+                is_closure_body: false,
+                captures: vec![],
+                blocks: vec![IrBlock {
+                    id: crate::ir::BlockId(0),
+                    name: "entry".into(),
+                    instructions: vec![],
+                    terminator: IrTerminator::Return(None),
+                }],
+            }],
+            layouts: IrLayoutTable {
+                structs: vec![],
+                enums: vec![],
+            },
+        };
+        let factories = HashSet::from([FunctionId(1)]);
+        for target in [
+            IrLValue::Field {
+                target: unproven_route.clone(),
+                name: "field".into(),
+            },
+            IrLValue::Index {
+                target: unproven_route.clone(),
+                index: literal.clone(),
+            },
+            IrLValue::Index {
+                target: literal.clone(),
+                index: unproven_route.clone(),
+            },
+        ] {
+            program.functions[0].blocks[0].instructions = vec![IrInst::Store {
+                target,
+                value: literal.clone(),
+            }];
+            assert!(program_uses_unproven_http_task_route(&program, &factories));
+        }
+        program.functions[0].blocks[0].instructions = vec![IrInst::BindError {
+            name: "error".into(),
+            result: unproven_route,
+        }];
+        assert!(program_uses_unproven_http_task_route(&program, &factories));
+    }
 
     #[test]
     fn entry_zero_drop_proof_rejects_reentry_aliases_and_redefinitions() {

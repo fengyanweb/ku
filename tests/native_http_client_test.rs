@@ -65,6 +65,59 @@ fn main() { app=http.server(); app.get("/",Reply) }
     assert!(!typed.contains("#define KU_HTTP_DYNAMIC_ROUTE_RESPONSE 1"));
 }
 
+#[test]
+fn native_http_omits_sync_dispatch_only_for_direct_task_factories() {
+    let marker = "#define KU_HTTP_ONLY_PROVEN_TASK_ROUTES 1";
+    let dir = TempDir::new("http-task-route-proof");
+    for (label, routes, only_tasks) in [
+        ("direct", "app.get(\"/\", Ready)", true),
+        ("alias", "handler=Ready; app.get(\"/\", handler)", false),
+        (
+            "sync",
+            "app.get(\"/\", Ready); app.get(\"/sync\", Sync)",
+            false,
+        ),
+        (
+            "view",
+            "app.get(\"/\", Ready); app.get(\"/view\", View)",
+            false,
+        ),
+    ] {
+        let source = format!(
+            r#"
+import http from "std.http"
+async fn Ready(req: HttpRequest): HttpResponse! {{ return ok(http.text(req.path.clone())) }}
+fn Sync(): HttpResponse! {{ return ok(http.text("sync")) }}
+fn View(&req: HttpRequest): HttpResponse {{ return http.text(req.path.clone()) }}
+fn main(): null! {{
+    app=http.server()
+    {routes}
+    app.listen("127.0.0.1:18080")?
+    return ok(null)
+}}
+"#
+        );
+        let path = dir.path().join(format!("{label}.ku"));
+        fs::write(&path, source).unwrap();
+        let output = run_bounded(
+            Command::new(env!("CARGO_BIN_EXE_ku"))
+                .current_dir(dir.path())
+                .args(["build", "--native"])
+                .arg(&path),
+            BUILD_TIMEOUT,
+            BUILD_LIMITS,
+        )
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let generated = fs::read_to_string(path.with_extension("c")).unwrap();
+        assert_eq!(generated.contains(marker), only_tasks, "{label}");
+    }
+}
+
 fn run_c(label: &str, source: &str) -> Option<String> {
     let dir = TempDir::new(label);
     let path = dir.path().join("test.c");
