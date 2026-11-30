@@ -146,6 +146,15 @@ impl AffineLoopExpression {
         })
     }
 
+    fn compose_twice(&self, recurrence: SlotId, index: SlotId, stride: i128) -> Option<Self> {
+        let coefficient = self.coefficients[recurrence.0];
+        let mut composed = self.scale(coefficient.checked_add(1)?)?;
+        composed.coefficients[recurrence.0] = coefficient.checked_mul(coefficient)?;
+        let offset = self.coefficients[index.0].checked_mul(stride)?;
+        composed.constant = composed.constant.checked_add(offset)?;
+        Some(composed)
+    }
+
     fn maximum(&self, recurrence: SlotId, recurrence_maximum: i128) -> Option<i128> {
         self.coefficients.iter().enumerate().try_fold(
             self.constant,
@@ -181,7 +190,8 @@ struct ModularLoopComposition {
     index: SlotId,
     modulus: i64,
     recurrence_maximum: i64,
-    expression: AffineLoopExpression,
+    pair: AffineLoopExpression,
+    quad: Option<AffineLoopExpression>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1950,29 +1960,35 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
                 return None;
             }
         }
-        let a = original.coefficients[recurrence.0];
-        let b = original.coefficients[trip.index.0];
-        let mut composed = original.scale(a.checked_add(1)?)?;
-        composed.coefficients[recurrence.0] = a.checked_mul(a)?;
-        composed.constant = composed.constant.checked_add(b)?;
+        let pair = original.compose_twice(recurrence, trip.index, 1)?;
         let recurrence_maximum = (i32::MAX as i128).max(*modulus as i128 - 1);
-        // The helper's separate actual-input guard supplies this nonnegative
-        // domain; no sign fact is borrowed from the full signed range plan.
-        // Nonnegative coefficients make every original intermediate/product
-        // bounded by these totals. The first remainder is then in [0,m-1],
-        // invariants stay fixed, and unit-step trip bounds keep I in-domain.
-        // Both original steps and the composition must fit signed i64.
+        // The actual-input guard supplies the nonnegative domain. Remainders
+        // stay in that domain and the trip bound keeps the index in range.
+        // The range plan proves the original operations independently. The
+        // nonnegative totals bound every product and partial sum we emit.
         if original.maximum(recurrence, recurrence_maximum)? > i64::MAX as i128
-            || composed.maximum(recurrence, recurrence_maximum)? > i64::MAX as i128
+            || pair.maximum(recurrence, recurrence_maximum)? > i64::MAX as i128
         {
             return None;
         }
+        // The first pair advances the index by two. Compose using that stride,
+        // and keep the proved pair if the wider expression or budget fails.
+        let quad = count
+            .checked_mul(4)
+            .and_then(|work| self.range_work?.borrow_mut().spend_optional(work))
+            .and_then(|()| pair.compose_twice(recurrence, trip.index, 2))
+            .filter(|expression| {
+                expression
+                    .maximum(recurrence, recurrence_maximum)
+                    .is_some_and(|maximum| maximum <= i64::MAX as i128)
+            });
         Some(ModularLoopComposition {
             recurrence,
             index: trip.index,
             modulus: *modulus,
             recurrence_maximum: i64::try_from(recurrence_maximum).ok()?,
-            expression: composed,
+            pair,
+            quad,
         })
     }
 
@@ -1999,8 +2015,27 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
             })
             .collect::<Vec<_>>()
             .join(" && ");
-        let mut terms = composition
-            .expression
+        out.push_str(&format!(
+            "  /* pair-composed affine remainder; logical iterations are unchanged */\n  size_t __ku_pair_iterations=({guard}) ? (__ku_trip_iterations & ~(size_t)1u) : 0u;\n"
+        ));
+        if let Some(quad) = &composition.quad {
+            out.push_str(
+                "  /* four-composed affine remainder; logical iterations are unchanged */\n  size_t __ku_quad_iterations=__ku_pair_iterations & ~(size_t)3u;\n  for (;result.iterations<__ku_quad_iterations;result.iterations+=4u) {\n",
+            );
+            self.emit_modular_loop_step(out, composition, quad, 4);
+        }
+        out.push_str("  for (;result.iterations<__ku_pair_iterations;result.iterations+=2u) {\n");
+        self.emit_modular_loop_step(out, composition, &composition.pair, 2);
+    }
+
+    fn emit_modular_loop_step(
+        &self,
+        out: &mut COutput,
+        composition: &ModularLoopComposition,
+        expression: &AffineLoopExpression,
+        stride: usize,
+    ) {
+        let mut terms = expression
             .coefficients
             .iter()
             .enumerate()
@@ -2009,12 +2044,9 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
                 format!("(INT64_C({coefficient})*{})", self.place(SlotId(slot)))
             })
             .collect::<Vec<_>>();
-        terms.push(format!("INT64_C({})", composition.expression.constant));
+        terms.push(format!("INT64_C({})", expression.constant));
         out.push_str(&format!(
-            "  /* pair-composed affine remainder; logical iterations are unchanged */\n  size_t __ku_pair_iterations=({guard}) ? (__ku_trip_iterations & ~(size_t)1u) : 0u;\n  for (;result.iterations<__ku_pair_iterations;result.iterations+=2u) {{\n"
-        ));
-        out.push_str(&format!(
-            "  {}=(int64_t)((uint64_t)({}) % UINT64_C({}));\n  {}={}+INT64_C(2);\n  }}\n",
+            "  {}=(int64_t)((uint64_t)({}) % UINT64_C({}));\n  {}={}+INT64_C({stride});\n  }}\n",
             self.place(composition.recurrence),
             terms.join("+"),
             composition.modulus,
