@@ -3828,7 +3828,8 @@ static int ku_http_task_slice_interrupted(void* raw) {
 }
 #endif
 /* Persistent owner reactor. Kernel payloads are unique 64-bit registration
- * tokens, never pointers to mutable/recycled slots or truncated generations.
+ * tokens. The low bits locate an owner-local slot and the full token must
+ * match before the event is accepted. Connection generations stay separate.
  * Strict idle sockets have one READ registration and one indexed heap item;
  * they are absent from the owner's per-turn work and interest traversal. */
 #if defined(KU_HTTP_PERSISTENT_EVENT_LOOP)
@@ -3840,20 +3841,20 @@ typedef struct {
   int registered,poll_index;
   size_t resource_slot;
 } KuHttpRegistration;
-typedef struct { uint64_t token; size_t entry; } KuHttpRegistrationHash;
 typedef struct {
-  size_t entry;
+  uint32_t entry,epoch;
   uint64_t token,generation;
   KuHttpSocket fd;
   short events;
 } KuHttpReadyEvent;
 typedef struct KuHttpReactor {
-  int descriptor,fault,slots,work_count,idle_count,idle_initial_count,draining;
-  size_t capacity,hash_capacity,fd_capacity,fd_count,old_net_count,ready_count,pending_base;
-  uint64_t next_token;
+  int descriptor,slots,work_count,idle_count,idle_initial_count,draining;
+  uint32_t epoch;
+  unsigned char fault,renew;
+  size_t capacity,fd_limit,fd_capacity,fd_count,old_net_count,ready_count,pending_base;
+  uint64_t token_stride;
   KuHttpActiveSet* active;
   KuHttpRegistration* registrations;
-  KuHttpRegistrationHash* hash;
   /* Slot+1, not a truncated fd/token. Zero is empty; keys live in registrations. */
   uint32_t* fd_entries;
   int* work;
@@ -3868,7 +3869,7 @@ typedef struct KuHttpReactor {
 #if defined(__APPLE__)
 typedef char KuHttpReactorTokenWidth[(sizeof(uintptr_t)>=sizeof(uint64_t))?1:-1];
 #endif
-static size_t ku_http_reactor_hash_capacity(size_t capacity) {
+static size_t ku_http_reactor_fd_limit(size_t capacity) {
   size_t result=8u;
   while(result<capacity*2u) result*=2u;
   return result;
@@ -3876,55 +3877,21 @@ static size_t ku_http_reactor_hash_capacity(size_t capacity) {
 static size_t ku_http_reactor_storage_bytes(size_t slots,size_t net) {
   size_t capacity=slots+3u+net;
   return sizeof(KuHttpReactor)+capacity*sizeof(KuHttpRegistration)
-      +ku_http_reactor_hash_capacity(capacity)*(sizeof(KuHttpRegistrationHash)+sizeof(uint32_t))
+      +ku_http_reactor_fd_limit(capacity)*sizeof(uint32_t)
       +slots*2u*sizeof(int);
 }
 static size_t ku_http_reactor_pending_storage_bytes(size_t slots,size_t net,size_t pending) {
   size_t before=slots+3u+net,after=before+pending;
   return ku_http_reactor_storage_bytes(slots,net)
       +pending*sizeof(KuHttpRegistration)
-      +(ku_http_reactor_hash_capacity(after)-ku_http_reactor_hash_capacity(before))*(sizeof(KuHttpRegistrationHash)+sizeof(uint32_t));
-}
-static size_t ku_http_reactor_hash_start(const KuHttpReactor* r,uint64_t token) {
-  token^=token>>30; token*=UINT64_C(0xbf58476d1ce4e5b9);
-  token^=token>>27; token*=UINT64_C(0x94d049bb133111eb); token^=token>>31;
-  return (size_t)token&(r->hash_capacity-1u);
+      +(ku_http_reactor_fd_limit(after)-ku_http_reactor_fd_limit(before))*sizeof(uint32_t);
 }
 static size_t ku_http_reactor_lookup(const KuHttpReactor* r,uint64_t token) {
   if(!token || token==UINT64_MAX) return SIZE_MAX;
-  size_t start=ku_http_reactor_hash_start(r,token);
-  for(size_t i=0;i<r->hash_capacity;i++) {
-    const KuHttpRegistrationHash* item=&r->hash[(start+i)&(r->hash_capacity-1u)];
-    if(!item->token) break;
-    if(item->token==token) return item->entry;
-  }
-  return SIZE_MAX;
-}
-static int ku_http_reactor_hash_add(KuHttpReactor* r,uint64_t token,size_t entry) {
-  size_t start=ku_http_reactor_hash_start(r,token);
-  for(size_t i=0;i<r->hash_capacity;i++) {
-    size_t at=(start+i)&(r->hash_capacity-1u);
-    if(!r->hash[at].token) {r->hash[at]=(KuHttpRegistrationHash){token,entry};return 1;}
-  }
-  return 0;
-}
-static void ku_http_reactor_hash_remove(KuHttpReactor* r,uint64_t token) {
-  size_t start=ku_http_reactor_hash_start(r,token);
-  for(size_t i=0;i<r->hash_capacity;i++) {
-    KuHttpRegistrationHash* item=&r->hash[(start+i)&(r->hash_capacity-1u)];
-    if(!item->token) return;
-    if(item->token==token) {
-      /* Back-shift the finite probe cluster. Repeated request turnover must
-       * not fill the table with tombstones and turn stale lookup into O(cap). */
-      size_t mask=r->hash_capacity-1u,hole=(start+i)&mask,at=(hole+1u)&mask;
-      for(size_t moved=0;moved<r->hash_capacity && r->hash[at].token;moved++,at=(at+1u)&mask) {
-        size_t home=ku_http_reactor_hash_start(r,r->hash[at].token);
-        if(((at-home)&mask)>=((hole-home)&mask)) {r->hash[hole]=r->hash[at];hole=at;}
-      }
-      r->hash[hole]=(KuHttpRegistrationHash){0,0};return;
-    }
-  }
-  r->fault=1;
+  size_t index=(size_t)(token&(r->token_stride-1u));
+  if(index>=r->capacity) return SIZE_MAX;
+  const KuHttpRegistration* entry=&r->registrations[index];
+  return entry->registered && entry->token==token?index:SIZE_MAX;
 }
 /* Owner-local fd index. At most one logical registration owns a numeric fd:
  * a successful NEW replaces a retired external resource before old events are
@@ -3933,7 +3900,10 @@ static void ku_http_reactor_hash_remove(KuHttpReactor* r,uint64_t token) {
  * tombstones. Full storage/charge is reserved at startup. The logical prefix
  * grows before kernel ADD without any new allocation or failure timing. */
 static size_t ku_http_reactor_fd_start(const KuHttpReactor* r,KuHttpSocket fd) {
-  return ku_http_reactor_hash_start(r,(uint64_t)(uintptr_t)fd)&(r->fd_capacity-1u);
+  uint64_t key=(uint64_t)(uintptr_t)fd;
+  key^=key>>30; key*=UINT64_C(0xbf58476d1ce4e5b9);
+  key^=key>>27; key*=UINT64_C(0x94d049bb133111eb); key^=key>>31;
+  return (size_t)key&(r->fd_capacity-1u);
 }
 static size_t ku_http_reactor_fd_bucket(KuHttpReactor* r,KuHttpSocket fd) {
   size_t start=ku_http_reactor_fd_start(r,fd);
@@ -3967,7 +3937,7 @@ static void ku_http_reactor_fd_remove(KuHttpReactor* r,size_t index) {
  * identity, and retained high-water storage/charge is reported unchanged. */
 static int ku_http_reactor_fd_prepare(KuHttpReactor* r) {
   if(r->fd_count<r->fd_capacity/2u)return 1;
-  if(r->fd_capacity>=r->hash_capacity) {r->fault=1;return 0;}
+  if(r->fd_capacity>=r->fd_limit) {r->fault=1;return 0;}
   size_t grown=r->fd_capacity*2u;
   memset(r->fd_entries,0,grown*sizeof(*r->fd_entries));r->fd_capacity=grown;
   size_t count=0;
@@ -3992,7 +3962,16 @@ static int ku_http_reactor_fd_oracle(KuHttpReactor* r,KuHttpSocket fd,size_t exp
   return found==expected;
 }
 #endif
-static int ku_http_reactor_kernel(KuHttpReactor* r,KuHttpRegistration* entry,
+static int ku_http_reactor_open(void) {
+#if defined(__linux__)
+  return epoll_create1(EPOLL_CLOEXEC);
+#else
+  int descriptor=kqueue();
+  if(descriptor>=0 && fcntl(descriptor,F_SETFD,FD_CLOEXEC)<0) {close(descriptor);return -1;}
+  return descriptor;
+#endif
+}
+static int ku_http_reactor_kernel(int descriptor,const KuHttpRegistration* entry,
     KuHttpSocket fd,short events,uint64_t token,int remove) {
   /* Task-net owns its sockets and can close one during pump/interests, before
    * the owner reconciles the previous snapshot. That removes its old kernel
@@ -4006,11 +3985,11 @@ static int ku_http_reactor_kernel(KuHttpReactor* r,KuHttpRegistration* entry,
   event.data.u64=token;
   int operation=remove?EPOLL_CTL_DEL:entry->registered?EPOLL_CTL_MOD:EPOLL_CTL_ADD;
   int status;
-  do { status=epoll_ctl(r->descriptor,operation,fd,remove?NULL:&event); }
+  do { status=epoll_ctl(descriptor,operation,fd,remove?NULL:&event); }
   while(status<0 && errno==EINTR);
   int error=errno;
   return !status || (remove && (error==ENOENT
-      || (error==EBADF && r->descriptor>=0 && fcntl(r->descriptor,F_GETFD)>=0)));
+      || (error==EBADF && descriptor>=0 && fcntl(descriptor,F_GETFD)>=0)));
 #else
   /* READ is removed while a live handler pauses it. Its real 25ms SO_ERROR
    * deadline remains in the owner maintenance loop; FIN is not cancellation. */
@@ -4027,12 +4006,12 @@ static int ku_http_reactor_kernel(KuHttpReactor* r,KuHttpRegistration* entry,
     EV_SET(&change,(uintptr_t)fd,filters[i],want?(EV_ADD|EV_ENABLE):EV_DELETE,0,0,
         (void*)(uintptr_t)token);
     int status;
-    do { status=kevent(r->descriptor,&change,1,NULL,0,NULL); }
+    do { status=kevent(descriptor,&change,1,NULL,0,NULL); }
     while(status<0 && errno==EINTR);
     if(status<0) {
       int error=errno;
       if(!want && error==ENOENT) continue;
-      if(remove && error==EBADF && r->descriptor>=0 && fcntl(r->descriptor,F_GETFD)>=0) continue;
+      if(remove && error==EBADF && descriptor>=0 && fcntl(descriptor,F_GETFD)>=0) continue;
       return 0;
     }
   }
@@ -4043,13 +4022,12 @@ static void ku_http_reactor_delete(KuHttpReactor* r,size_t index) {
   if(index>=r->capacity) {r->fault=1;return;}
   KuHttpRegistration* entry=&r->registrations[index];
   if(!entry->registered) return;
-  if(!ku_http_reactor_kernel(r,entry,entry->fd,0,entry->token,1)) r->fault=1;
-  ku_http_reactor_hash_remove(r,entry->token);
+  if(!ku_http_reactor_kernel(r->descriptor,entry,entry->fd,0,entry->token,1)) r->fault=1;
   ku_http_reactor_fd_remove(r,index);
 #if defined(KU_HTTP_REACTOR_FD_ORACLE)
   KuHttpSocket removed_fd=entry->fd;
 #endif
-  *entry=(KuHttpRegistration){0};
+  *entry=(KuHttpRegistration){.token=entry->token};
 #if defined(KU_HTTP_REACTOR_FD_ORACLE)
   if(!ku_http_reactor_fd_oracle(r,removed_fd,SIZE_MAX))r->fault=1;
 #endif
@@ -4063,8 +4041,7 @@ static void ku_http_reactor_retire_fd_aliases(KuHttpReactor* r,size_t current,Ku
   if(i==current || i>=r->capacity || !r->registrations[i].registered
       || r->registrations[i].fd!=fd) {r->fault=1;return;}
   KuHttpRegistration* old=&r->registrations[i];
-  ku_http_reactor_hash_remove(r,old->token);
-  *old=(KuHttpRegistration){0};
+  *old=(KuHttpRegistration){.token=old->token};
 
 }
 static void ku_http_reactor_interest(KuHttpReactor* r,size_t index,
@@ -4073,24 +4050,30 @@ static void ku_http_reactor_interest(KuHttpReactor* r,size_t index,
   KuHttpRegistration* entry=&r->registrations[index];
   if(fd==KU_HTTP_INVALID_SOCKET) {ku_http_reactor_delete(r,index);return;}
   if(entry->registered && entry->fd==fd && entry->generation==generation) {
-    if(entry->events!=events && !ku_http_reactor_kernel(r,entry,fd,events,entry->token,0)) r->fault=1;
+    if(entry->events!=events && !ku_http_reactor_kernel(r->descriptor,entry,fd,events,entry->token,0)) r->fault=1;
     entry->events=events;entry->poll_index=poll_index;return;
   }
   ku_http_reactor_delete(r,index);
-  if(r->next_token>=UINT64_MAX-1u) {r->fault=1;return;}
-  uint64_t token=++r->next_token;
-  if(!ku_http_reactor_hash_add(r,token,index)) {r->fault=1;return;}
+  if(r->fault) return;
+  /* Keep exhausted interests in the ordinary FD lifecycle until the owner
+   * renews the descriptor. The all-ones tag is never valid for dispatch. */
+  uint64_t token=UINT64_MAX;
+  if(entry->token>=UINT64_MAX-r->token_stride) r->renew=1;
+  else token=r->token_stride+(entry->token?entry->token:(uint64_t)index);
   /* Preflight before changing the kernel. This owner cannot concurrently
    * mutate the index, so a successful NEW can publish without a fallible insert. */
-  if(!ku_http_reactor_fd_prepare(r)) {ku_http_reactor_hash_remove(r,token);return;}
+  if(!ku_http_reactor_fd_prepare(r)) return;
   size_t bucket=ku_http_reactor_fd_bucket(r,fd);
-  if(bucket==SIZE_MAX) {ku_http_reactor_hash_remove(r,token);r->fault=1;return;}
+  if(bucket==SIZE_MAX) {r->fault=1;return;}
 #if defined(KU_HTTP_REACTOR_FD_ORACLE)
   size_t expected=r->fd_entries[bucket]?(size_t)r->fd_entries[bucket]-1u:SIZE_MAX;
-  if(!ku_http_reactor_fd_oracle(r,fd,expected)) {ku_http_reactor_hash_remove(r,token);r->fault=1;return;}
+  if(!ku_http_reactor_fd_oracle(r,fd,expected)) {r->fault=1;return;}
 #endif
-  if(!ku_http_reactor_kernel(r,entry,fd,events,token,0)) {
-    ku_http_reactor_hash_remove(r,token);r->fault=1;return;
+  /* kevent can install one filter before a second filter fails. Consume the
+   * token before entering the kernel so partial failure cannot recycle it. */
+  entry->token=token;
+  if(!ku_http_reactor_kernel(r->descriptor,entry,fd,events,token,0)) {
+    r->fault=1;return;
   }
   int new_fd=!r->fd_entries[bucket];
   ku_http_reactor_retire_fd_aliases(r,index,fd,bucket);
@@ -4204,12 +4187,41 @@ static unsigned long long ku_http_reactor_idle_deadline(const KuHttpReactor* r) 
   return r->idle_count?ku_http_reactor_connection_idle_deadline(&r->active->connections[r->idle_heap[0]]):UINT64_MAX;
 }
 static int ku_http_reactor_event_valid(const KuHttpReactor* r,const KuHttpReadyEvent* event) {
-  if(event->entry>=r->capacity) return 0;
+  if(event->epoch!=r->epoch || event->entry>=r->capacity) return 0;
   const KuHttpRegistration* entry=&r->registrations[event->entry];
   return entry->registered && entry->token==event->token && entry->generation==event->generation && entry->fd==event->fd;
 }
+static int ku_http_reactor_renew(KuHttpReactor* r) {
+  if(r->epoch==UINT32_MAX) {errno=EOVERFLOW;return 0;}
+  int descriptor=ku_http_reactor_open();
+  if(descriptor<0) return 0;
+  const KuHttpRegistration fresh={0};
+  for(size_t i=0;i<r->capacity;i++) {
+    const KuHttpRegistration* entry=&r->registrations[i];
+    if(entry->registered && !ku_http_reactor_kernel(descriptor,&fresh,entry->fd,entry->events,r->token_stride+i,0)) {
+      int error=errno;
+      close(descriptor);errno=error;return 0;
+    }
+  }
+  close(r->descriptor);
+  r->descriptor=descriptor;r->epoch++;r->renew=0;
+  for(size_t i=0;i<r->capacity;i++) {
+    KuHttpRegistration* entry=&r->registrations[i];
+    entry->token=entry->registered?r->token_stride+i:0u;
+  }
+  return 1;
+}
 static int ku_http_reactor_wait(KuHttpReactor* r,KuHttpPollFd* items,int timeout_ms) {
   r->ready_count=0;if(r->fault) {errno=EIO;return -1;}
+  /* The owner has consumed the old batch and reconciled all borrowed Task
+   * sockets before entering here. Both backends are level-triggered, so the
+   * replacement reports current readiness on the same live descriptors. */
+  int renewed=r->renew;
+  if(renewed) {
+    if(!ku_http_reactor_renew(r)) {r->fault=1;return -1;}
+    /* Rearming can spend time from the owner's deadline calculation. */
+    timeout_ms=0;
+  }
 #if defined(__linux__)
   int selected=epoll_wait(r->descriptor,r->events,(int)KU_HTTP_READY_BATCH,timeout_ms);
 #else
@@ -4217,7 +4229,8 @@ static int ku_http_reactor_wait(KuHttpReactor* r,KuHttpPollFd* items,int timeout
   if(timeout_ms>=0) {duration.tv_sec=timeout_ms/1000;duration.tv_nsec=(timeout_ms%1000)*1000000L;}
   int selected=kevent(r->descriptor,NULL,0,r->events,(int)KU_HTTP_READY_BATCH,timeout_ms<0?NULL:&duration);
 #endif
-  if(selected<=0) return selected;
+  /* After renewal, do not certify an idle slice from an old deadline. */
+  if(selected<=0) return renewed && !selected?1:selected;
   int valid=0;
   for(int i=0;i<selected;i++) {
 #if defined(__linux__)
@@ -4230,9 +4243,9 @@ static int ku_http_reactor_wait(KuHttpReactor* r,KuHttpPollFd* items,int timeout
         |((r->events[i].flags&EV_ERROR)?POLLERR:0)|((r->events[i].flags&EV_EOF)?POLLHUP:0));
 #endif
     size_t index=ku_http_reactor_lookup(r,token);if(index==SIZE_MAX) continue;
-    KuHttpRegistration* entry=&r->registrations[index];if(!entry->registered || entry->token!=token) continue;
+    KuHttpRegistration* entry=&r->registrations[index];
     if(index<(size_t)r->slots) {
-      r->ready[r->ready_count++]=(KuHttpReadyEvent){index,token,entry->generation,entry->fd,events};
+      r->ready[r->ready_count++]=(KuHttpReadyEvent){(uint32_t)index,r->epoch,token,entry->generation,entry->fd,events};
     } else if(entry->poll_index>=0) items[entry->poll_index].revents|=events;
     valid++;
   }
@@ -4242,8 +4255,8 @@ static int ku_http_reactor_wait(KuHttpReactor* r,KuHttpPollFd* items,int timeout
 }
 static void ku_http_reactor_destroy(KuHttpReactor* r) {
   if(r->descriptor>=0) close(r->descriptor);
-  free(r->registrations);free(r->hash);free(r->fd_entries);free(r->work);free(r->idle_heap);
-  r->descriptor=-1;r->registrations=NULL;r->hash=NULL;r->fd_entries=NULL;r->work=NULL;r->idle_heap=NULL;
+  free(r->registrations);free(r->fd_entries);free(r->work);free(r->idle_heap);
+  r->descriptor=-1;r->registrations=NULL;r->fd_entries=NULL;r->work=NULL;r->idle_heap=NULL;
 }
 static int ku_http_reactor_init_pending(KuHttpReactor* r,KuHttpActiveSet* active,size_t net,size_t pending) {
   memset(r,0,sizeof(*r));r->descriptor=-1;r->slots=active->capacity;r->active=active;
@@ -4253,19 +4266,14 @@ static int ku_http_reactor_init_pending(KuHttpReactor* r,KuHttpActiveSet* active
       || net>UINT32_MAX-3u-(size_t)r->slots
       || pending>UINT32_MAX-3u-(size_t)r->slots-net)return 0;
   r->pending_base=(size_t)r->slots+3u+net;
-  r->capacity=r->pending_base+pending;r->hash_capacity=ku_http_reactor_hash_capacity(r->capacity);
-  r->fd_capacity=r->hash_capacity<32u?r->hash_capacity:32u;
+  r->capacity=r->pending_base+pending;r->fd_limit=ku_http_reactor_fd_limit(r->capacity);
+  r->token_stride=(uint64_t)(r->fd_limit/2u);
+  r->fd_capacity=r->fd_limit<32u?r->fd_limit:32u;
   r->registrations=(KuHttpRegistration*)calloc(r->capacity,sizeof(*r->registrations));
-  r->hash=(KuHttpRegistrationHash*)calloc(r->hash_capacity,sizeof(*r->hash));
-  r->fd_entries=(uint32_t*)calloc(r->hash_capacity,sizeof(*r->fd_entries));
+  r->fd_entries=(uint32_t*)calloc(r->fd_limit,sizeof(*r->fd_entries));
   r->work=(int*)calloc((size_t)r->slots,sizeof(int));r->idle_heap=(int*)calloc((size_t)r->slots,sizeof(int));
-#if defined(__linux__)
-  r->descriptor=epoll_create1(EPOLL_CLOEXEC);
-#else
-  r->descriptor=kqueue();
-  if(r->descriptor>=0 && fcntl(r->descriptor,F_SETFD,FD_CLOEXEC)<0) {close(r->descriptor);r->descriptor=-1;}
-#endif
-  if(r->descriptor<0 || !r->registrations || !r->hash || !r->fd_entries || (r->slots && (!r->work || !r->idle_heap))) {
+  r->descriptor=ku_http_reactor_open();
+  if(r->descriptor<0 || !r->registrations || !r->fd_entries || (r->slots && (!r->work || !r->idle_heap))) {
     ku_http_reactor_destroy(r);return 0;
   }
   active->reactor=r;return 1;

@@ -8452,9 +8452,87 @@ static void fixture_free(void* value) {
 }
 #define calloc fixture_calloc
 #define free fixture_free
+static int fixture_rearm_failure_fd=-1,fixture_rearm_failure_descriptor=-1;
+#if defined(__linux__)
+static int fixture_epoll_ctl(int descriptor,int operation,int fd,struct epoll_event* event) {
+  if(operation==EPOLL_CTL_ADD && fd==fixture_rearm_failure_fd) {
+    fixture_rearm_failure_descriptor=descriptor;errno=EIO;return -1;
+  }
+  return epoll_ctl(descriptor,operation,fd,event);
+}
+#define epoll_ctl fixture_epoll_ctl
+#else
+static int fixture_fail_kqueue_write;
+static int fixture_kevent(int descriptor,const struct kevent* changes,int change_count,
+    struct kevent* events,int event_count,const struct timespec* timeout) {
+  if(change_count==1 && changes[0].filter==EVFILT_WRITE && (changes[0].flags&EV_ADD)
+      && (fixture_fail_kqueue_write || (int)changes[0].ident==fixture_rearm_failure_fd)) {
+    if(!fixture_fail_kqueue_write) fixture_rearm_failure_descriptor=descriptor;
+    errno=EIO;return -1;
+  }
+  return kevent(descriptor,changes,change_count,events,event_count,timeout);
+}
+#define kevent(...) fixture_kevent(__VA_ARGS__)
+#endif
 "#;
     let checks = r#"
 #define CHECK(c) do {if(!(c)){fprintf(stderr,"persistent owner line %d: %s\n",__LINE__,#c);return 1;}}while(0)
+static int fixture_token_limit_and_failed_install(void) {
+  KuHttpConnection connections[5]={{0}};KuHttpActiveSet active={connections,5,NULL};KuHttpReactor r;
+  CHECK(ku_http_reactor_init(&r,&active,0u));
+  CHECK(r.capacity==8u && r.token_stride==8u);
+  int pair[2];CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
+#if defined(__APPLE__)
+  fixture_fail_kqueue_write=1;
+  ku_http_reactor_interest(&r,0u,pair[0],KU_HTTP_POLL_READ|KU_HTTP_POLL_WRITE,1u,-1);
+  fixture_fail_kqueue_write=0;
+  uint64_t failed=r.registrations[0].token;
+  CHECK(r.fault && failed && ku_http_reactor_lookup(&r,failed)==SIZE_MAX);
+  /* READ was installed before WRITE failed and must not reuse its token. */
+  r.fault=0;
+#endif
+  ku_http_reactor_interest(&r,0u,pair[0],KU_HTTP_POLL_READ,1u,-1);
+  uint64_t token=r.registrations[0].token;
+  CHECK(!r.fault && ku_http_reactor_lookup(&r,token)==0u);
+#if defined(__APPLE__)
+  CHECK(token!=failed && ku_http_reactor_lookup(&r,failed)==SIZE_MAX);
+#endif
+  CHECK(ku_http_reactor_lookup(&r,token+r.token_stride)==SIZE_MAX);
+  ku_http_reactor_delete(&r,0u);
+  r.registrations[7].token=UINT64_MAX-r.token_stride;
+  ku_http_reactor_interest(&r,7u,pair[0],KU_HTTP_POLL_READ,2u,-1);
+  CHECK(!r.fault && r.renew && r.registrations[7].registered);
+  CHECK(r.registrations[7].token==UINT64_MAX);
+  CHECK(ku_http_reactor_lookup(&r,0u)==SIZE_MAX && ku_http_reactor_lookup(&r,UINT64_MAX)==SIZE_MAX);
+  CHECK(ku_http_reactor_wait(&r,NULL,1000)==1 && !r.renew && !r.fault && r.epoch==1u);
+  CHECK(ku_http_reactor_wait(&r,NULL,0)==0);
+  CHECK(ku_http_reactor_lookup(&r,r.token_stride+7u)==7u);
+  CHECK(!close(pair[0]) && !close(pair[1]));ku_http_reactor_destroy(&r);
+  CHECK(!fixture_live_allocs && !fixture_live_bytes);return 0;
+}
+static int fixture_renew_failure_keeps_old_descriptor(void) {
+  KuHttpConnection connections[2]={{0}};KuHttpActiveSet active={connections,2,NULL};KuHttpReactor r;
+  CHECK(ku_http_reactor_init(&r,&active,0u));
+  int first[2],second[2];CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,first));
+  CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,second));
+  ku_http_reactor_interest(&r,0u,first[0],KU_HTTP_POLL_READ,1u,-1);
+  uint64_t first_token=r.registrations[0].token;
+  r.registrations[1].token=(UINT64_MAX&~(r.token_stride-1u))+1u;
+  ku_http_reactor_interest(&r,1u,second[0],KU_HTTP_POLL_READ|KU_HTTP_POLL_WRITE,2u,-1);
+  CHECK(!r.fault && r.renew && r.registrations[1].token==UINT64_MAX);
+  int descriptor=r.descriptor;
+  fixture_rearm_failure_fd=second[0];errno=0;
+  CHECK(ku_http_reactor_wait(&r,NULL,0)==-1 && errno==EIO);
+  fixture_rearm_failure_fd=-1;
+  CHECK(r.fault && r.renew && r.epoch==0u && r.descriptor==descriptor && !r.ready_count);
+  CHECK(fixture_rearm_failure_descriptor>=0 && fixture_rearm_failure_descriptor!=descriptor);
+  CHECK(fcntl(fixture_rearm_failure_descriptor,F_GETFD)==-1 && errno==EBADF);
+  CHECK(fcntl(descriptor,F_GETFD)>=0 && ku_http_reactor_lookup(&r,first_token)==0u);
+  ku_http_reactor_delete(&r,1u);ku_http_reactor_delete(&r,0u);
+  CHECK(!close(first[0]) && !close(first[1]) && !close(second[0]) && !close(second[1]));
+  ku_http_reactor_destroy(&r);
+  CHECK(!fixture_live_allocs && !fixture_live_bytes);return 0;
+}
 static int fixture_fd_index_clusters(void) {
   KuHttpConnection connections[8]={{0}};KuHttpActiveSet active={connections,8,NULL};KuHttpReactor r;
   CHECK(ku_http_reactor_init(&r,&active,0u));
@@ -8479,18 +8557,18 @@ static int fixture_fd_index_clusters(void) {
         CHECK(at!=SIZE_MAX && r.fd_entries[at]==other+1u);
       }
     }
-    for(size_t i=0;i<r.hash_capacity;i++)CHECK(!r.fd_entries[i]);
+    for(size_t i=0;i<r.fd_limit;i++)CHECK(!r.fd_entries[i]);
   }
   /* A full/corrupt index must fail closed after a bounded probe, not spin. */
   r.registrations[0]=(KuHttpRegistration){keys[0],1u,0,0,1,-1,0};
-  for(size_t i=0;i<r.hash_capacity;i++)r.fd_entries[i]=1u;
+  for(size_t i=0;i<r.fd_limit;i++)r.fd_entries[i]=1u;
   CHECK(ku_http_reactor_fd_bucket(&r,keys[1])==SIZE_MAX && r.fault);
   ku_http_reactor_destroy(&r);CHECK(!fixture_live_allocs && !fixture_live_bytes);
   /* Low activity touches only the charged table prefix. Growth is a bounded
      in-place rebuild, without extra malloc or a lower maximum registration cap. */
   KuHttpConnection larger[64]={{0}};KuHttpActiveSet more={larger,64,NULL};
   CHECK(ku_http_reactor_init(&r,&more,0u));
-  size_t calls=fixture_alloc_calls,full=r.hash_capacity;
+  size_t calls=fixture_alloc_calls,full=r.fd_limit;
   CHECK(r.fd_capacity==32u && full>32u && !r.fd_count);
   for(size_t i=0;i<40u;i++) {
     CHECK(ku_http_reactor_fd_prepare(&r));
@@ -8505,23 +8583,23 @@ static int fixture_fd_index_clusters(void) {
   }
   CHECK(r.fd_capacity==128u && fixture_alloc_calls==calls && r.fd_count==40u);
   for(size_t i=0;i<40u;i++) {ku_http_reactor_fd_remove(&r,i);r.registrations[i]=(KuHttpRegistration){0};}
-  CHECK(!r.fault && !r.fd_count && r.fd_capacity==128u && r.hash_capacity==full);
+  CHECK(!r.fault && !r.fd_count && r.fd_capacity==128u && r.fd_limit==full);
   for(size_t i=0;i<full;i++)CHECK(!r.fd_entries[i]);
   ku_http_reactor_destroy(&r);CHECK(!fixture_live_allocs && !fixture_live_bytes);
   puts("http-persistent-fd-index-collision-backshift-ok");return 0;
 }
 static int fixture_fd_index_init_failures(void) {
-  for(size_t fail=1u;fail<=5u;fail++) {
+  for(size_t fail=1u;fail<=4u;fail++) {
     KuHttpConnection connections[1]={{0}};KuHttpActiveSet active={connections,1,NULL};KuHttpReactor r;
     fixture_alloc_calls=0;fixture_fail_alloc=fail;
     CHECK(!ku_http_reactor_init(&r,&active,1u));
-    CHECK(r.descriptor==-1 && !r.registrations && !r.hash && !r.fd_entries && !r.work && !r.idle_heap);
+    CHECK(r.descriptor==-1 && !r.registrations && !r.fd_entries && !r.work && !r.idle_heap);
     CHECK(!active.reactor && !fixture_live_allocs && !fixture_live_bytes);
   }
   fixture_fail_alloc=0;fixture_alloc_calls=0;
   KuHttpConnection connections[1]={{0}};KuHttpActiveSet active={connections,1,NULL};KuHttpReactor r;
   CHECK(ku_http_reactor_init_pending(&r,&active,1u,2u));
-  CHECK(fixture_alloc_calls==5u);
+  CHECK(fixture_alloc_calls==4u);
   CHECK(fixture_live_bytes==ku_http_reactor_pending_storage_bytes(1u,1u,2u)-sizeof(r));
   ku_http_reactor_destroy(&r);CHECK(!fixture_live_allocs && !fixture_live_bytes);
   CHECK(!ku_http_reactor_init(&r,&active,(size_t)UINT32_MAX));
@@ -8724,26 +8802,71 @@ int main(int argc,char** argv) {
     CHECK(reactor.ready[i].generation==UINT64_MAX-10u);found=1;
   }
   CHECK(found && read(recycled,&byte,1)==1 && byte=='b');
-  /* Exercise finite open-address back-shift deletion across repeated churn.
-   * It must preserve every other live full-width token and leave no tombstones. */
+  /* Retire and reuse the same slot while other registrations remain live. */
+  uint64_t retired=0u;
   for(uint64_t round=0;round<1024u;round++) {
-    for(uint64_t i=0;i<4u;i++) CHECK(ku_http_reactor_hash_add(&reactor,UINT64_C(1000000)+round*4u+i,6u));
-    for(uint64_t i=0;i<4u;i++) {
-      uint64_t token=UINT64_C(1000000)+round*4u+i;
-      CHECK(ku_http_reactor_lookup(&reactor,token)==6u);ku_http_reactor_hash_remove(&reactor,token);
-      CHECK(ku_http_reactor_lookup(&reactor,token)==SIZE_MAX);
-      CHECK(ku_http_reactor_lookup(&reactor,reactor.registrations[0].token)==0u);
-      CHECK(ku_http_reactor_lookup(&reactor,reactor.registrations[1].token)==1u);
-    }
+    ku_http_reactor_interest(&reactor,6u,first[1],KU_HTTP_POLL_READ,round,-1);
+    uint64_t token=reactor.registrations[6].token;
+    CHECK(!reactor.fault && ku_http_reactor_lookup(&reactor,token)==6u);
+    CHECK(ku_http_reactor_lookup(&reactor,retired)==SIZE_MAX);
+    ku_http_reactor_delete(&reactor,6u);retired=token;
+    CHECK(ku_http_reactor_lookup(&reactor,retired)==SIZE_MAX);
+    CHECK(ku_http_reactor_lookup(&reactor,reactor.registrations[0].token)==0u);
+    CHECK(ku_http_reactor_lookup(&reactor,reactor.registrations[1].token)==1u);
   }
-  CHECK(!reactor.fault);
-  reactor.next_token=UINT64_MAX-1u;
+  CHECK(!reactor.fault && ku_http_reactor_lookup(&reactor,reactor.token_stride+reactor.capacity)==SIZE_MAX);
+  CHECK(ku_http_reactor_lookup(&reactor,UINT64_MAX)==SIZE_MAX);
+  /* Preserve a cached event whose tag, FD and connection generation will
+   * all have identical values after the old kernel queue is closed. */
+  CHECK(write(second[1],"c",1)==1 && ku_http_reactor_wait(&reactor,items,1000)>0);
+  KuHttpReadyEvent previous_epoch={0};found=0;
+  for(size_t i=0;i<reactor.ready_count;i++)if(reactor.ready[i].entry==1u) {
+    previous_epoch=reactor.ready[i];found=1;
+  }
+  CHECK(found && ku_http_reactor_event_valid(&reactor,&previous_epoch));
+  uint64_t last=(UINT64_MAX&~(reactor.token_stride-1u))+5u;
+  reactor.registrations[5].token=last-reactor.token_stride;
   ku_http_reactor_interest(&reactor,5u,first[1],KU_HTTP_POLL_READ,0,-1);
-  CHECK(reactor.fault && !reactor.registrations[5].registered);
+  CHECK(!reactor.fault && ku_http_reactor_lookup(&reactor,last)==5u);
+  ku_http_reactor_delete(&reactor,5u);
+  ku_http_reactor_interest(&reactor,5u,first[1],KU_HTTP_POLL_READ,0,-1);
+  CHECK(!reactor.fault && reactor.renew && reactor.registrations[5].registered);
+  CHECK(reactor.registrations[5].token==UINT64_MAX && ku_http_reactor_lookup(&reactor,last)==SIZE_MAX);
+  ku_http_reactor_interest(&reactor,2u,replacement[1],KU_HTTP_POLL_READ,2u,-1);
+  CHECK(!reactor.fault && reactor.registrations[2].registered);
+  /* Borrowed network FDs can retire after renewal was requested. Reconcile
+   * the recycled numeric FD before entering wait, just like Task-net. */
+  int borrowed[2],successor[2];
+  CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,borrowed) && !socketpair(AF_UNIX,SOCK_STREAM,0,successor));
+  ku_http_reactor_interest(&reactor,6u,borrowed[0],KU_HTTP_POLL_READ,3u,0);
+  CHECK(!reactor.fault && !close(borrowed[0]) && dup2(successor[0],borrowed[0])==borrowed[0]);
+  CHECK(!close(successor[0]));
+  ku_http_reactor_delete(&reactor,6u);
+  reactor.registrations[6].token=(UINT64_MAX&~(reactor.token_stride-1u))+6u;
+  ku_http_reactor_interest(&reactor,6u,borrowed[0],KU_HTTP_POLL_READ,4u,0);
+  CHECK(!reactor.fault && reactor.registrations[6].token==UINT64_MAX);
+  CHECK(write(successor[1],"d",1)==1);items[0].revents=0;
+  CHECK(ku_http_reactor_wait(&reactor,items,1000)>0);
+  CHECK(!reactor.renew && reactor.epoch==1u && !reactor.fault);
+  CHECK(ku_http_reactor_lookup(&reactor,reactor.token_stride+5u)==5u);
+  CHECK(ku_http_reactor_lookup(&reactor,reactor.token_stride+2u)==2u);
+  CHECK(ku_http_reactor_lookup(&reactor,reactor.token_stride+6u)==6u);
+  CHECK((items[0].revents&KU_HTTP_POLL_READ) && read(borrowed[0],&byte,1)==1 && byte=='d');
+  ku_http_reactor_delete(&reactor,6u);
+  CHECK(!close(borrowed[0]) && !close(borrowed[1]) && !close(successor[1]));
+  CHECK(reactor.registrations[1].token==previous_epoch.token);
+  CHECK(!ku_http_reactor_event_valid(&reactor,&previous_epoch));
+  found=0;
+  for(size_t i=0;i<reactor.ready_count;i++)if(reactor.ready[i].entry==1u) {
+    CHECK(ku_http_reactor_event_valid(&reactor,&reactor.ready[i]));found=1;
+  }
+  CHECK(found && read(second[0],&byte,1)==1 && byte=='c');
   for(int i=0;i<4;i++) {ku_http_reactor_forget(&connections[i]);ku_http_reactor_retire(&connections[i]);}
   CHECK(!reactor.idle_count && !reactor.work_count);
   CHECK(!close(recycled) && !close(first[1]) && !close(second[0]) && !close(second[1]) && !close(replacement[1]));
   ku_http_reactor_destroy(&reactor);
+  CHECK(!fixture_token_limit_and_failed_install());
+  CHECK(!fixture_renew_failure_keeps_old_descriptor());
   puts("http-persistent-owner-generation-idle-ok");return 0;
 }
 "#;
