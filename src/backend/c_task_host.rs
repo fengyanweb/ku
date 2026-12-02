@@ -651,7 +651,7 @@ static int ku_task_outcome_empty(KuTaskAdapterOutcomeV1* output, uint32_t kind) 
     case 7: if (output->value.string_array.ok || output->value.string_array.value.data || output->value.string_array.value.len || output->value.string_array.value.capacity) return 0; error=&output->value.string_array.error; break;
 #if defined(KU_TASK_HTTP_TYPES)
     case 8: if (output->value.http_response.ok || output->value.http_response.value.status
-        || output->value.http_response.value.headers
+        || KU_HTTP_RESPONSE_MAP(output->value.http_response.value)
         || !ku_task_outcome_empty_string(output->value.http_response.value.content_type)
         || !ku_task_outcome_empty_string(output->value.http_response.value.body)
         || !ku_task_outcome_empty_string(output->value.http_response.value.location)) return 0;

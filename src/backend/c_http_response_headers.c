@@ -11,14 +11,20 @@ static void __ku_http_response_oom(void) {
 static void ku_drop_struct___ku_http_response(KuStruct___ku_http_response* v) {
   if (!v) return;
   ku_string_drop(&v->content_type); ku_string_drop(&v->body); ku_string_drop(&v->location);
-  ku_object_drop(v->headers); *v=(KuStruct___ku_http_response){0};
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
+  ku_object_drop(v->headers);
+#endif
+  *v=(KuStruct___ku_http_response){0};
 }
 static bool __ku_http_response_try_clone(KuStruct___ku_http_response v,KuStruct___ku_http_response* out) {
   *out=(KuStruct___ku_http_response){.status=v.status};
   if(!ku_object_string_try_clone(v.content_type,&out->content_type)
       || !ku_object_string_try_clone(v.body,&out->body)
       || !ku_object_string_try_clone(v.location,&out->location)
-      || (v.headers && !ku_object_try_clone(v.headers,&out->headers))) {
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
+      || (v.headers && !ku_object_try_clone(v.headers,&out->headers))
+#endif
+      ) {
     ku_drop_struct___ku_http_response(out); return false;
   }
   return true;
@@ -30,7 +36,7 @@ static KuStruct___ku_http_response ku_clone_struct___ku_http_response(KuStruct__
 }
 static KuObject* __ku_http_response_headers_read(KuStruct___ku_http_response v) {
   KuObject* map=NULL;
-  if(v.headers) { if(!ku_object_try_clone(v.headers,&map)) __ku_http_response_oom(); return map; }
+  if(KU_HTTP_RESPONSE_MAP(v)) { if(!ku_object_try_clone(KU_HTTP_RESPONSE_MAP(v),&map)) __ku_http_response_oom(); return map; }
   if(!ku_object_try_new(0,&map)) {__ku_http_response_oom();return NULL;}
   const char* names[2]={"content-type","location"}; KuString values[2]={v.content_type,v.location};
   for(size_t i=0;i<2;i++) if(values[i].len) {
@@ -45,10 +51,12 @@ static KuObject* __ku_http_response_headers_read(KuStruct___ku_http_response v) 
 oom:
   ku_object_drop(map);__ku_http_response_oom();return NULL;
 }
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
 static KuObject* __ku_http_response_headers_mut(KuStruct___ku_http_response* v) {
   if(!v->headers) v->headers=__ku_http_response_headers_read(*v);
   return v->headers;
 }
+#endif
 static KuValue __ku_http_response_public_value(KuStruct___ku_http_response v) {
   KuObject* map=NULL;KuObject* headers=__ku_http_response_headers_read(v);KuString body={0};
   if(!headers)return ku_v_null();
@@ -81,6 +89,7 @@ static KuValue __ku_http_headers_get(KuObject* headers, KuString key) {
   return result;
 }
 
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
 /* Structural public objects meet the typed native ABI only at an existing
  * expected-HttpResponse boundary. An owned conversion transfers leaves before
  * retiring the outer map; a View conversion preserves the original owner. */
@@ -131,6 +140,8 @@ static KuStruct___ku_http_response __ku_http_response_from_value_owned(KuValue v
 static KuStruct___ku_http_response __ku_http_response_from_value_view(KuValue value) {
   return __ku_http_response_from_object_view(value.tag==KU_OBJECT?value.as.o:NULL);
 }
+
+#endif
 
 /* `req.params`/`req.query`/`req.headers` `.field` read: an owned KuString copy of
    the string value, or an empty string when the key is absent (the interpreter's

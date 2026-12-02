@@ -5009,7 +5009,7 @@ pub(super) fn empty_value_expr(ty: &IrType, place: &str) -> KuResult<String> {
             .map(|name| empty_value_expr(&IrType::Str, &format!("({place}).{name}")))
             .collect::<KuResult<Vec<_>>>()?;
         return Ok(format!(
-            "!({place}).status && !({place}).headers && ({})",
+            "!({place}).status && !KU_HTTP_RESPONSE_MAP({place}) && ({})",
             leaves.join(") && (")
         ));
     }

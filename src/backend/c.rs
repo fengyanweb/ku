@@ -20,6 +20,8 @@ mod compression;
 mod database_budget;
 #[path = "c_http_short.rs"]
 mod http_short;
+#[path = "c_http_response_storage.rs"]
+mod http_response_storage;
 #[path = "c_http_status.rs"]
 mod http_status;
 #[path = "c_input.rs"]
@@ -359,6 +361,7 @@ pub fn generate_mixed_http_c_source(
             enums: Vec::new(),
         },
         options,
+        false,
     )
 }
 
@@ -367,7 +370,7 @@ pub(crate) fn generate_mixed_http_task_c_source(
     native: &crate::ir::task_lower::NativeTaskProgram,
     options: &CBackendOptions,
 ) -> KuResult<String> {
-    generate_mixed_http_with_layouts(program, &native.tasks, &native.layouts, options)
+    generate_mixed_http_with_layouts(program, &native.tasks, &native.layouts, options, true)
 }
 
 fn generate_mixed_http_with_layouts(
@@ -375,6 +378,7 @@ fn generate_mixed_http_with_layouts(
     frames: &crate::ir::task::TaskProgram,
     layouts: &IrLayoutTable,
     options: &CBackendOptions,
+    source_closed: bool,
 ) -> KuResult<String> {
     task_mixed::validate(program, frames)?;
     if !program_uses_http(program) || frames.functions.is_empty() {
@@ -426,11 +430,12 @@ fn generate_mixed_http_with_layouts(
         combined = extended;
         &combined
     };
-    generate_c_source_with_frames_bounded(
+    generate_c_source_with_frames_bounded_mode(
         program,
         options,
         MAX_GENERATED_C_BYTES,
         Some((frames, &plan, None)),
+        source_closed,
     )
 }
 
@@ -520,10 +525,26 @@ fn generate_c_source_with_frames_bounded(
         Option<crate::ir::task::TaskFunctionId>,
     )>,
 ) -> KuResult<String> {
+    generate_c_source_with_frames_bounded_mode(program, options, byte_limit, frames, false)
+}
+
+// Raw/public frame emission keeps the complete response ABI. Only the source
+// CLI entry can request the closed-program proof; failure retains the same ABI.
+fn generate_c_source_with_frames_bounded_mode(
+    program: &IrProgram,
+    options: &CBackendOptions,
+    byte_limit: usize,
+    frames: Option<(
+        &crate::ir::task::TaskProgram,
+        &crate::ir::task::TaskFramePlan,
+        Option<crate::ir::task::TaskFunctionId>,
+    )>,
+    source_closed: bool,
+) -> KuResult<String> {
     // Generation only builds source and rebuilds invocation-local symbol
     // registries. An optional range candidate must not reduce output admission.
     task_range::generate_with_fallback(|| {
-        generate_c_source_with_frames_attempt(program, options, byte_limit, frames)
+        generate_c_source_with_frames_attempt(program, options, byte_limit, frames, source_closed)
     })
 }
 
@@ -536,6 +557,7 @@ fn generate_c_source_with_frames_attempt(
         &crate::ir::task::TaskFramePlan,
         Option<crate::ir::task::TaskFunctionId>,
     )>,
+    source_closed: bool,
 ) -> KuResult<String> {
     crate::ir::verify_borrow_contract(program)?;
     sync::validate_program(program)?;
@@ -973,7 +995,16 @@ fn generate_c_source_with_frames_attempt(
     // Object-valued typed arrays need KuObject/KuValue to be complete before
     // their typed KuArray helper bodies call ku_object_{clone,drop,move}.
     emit_late_array_typedefs(&mut out, &abi_program)?;
-    emit_http_types(&mut out, &abi_program, !program.functions.is_empty())?;
+    let compact_response = source_closed
+        && frames.is_some_and(|(tasks, _, entry)| {
+            entry.is_none() && http_response_storage::proven(program, tasks)
+        });
+    emit_http_types(
+        &mut out,
+        &abi_program,
+        !program.functions.is_empty(),
+        compact_response,
+    )?;
     emit_closure_types(
         &mut out,
         aggregate_closures,
@@ -6011,7 +6042,7 @@ fn emit_json_typed_writer(out: &mut COutput, ty: &IrType, program: &IrProgram) -
         }
         IrType::Named(name) if name == "__ku_http_response" => {
             out.push_str("  if(!ku_json_write_byte(output,'{',error) || !ku_json_write_string(output,ku_string_static((const uint8_t*)\"body\",4),error) || !ku_json_write_byte(output,':',error) || !ku_json_write_value(output,ku_v_str(value.body),depth+1,error) || !ku_json_write_byte(output,',',error) || !ku_json_write_string(output,ku_string_static((const uint8_t*)\"headers\",7),error) || !ku_json_write_byte(output,':',error))return false;\n");
-            out.push_str("  if(value.headers) {if(!ku_json_write_value(output,ku_v_object(value.headers),depth+1,error))return false;} else {\n    if(!ku_json_write_byte(output,'{',error))return false; bool comma=false; KuString fields[2]={value.content_type,value.location}; const char* names[2]={\"content-type\",\"location\"};\n    for(size_t i=0;i<2;i++)if(fields[i].len){if(comma&&!ku_json_write_byte(output,',',error))return false;comma=true;if(!ku_json_write_string(output,ku_string_static((const uint8_t*)names[i],strlen(names[i])),error)||!ku_json_write_byte(output,':',error)||!ku_json_write_value(output,ku_v_str(fields[i]),depth+2,error))return false;}if(!ku_json_write_byte(output,'}',error))return false;\n  }\n");
+            out.push_str("  if(KU_HTTP_RESPONSE_MAP(value)) {if(!ku_json_write_value(output,ku_v_object(KU_HTTP_RESPONSE_MAP(value)),depth+1,error))return false;} else {\n    if(!ku_json_write_byte(output,'{',error))return false; bool comma=false; KuString fields[2]={value.content_type,value.location}; const char* names[2]={\"content-type\",\"location\"};\n    for(size_t i=0;i<2;i++)if(fields[i].len){if(comma&&!ku_json_write_byte(output,',',error))return false;comma=true;if(!ku_json_write_string(output,ku_string_static((const uint8_t*)names[i],strlen(names[i])),error)||!ku_json_write_byte(output,':',error)||!ku_json_write_value(output,ku_v_str(fields[i]),depth+2,error))return false;}if(!ku_json_write_byte(output,'}',error))return false;\n  }\n");
             out.push_str("  return ku_json_write_byte(output,',',error)&&ku_json_write_string(output,ku_string_static((const uint8_t*)\"status\",6),error)&&ku_json_write_byte(output,':',error)&&ku_json_write_value(output,ku_v_int(value.status),depth+1,error)&&ku_json_write_byte(output,'}',error);\n}\n");
         }
         IrType::Named(name) if name == "__ku_error_type" => {
@@ -16333,7 +16364,12 @@ fn inst_uses_http(inst: &IrInst) -> bool {
 /// Result ABI and value-ownership paths pick them up automatically). Emitted
 /// before the Result ABI so `KuResult_struct___ku_http_response` can embed the
 /// response struct.
-fn emit_http_types(out: &mut COutput, program: &IrProgram, synchronous: bool) -> KuResult<()> {
+fn emit_http_types(
+    out: &mut COutput,
+    program: &IrProgram,
+    synchronous: bool,
+    compact_response: bool,
+) -> KuResult<()> {
     out.check()?;
     if !program_uses_http(program) {
         return Ok(());
@@ -16341,8 +16377,20 @@ fn emit_http_types(out: &mut COutput, program: &IrProgram, synchronous: bool) ->
     // Function prototypes and closure signatures may return/borrow the opaque
     // server pointer before the socket runtime completes its private layout.
     out.push_str("typedef struct KuHttpServer KuHttpServer;\n");
+    out.push_str(if compact_response {
+        "#define KU_HTTP_RESPONSE_HAS_HEADER_MAP 0\n"
+    } else {
+        "#define KU_HTTP_RESPONSE_HAS_HEADER_MAP 1\n"
+    });
     out.push_str(
-        "typedef struct { int64_t status; KuString content_type; KuString body; KuString location; KuObject* headers; } KuStruct___ku_http_response;\n\
+        "typedef struct { int64_t status; KuString content_type; KuString body; KuString location;\n\
+         #if KU_HTTP_RESPONSE_HAS_HEADER_MAP\n  KuObject* headers;\n#endif\n\
+         } KuStruct___ku_http_response;\n\
+         /* Internal accesses have side-effect-free response places. The compact\n\
+          * source certificate proves no owner can carry a response map. */\n\
+         #if KU_HTTP_RESPONSE_HAS_HEADER_MAP\n\
+         #define KU_HTTP_RESPONSE_MAP(value) ((value).headers)\n\
+         #else\n#define KU_HTTP_RESPONSE_MAP(value) ((KuObject*)NULL)\n#endif\n\
          static KuStruct___ku_http_response ku_move_struct___ku_http_response(KuStruct___ku_http_response* v) { KuStruct___ku_http_response r = *v; *v = (KuStruct___ku_http_response){0}; return r; }\n\
          typedef struct { KuString method; KuString path; KuString body; KuObject* params; KuObject* query; KuObject* headers; } KuStruct___ku_http_request;\n\
          static KuStruct___ku_http_request ku_move_struct___ku_http_request(KuStruct___ku_http_request* v) { KuStruct___ku_http_request r = *v; *v = (KuStruct___ku_http_request){0}; return r; }\n\

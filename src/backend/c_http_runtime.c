@@ -1,4 +1,7 @@
 #define KU_NATIVE_RUNTIME_HTTP_SOCKET 1
+#if !KU_HTTP_RESPONSE_HAS_HEADER_MAP && !defined(KU_HTTP_ONLY_PROVEN_TASK_ROUTES)
+#error "compact HTTP response requires closed generated Task routes"
+#endif
 #if !defined(_WIN32)
 #include <sys/uio.h>
 #endif
@@ -832,6 +835,7 @@ static KuStruct___ku_http_response ku_http_response_from_result(KuResult_struct_
 /* Object-returning handlers retain their original callable ABI and ownership.
  * Adapt only after their one invocation, before the owner's ordinary finish
  * poll, response admission and output handoff. No environment is replaced. */
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
 static KuStruct___ku_http_response __ku_http_response_from_object_result(KuResult_struct___ku_object result) {
   if(result.ok) {
     KuStruct___ku_http_response response=__ku_http_response_from_object_owned(ku_object_move(&result.value));
@@ -848,6 +852,7 @@ static KuStruct___ku_http_response __ku_http_response_from_value_result(KuResult
   failure.error=ku_error_move(&result.error);
   return ku_http_response_from_result(failure);
 }
+#endif
 #endif
 static int ku_http_field_value_safe(const uint8_t* ptr, size_t len) {
   for (size_t i = 0; i < len; i++) {
@@ -1792,7 +1797,7 @@ static int __ku_http_response_map_bytes(KuObject* map,size_t* total) {
 }
 static size_t ku_http_buffer_admit_response(KuHttpBufferBudget* budget, KuStruct___ku_http_response* response, KuHttpFailure* failure) {
   size_t response_charge = 0;
-  __ku_http_headers_flatten(response->headers);
+  __ku_http_headers_flatten(KU_HTTP_RESPONSE_MAP(*response));
   KuString response_strings[3] = { response->body, response->content_type, response->location };
   int response_fits = 1;
   for (int index=0; index<3; index++) if (response_strings[index].storage == KU_STRING_OWNED) {
@@ -1800,7 +1805,7 @@ static size_t ku_http_buffer_admit_response(KuHttpBufferBudget* budget, KuStruct
     if (bytes > SIZE_MAX - response_charge) { response_fits = 0; break; }
     response_charge += bytes;
   }
-  if (!response_fits || !__ku_http_response_map_bytes(response->headers,&response_charge) || !ku_http_buffer_reserve(budget, response_charge)) {
+  if (!response_fits || !__ku_http_response_map_bytes(KU_HTTP_RESPONSE_MAP(*response),&response_charge) || !ku_http_buffer_reserve(budget, response_charge)) {
     if (failure) { failure->reason=KU_HTTP_ERROR_PROJECTION; failure->stage=4; }
     ku_drop_struct___ku_http_response(response);
     *response = ku_http_status_response(503, "Service Unavailable");
@@ -2129,7 +2134,9 @@ typedef struct { const char* bytes; size_t length; } KuHttpPart;
 typedef struct {
   KuStruct___ku_http_response response;
   size_t charge;
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
   uint8_t* header_storage;
+#endif
   /* Status is normalized to 100..599 before formatting. The longest private
      reason is 31 bytes, so the complete status line including NUL needs 47. */
   char first[64]; char last[128];
@@ -2359,10 +2366,12 @@ static void ku_http_connection_close(KuHttpConnection* connection) {
   free(connection->carry); connection->carry = NULL;
   ku_http_buffer_refund(connection->budget, connection->carry_length); connection->carry_length = 0;
   ku_http_input_drop(&connection->input);
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
   if (connection->output.header_storage) {
     free(connection->output.header_storage);
     connection->output.header_storage=NULL;
   }
+#endif
   ku_drop_struct___ku_http_response(&connection->output.response);
   ku_http_buffer_refund(connection->budget, connection->output.charge); connection->output.charge = 0;
   if (connection->job) ku_http_queue_cancel_job(connection->job);
@@ -2395,6 +2404,7 @@ static void ku_http_connection_close(KuHttpConnection* connection) {
   connection->reactor=reactor; connection->work_position=-1; connection->idle_position=-1;
 #endif
 }
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
 static uint8_t __ku_http_wire_lower(uint8_t c){return c>='A'&&c<='Z'?(uint8_t)(c+32):c;}
 static int __ku_http_wire_header_compare(const void* a,const void* b) {
   const KuEntry* x=*(const KuEntry* const*)a;const KuEntry* y=*(const KuEntry* const*)b;
@@ -2440,6 +2450,7 @@ int __ku_http_wire_headers(KuObject* map,KuHttpBufferBudget* budget,uint8_t** st
   for(size_t i=0;i<count;i++){KuEntry* e=sorted[i];for(size_t j=0;j<e->key.len;j++)dest[offset++]=(char)__ku_http_wire_lower(e->key.ptr[j]);memcpy(dest+offset,": ",2);offset+=2;memcpy(dest+offset,e->value.as.s.ptr,e->value.as.s.len);offset+=e->value.as.s.len;memcpy(dest+offset,"\r\n",2);offset+=2;}
   *storage=memory;*capacity=cap;*bytes=dest;*length=wire;return 1;
 }
+#endif
 static void ku_http_connection_response(KuHttpConnection* connection, KuHttpServer* server, KuStruct___ku_http_response response, size_t response_charge, int admitted) {
   ku_http_request_cancel_pending(connection);
 #if defined(__APPLE__)
@@ -2448,12 +2459,14 @@ static void ku_http_connection_response(KuHttpConnection* connection, KuHttpServ
   free(connection->header); connection->header = NULL;
   ku_http_buffer_refund(connection->budget, connection->capacity); connection->capacity = 0;
   ku_http_input_drop(&connection->input);
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
   if (connection->output.header_storage) free(connection->output.header_storage);
+#endif
   ku_drop_struct___ku_http_response(&connection->output.response);
   ku_http_buffer_refund(connection->budget, connection->output.charge); connection->output.charge = 0;
   memset(&connection->output, 0, sizeof(connection->output));
   if (response.status < 100 || response.status > 599 ||
-      (!response.headers && (!ku_http_field_value_safe(response.content_type.ptr, response.content_type.len) ||
+      (!KU_HTTP_RESPONSE_MAP(response) && (!ku_http_field_value_safe(response.content_type.ptr, response.content_type.len) ||
       !ku_http_field_value_safe(response.location.ptr, response.location.len)))) {
     ku_drop_struct___ku_http_response(&response);
     ku_http_buffer_refund(connection->budget, response_charge); response_charge = 0; admitted = 1;
@@ -2462,6 +2475,7 @@ static void ku_http_connection_response(KuHttpConnection* connection, KuHttpServ
     connection->failure.stage=4;
   }
   if (!admitted) response_charge = ku_http_buffer_admit_response(connection->budget, &response, &connection->failure);
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
   const char* header_bytes=NULL;size_t header_length=0;
   if (response.headers) {
     size_t header_capacity=0;
@@ -2473,6 +2487,7 @@ static void ku_http_connection_response(KuHttpConnection* connection, KuHttpServ
     }
     response_charge+=header_capacity;
   }
+#endif
   connection->output.charge = response_charge;
   connection->keep_alive = connection->keep_alive && response.status >= 200 && response.status < 400;
   KuHttpOutput* output = &connection->output;
@@ -2486,13 +2501,15 @@ static void ku_http_connection_response(KuHttpConnection* connection, KuHttpServ
     ku_http_connection_close(connection); return;
   }
   ku_http_output_part(output, output->first, (size_t)first_length);
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
   if(response.headers)ku_http_output_part(output,header_bytes,header_length);
-  if (!response.headers && response.content_type.len) {
+#endif
+  if (!KU_HTTP_RESPONSE_MAP(response) && response.content_type.len) {
     ku_http_output_part(output, "content-type: ", 14);
     ku_http_output_part(output, (const char*)response.content_type.ptr, response.content_type.len);
     ku_http_output_part(output, "\r\n", 2);
   }
-  if (!response.headers && response.location.len) {
+  if (!KU_HTTP_RESPONSE_MAP(response) && response.location.len) {
     ku_http_output_part(output, "location: ", 10);
     ku_http_output_part(output, (const char*)response.location.ptr, response.location.len);
     ku_http_output_part(output, "\r\n", 2);
@@ -2546,7 +2563,9 @@ static void ku_http_connection_next_request(KuHttpConnection* connection, KuHttp
   }
   if (connection->job) { ku_http_job_release(connection->job); connection->job = NULL; }
   ku_http_request_lease_release(connection);
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
   if (connection->output.header_storage) free(connection->output.header_storage);
+#endif
   ku_drop_struct___ku_http_response(&connection->output.response);
   ku_http_buffer_refund(connection->budget, connection->output.charge); connection->output.charge = 0;
   memset(&connection->output, 0, sizeof(connection->output));

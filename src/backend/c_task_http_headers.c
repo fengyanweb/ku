@@ -30,8 +30,8 @@ static uint32_t ku_task_host_http_header_get(KuTaskAdapterHostV1* host,
     const KuStruct___ku_http_response* response,KuString key,KuString* output) {
   if(!response || !output || !ku_task_http_header_string(key))return KU_TASK_DRIVER_INVALID_ARGUMENT;
   KuString found={0};int present=0;
-  if(response->headers) {
-    KuValue* value=ku_object_get(response->headers,key);
+  if(KU_HTTP_RESPONSE_MAP(*response)) {
+    KuValue* value=ku_object_get(KU_HTTP_RESPONSE_MAP(*response),key);
     if(value && value->tag==KU_STR){found=value->as.s;present=1;}
   } else if(ku_string_equal(key,ku_string_static((const uint8_t*)"content-type",12)) && response->content_type.len) {
     found=response->content_type;present=1;
@@ -41,6 +41,7 @@ static uint32_t ku_task_host_http_header_get(KuTaskAdapterHostV1* host,
   if(!present)return KU_TASK_HTTP_MISSING_HEADER;
   return ku_task_host_clone_string(host,found,output);
 }
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
 /* The caller's key and value remain live, including all rejected operations.
  * Existing maps update in place: at most two strings and one growth table are
  * added, never a clone of the whole map. A new map is published only after its
@@ -101,3 +102,5 @@ failed:
   ku_string_drop(&copied_key);ku_string_drop(&copied_value);ku_object_drop(created);
   return ku_task_http_header_failed(host);
 }
+
+#endif

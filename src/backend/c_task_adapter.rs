@@ -208,7 +208,7 @@ fn active_http_maps(ty: &IrType, place: &str, body: &impl Fn(&str) -> String) ->
             .collect();
     }
     if crate::ir::task::http_response_type(ty) {
-        return body(&format!("({place}).headers"));
+        return format!("#if KU_HTTP_RESPONSE_HAS_HEADER_MAP\n{}#endif\n", body(&format!("({place}).headers")));
     }
     if let IrType::Result(inner) = ty {
         let body = active_http_maps(inner, &format!("({place}).value"), body);
@@ -225,7 +225,7 @@ fn active_charge(ty: &IrType, place: &str, total: &str) -> String {
     if crate::ir::task::http_response_type(ty) {
         return active_strings(ty, place, &|leaf| {
                 format!("  checked=ku_task_adapter_string_charge({leaf},&{total}); if (checked!=KU_TASK_DRIVER_OK) return checked;\n")
-            }) + &format!("  checked=ku_task_adapter_http_map_charge(({place}).headers,&{total}); if(checked!=KU_TASK_DRIVER_OK) return checked;\n");
+            }) + &format!("#if KU_HTTP_RESPONSE_HAS_HEADER_MAP\n  checked=ku_task_adapter_http_map_charge(({place}).headers,&{total}); if(checked!=KU_TASK_DRIVER_OK) return checked;\n#endif\n");
     }
     if matches!(ty, IrType::Named(name) if name == "__ku_value") {
         return format!("  checked=ku_task_json_owned_charge({place},&{total},0u); if(checked!=KU_TASK_DRIVER_OK) return checked;\n");
@@ -371,7 +371,7 @@ fn result_aliases(
             .map(|name| format!("ku_task_adapter_string_buffer(({place}).{name})"))
             .collect::<Vec<_>>()
             .join(",");
-        return Ok(format!("  if (({place}).headers) {{ KuObject* maps[1]={{({place}).headers}}; KuTaskAdapterBufferV1 strings[3]={{{leaves}}}; size_t ignored=0; uint32_t alias_checked=ku_task_adapter_http_ranges({driver},maps,1u,strings,3u,NULL,0,NULL,0,{extra},{extra_count}u,1,&ignored); if(alias_checked!=KU_TASK_DRIVER_OK)return KU_TASK_CONTROL_INVALID_ARGUMENT; }}\n")+&active_strings(ty,place,body));
+        return Ok(format!("#if KU_HTTP_RESPONSE_HAS_HEADER_MAP\n  if (({place}).headers) {{ KuObject* maps[1]={{({place}).headers}}; KuTaskAdapterBufferV1 strings[3]={{{leaves}}}; size_t ignored=0; uint32_t alias_checked=ku_task_adapter_http_ranges({driver},maps,1u,strings,3u,NULL,0,NULL,0,{extra},{extra_count}u,1,&ignored); if(alias_checked!=KU_TASK_DRIVER_OK)return KU_TASK_CONTROL_INVALID_ARGUMENT; }}\n#endif\n")+&active_strings(ty,place,body));
     }
     if let IrType::Result(inner) = ty {
         if crate::ir::task::http_response_type(inner) {

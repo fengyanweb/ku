@@ -1,0 +1,26 @@
+import {http,time,fs,json} from "std"
+async fn Owned(value:str):str! {
+ time.sleep(1)?
+ return ok(value)
+}
+async fn Reply(req:HttpRequest):HttpResponse! {
+ if(req.query.rid=="fail") fail "expected fixture error"
+ body=(await Owned("owned:"+req.query.rid))?
+ reply=http.text(body)
+ if(req.query.rid=="cancel") time.sleep(100)?
+ kind=reply.headers["content-type"]
+ if(kind!="text/plain; charset=utf-8") fail "header projection"
+ return ok(reply)
+}
+fn main():null! {
+ standalone=http.text("projected")
+ headers=standalone.headers
+ if(headers["content-type"]!="text/plain; charset=utf-8") fail "header clone"
+ encoded=json.encode(standalone)?
+ println(encoded)
+ address=fs.read("bind-address")?
+ app=http.server({max_connections:16,max_active_requests:8,max_pending_requests:8,max_buffer_bytes:1048576,handler_timeout_ms:2000,idle_timeout_ms:1000,read_header_timeout_ms:1000,write_timeout_ms:1000})
+ app.get("/ready",Reply)
+ app.listen(address)?
+ return ok(null)
+}
