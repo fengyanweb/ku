@@ -91,7 +91,21 @@ KU_TASK_HTTP_INLINE uint32_t ku_task_adapter_http_ranges_impl(KuTaskDriverV1* dr
 }
 
 #undef KU_TASK_HTTP_INLINE
-static uint32_t ku_task_adapter_http_ranges(KuTaskDriverV1* driver,
+/* Compact responses remove callers of this wrapper. Keep the validation
+ * core's 64-range local scratch in its own frame, rather than letting its
+ * newly inlined storage survive into the caller's subsequent Task start. */
+#if defined(KU_HTTP_RESPONSE_HAS_HEADER_MAP) && KU_HTTP_RESPONSE_HAS_HEADER_MAP == 0
+#if defined(_MSC_VER)
+#define KU_TASK_HTTP_RANGES_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define KU_TASK_HTTP_RANGES_NOINLINE __attribute__((noinline))
+#else
+#define KU_TASK_HTTP_RANGES_NOINLINE
+#endif
+#else
+#define KU_TASK_HTTP_RANGES_NOINLINE
+#endif
+static KU_TASK_HTTP_RANGES_NOINLINE uint32_t ku_task_adapter_http_ranges(KuTaskDriverV1* driver,
     KuObject* const* objects,size_t object_count,
     const KuTaskAdapterBufferV1* base,size_t base_count,
     const KuTaskAdapterStringVectorV1* vectors,size_t vector_count,
@@ -102,3 +116,4 @@ static uint32_t ku_task_adapter_http_ranges(KuTaskDriverV1* driver,
   }
   return ku_task_adapter_http_ranges_impl(driver,objects,object_count,base,base_count,vectors,vector_count,headers,header_count,extra,extra_count,read_leaves,total);
 }
+#undef KU_TASK_HTTP_RANGES_NOINLINE
