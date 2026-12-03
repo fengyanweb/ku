@@ -25,6 +25,8 @@ use super::{
     c_zero_initializer, unsupported,
 };
 
+#[path = "c_task_map_concat.rs"]
+mod map_concat;
 #[path = "c_task_region.rs"]
 mod scalar_region;
 
@@ -449,6 +451,9 @@ pub(super) fn emit_frames(
         let mut emitter = FrameEmitter::new(function, frame, layouts)?;
         emitter.cooperative = cooperative;
         if cooperative {
+            if frame.hosted {
+                emitter.map_concat = map_concat::prove(function);
+            }
             // The existing verifier computes liveness across every CFG edge.
             // A quantum may stop before any state, but cannot stop halfway
             // through that state's operations. Dead scalar intermediates can
@@ -516,6 +521,7 @@ struct FrameEmitter<'a> {
     range_work: Option<&'a RefCell<super::task_range::WorkBudget>>,
     range_active: Cell<bool>,
     range_fast: Cell<bool>,
+    map_concat: Option<map_concat::Projection>,
 }
 
 impl<'a> FrameEmitter<'a> {
@@ -691,6 +697,7 @@ impl<'a> FrameEmitter<'a> {
             range_work: None,
             range_active: Cell::new(false),
             range_fast: Cell::new(false),
+            map_concat: None,
         })
     }
 
@@ -2701,6 +2708,10 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
             "static uint32_t {}_drive({}* frame, const KuTaskFrameClockV1* clock, int cleanup) {{\n  uint64_t local_initialized = 0;\n",
             self.prefix, self.frame_type
         ));
+        if self.map_concat.is_some() {
+            // An invocation-local read view, never an initialized frame owner.
+            out.push_str("  KuString __ku_map_concat_view={0};\n");
+        }
         if self.cooperative {
             out.push_str("  size_t __ku_dispatch_budget=64u;\n  int __ku_charge_unchanged=1;\n");
             out.push_str("  size_t __ku_reservation_base=0,__ku_reservation_limit=0,__ku_reservation_ops=0;\n  int __ku_reservation_mode=0,__ku_reservation_open=0;\n");
@@ -3947,7 +3958,16 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
                 self.set_init(out, *dst, true);
             }
             TaskOp::StringConcat { dst, left, right } => {
-                out.push_str(&format!("  {{ uint32_t allocated=ku_task_host_concat_string((KuTaskAdapterHostV1*)clock->host,{},{},&{});\n",self.place(*left),self.place(*right),self.place(*dst)));
+                let operand = |slot| {
+                    if self.map_concat.is_some_and(|proof| {
+                        state == 0 && proof.concat == operation_id && proof.temporary == slot
+                    }) {
+                        "__ku_map_concat_view".to_string()
+                    } else {
+                        self.place(slot)
+                    }
+                };
+                out.push_str(&format!("  {{ uint32_t allocated=ku_task_host_concat_string((KuTaskAdapterHostV1*)clock->host,{},{},&{});\n",operand(*left),operand(*right),self.place(*dst)));
                 self.emit_string_allocation_check(out, "allocated")?;
                 out.push_str("  }\n");
                 self.set_init(out, *dst, true);
@@ -4266,6 +4286,18 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
                 key,
                 map,
             } => {
+                if self
+                    .map_concat
+                    .is_some_and(|proof| state == 0 && proof.lookup == operation_id)
+                {
+                    // Keep lookup and INVALID_ARGUMENT validation at their
+                    // original point. Only the intermediate owned allocation,
+                    // its charge and copy disappear; concat still reconciles
+                    // the live request owner and allocates its own output.
+                    out.push_str(&format!("  {{ KuValue* field_value=ku_object_get({}.{map},{});\n  __ku_map_concat_view=field_value && field_value->tag==KU_STR ? field_value->as.s : (KuString){{0}};\n",self.place(*request),self.place(*key)));
+                    out.push_str("  KuTaskAdapterHostV1* view_host=(KuTaskAdapterHostV1*)clock->host;\n  if (!view_host || view_host->allocation_host_bytes!=sizeof(*view_host)\n      || view_host->allocation_host_abi!=KU_TASK_ALLOCATION_HOST_ABI_VERSION\n      || !view_host->allocation_context || !view_host->reconcile_charge\n      || !view_host->ticket || !view_host->control) { frame->header.running=0; return KU_TASK_FRAME_INVALID_STATE; }\n  KuString view=__ku_map_concat_view;\n  if (view.storage==KU_STRING_STATIC) {\n    if (view.capacity || (view.len && !view.ptr)) { frame->header.running=0; return KU_TASK_FRAME_INVALID_STATE; }\n  } else if (view.storage!=KU_STRING_OWNED || view.len>view.capacity\n      || (!view.ptr && (view.len || view.capacity))) { frame->header.running=0; return KU_TASK_FRAME_INVALID_STATE; }\n  }\n");
+                    return Ok(());
+                }
                 if crate::ir::task::http_response_type(self.slot_type(*request)?) {
                     out.push_str(&format!("  {{ KuString projected={{0}}; uint32_t cloned=ku_task_host_http_header_get((KuTaskAdapterHostV1*)clock->host,&{}, {},&projected);\n",self.place(*request),self.place(*key)));
                     out.push_str("  if(cloned==KU_TASK_HTTP_MISSING_HEADER) {\n");
@@ -4692,6 +4724,11 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
     }
 
     fn emit_slot_drop(&self, out: &mut COutput, slot: SlotId) -> KuResult<()> {
+        if self.map_concat.is_some_and(|proof| proof.temporary == slot) {
+            // The eliminated slot is never written or initialized. Its local
+            // view is not an owner and must not reach any cleanup destructor.
+            return Ok(());
+        }
         if self.task_slot(slot) {
             return Ok(());
         }
