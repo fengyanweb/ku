@@ -2667,8 +2667,9 @@ static int ku_http_header_framing(const char* header, size_t scan_from, size_t n
   if (max_header<0) ordinary_end=0;
   else if ((unsigned long long)max_header<(unsigned long long)ordinary_end)
     ordinary_end=(size_t)max_header;
+  size_t scalar_until=0;
   for (size_t index=scan_from; index<needed; index++) {
-    if (index<ordinary_end && ordinary_end-index>=sizeof(uint64_t)
+    if (index>=scalar_until && index<ordinary_end && ordinary_end-index>=sizeof(uint64_t)
         && (!index || header[index-1]!='\r')) {
       uint64_t word;
       memcpy(&word,header+index,sizeof(word));
@@ -2677,6 +2678,8 @@ static int ku_http_header_framing(const char* header, size_t scan_from, size_t n
       uint64_t marks=(((cr-UINT64_C(0x0101010101010101))&~cr)
           |((lf-UINT64_C(0x0101010101010101))&~lf))&UINT64_C(0x8080808080808080);
       if (!marks) { index+=sizeof(word)-1u; continue; }
+      /* Check this marked word scalarly once, without overlapping word probes. */
+      scalar_until=index+sizeof(word);
     }
     char byte=header[index];
     if ((long long)(index+1)>max_header) return 431;
