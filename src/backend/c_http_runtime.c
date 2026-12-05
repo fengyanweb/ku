@@ -3884,6 +3884,8 @@ typedef struct KuHttpReactor {
   KuHttpReadyEvent ready[KU_HTTP_READY_BATCH];
 #if defined(__linux__)
   struct epoll_event events[KU_HTTP_READY_BATCH];
+#elif defined(__APPLE__)
+  struct kevent64_s events[KU_HTTP_READY_BATCH];
 #else
   struct kevent events[KU_HTTP_READY_BATCH];
 #endif
@@ -4024,11 +4026,18 @@ static int ku_http_reactor_kernel(int descriptor,const KuHttpRegistration* entry
      * Clear any unwanted old filter too; a kqueue ADD replaces one filter,
      * unlike epoll ADD which rejects an existing live-fd registration. */
     if(had==want && (entry->registered || remove || want)) continue;
+#if defined(__APPLE__)
+    struct kevent64_s change;
+    EV_SET64(&change,(uint64_t)fd,filters[i],want?(EV_ADD|EV_ENABLE):EV_DELETE,0,0,token,0,0);
+    int status;
+    do { status=kevent64(descriptor,&change,1,NULL,0,0,NULL); }
+#else
     struct kevent change;
     EV_SET(&change,(uintptr_t)fd,filters[i],want?(EV_ADD|EV_ENABLE):EV_DELETE,0,0,
         (void*)(uintptr_t)token);
     int status;
     do { status=kevent(descriptor,&change,1,NULL,0,NULL); }
+#endif
     while(status<0 && errno==EINTR);
     if(status<0) {
       int error=errno;
@@ -4249,7 +4258,13 @@ static int ku_http_reactor_wait(KuHttpReactor* r,KuHttpPollFd* items,int timeout
 #else
   struct timespec duration={0,0};
   if(timeout_ms>=0) {duration.tv_sec=timeout_ms/1000;duration.tv_nsec=(timeout_ms%1000)*1000000L;}
+#if defined(__APPLE__)
+  /* An immediate poll must not enter Darwin's timed-wait path. */
+  int selected=kevent64(r->descriptor,NULL,0,r->events,(int)KU_HTTP_READY_BATCH,
+      timeout_ms==0?KEVENT_FLAG_IMMEDIATE:0,timeout_ms<0?NULL:&duration);
+#else
   int selected=kevent(r->descriptor,NULL,0,r->events,(int)KU_HTTP_READY_BATCH,timeout_ms<0?NULL:&duration);
+#endif
 #endif
   /* After renewal, do not certify an idle slice from an old deadline. */
   if(selected<=0) return renewed && !selected?1:selected;
@@ -4260,7 +4275,11 @@ static int ku_http_reactor_wait(KuHttpReactor* r,KuHttpPollFd* items,int timeout
     short events=(short)(((flags&EPOLLIN)?KU_HTTP_POLL_READ:0)|((flags&EPOLLOUT)?KU_HTTP_POLL_WRITE:0)
         |((flags&EPOLLERR)?POLLERR:0)|((flags&(EPOLLHUP|EPOLLRDHUP))?POLLHUP:0));
 #else
+#if defined(__APPLE__)
+    uint64_t token=r->events[i].udata;
+#else
     uint64_t token=(uint64_t)(uintptr_t)r->events[i].udata;
+#endif
     short events=(short)((r->events[i].filter==EVFILT_READ?KU_HTTP_POLL_READ:KU_HTTP_POLL_WRITE)
         |((r->events[i].flags&EV_ERROR)?POLLERR:0)|((r->events[i].flags&EV_EOF)?POLLHUP:0));
 #endif

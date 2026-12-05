@@ -8463,6 +8463,28 @@ static int fixture_epoll_ctl(int descriptor,int operation,int fd,struct epoll_ev
 #define epoll_ctl fixture_epoll_ctl
 #else
 static int fixture_fail_kqueue_write;
+#if defined(__APPLE__)
+static unsigned int fixture_wait_flags;
+static int fixture_wait_null_timeout,fixture_bad_kqueue_changes;
+static struct timespec fixture_wait_timeout;
+static int fixture_kevent64(int descriptor,const struct kevent64_s* changes,int change_count,
+    struct kevent64_s* events,int event_count,unsigned int flags,const struct timespec* timeout) {
+  if(change_count) {
+    if(flags || timeout || event_count || change_count!=1 || changes[0].ext[0] || changes[0].ext[1])
+      fixture_bad_kqueue_changes=1;
+  } else {
+    fixture_wait_flags=flags;fixture_wait_null_timeout=timeout==NULL;
+    fixture_wait_timeout=timeout?*timeout:(struct timespec){0,0};
+  }
+  if(change_count==1 && changes[0].filter==EVFILT_WRITE && (changes[0].flags&EV_ADD)
+      && (fixture_fail_kqueue_write || (int)changes[0].ident==fixture_rearm_failure_fd)) {
+    if(!fixture_fail_kqueue_write) fixture_rearm_failure_descriptor=descriptor;
+    errno=EIO;return -1;
+  }
+  return kevent64(descriptor,changes,change_count,events,event_count,flags,timeout);
+}
+#define kevent64(...) fixture_kevent64(__VA_ARGS__)
+#else
 static int fixture_kevent(int descriptor,const struct kevent* changes,int change_count,
     struct kevent* events,int event_count,const struct timespec* timeout) {
   if(change_count==1 && changes[0].filter==EVFILT_WRITE && (changes[0].flags&EV_ADD)
@@ -8474,9 +8496,57 @@ static int fixture_kevent(int descriptor,const struct kevent* changes,int change
 }
 #define kevent(...) fixture_kevent(__VA_ARGS__)
 #endif
+#endif
 "#;
     let checks = r#"
 #define CHECK(c) do {if(!(c)){fprintf(stderr,"persistent owner line %d: %s\n",__LINE__,#c);return 1;}}while(0)
+static int fixture_darwin_immediate_poll(void) {
+#if defined(__APPLE__)
+  KuHttpConnection connections[1]={{0}};KuHttpActiveSet active={connections,1,NULL};KuHttpReactor r;
+  CHECK(ku_http_reactor_init(&r,&active,0u));
+  CHECK(sizeof(r.events[0])==sizeof(struct kevent64_s) && sizeof(r.events[0])==48u);
+  CHECK(ku_http_reactor_storage_bytes(1u,0u)==sizeof(r)+r.capacity*sizeof(KuHttpRegistration)
+      +r.fd_limit*sizeof(uint32_t)+2u*sizeof(int));
+  int pair[2];CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
+  r.registrations[0].token=UINT64_C(0x8000000000000000);
+  ku_http_reactor_interest(&r,0u,pair[0],KU_HTTP_POLL_READ,UINT64_C(0xfedcba9876543210),-1);
+  uint64_t token=r.registrations[0].token;
+  CHECK(!r.fault && token>UINT32_MAX && !fixture_bad_kqueue_changes);
+  CHECK(ku_http_reactor_wait(&r,NULL,0)==0);
+  CHECK(fixture_wait_flags==KEVENT_FLAG_IMMEDIATE && !fixture_wait_null_timeout
+      && !fixture_wait_timeout.tv_sec && !fixture_wait_timeout.tv_nsec);
+  struct timespec before,after;CHECK(!clock_gettime(CLOCK_MONOTONIC,&before));
+  CHECK(ku_http_reactor_wait(&r,NULL,5)==0);
+  CHECK(!clock_gettime(CLOCK_MONOTONIC,&after));
+  CHECK(!fixture_wait_flags && !fixture_wait_null_timeout
+      && !fixture_wait_timeout.tv_sec && fixture_wait_timeout.tv_nsec==5000000L);
+  CHECK((after.tv_sec-before.tv_sec)*INT64_C(1000000000)+after.tv_nsec-before.tv_nsec>=1000000);
+  CHECK(write(pair[1],"i",1)==1 && ku_http_reactor_wait(&r,NULL,-1)>0);
+  CHECK(!fixture_wait_flags && fixture_wait_null_timeout && r.ready_count==1u);
+  CHECK(r.ready[0].token==token && r.ready[0].generation==UINT64_C(0xfedcba9876543210)
+      && r.ready[0].fd==pair[0] && (r.ready[0].events&KU_HTTP_POLL_READ)
+      && ku_http_reactor_event_valid(&r,&r.ready[0]));
+  char byte;CHECK(read(pair[0],&byte,1)==1 && byte=='i');
+  ku_http_reactor_interest(&r,0u,pair[0],KU_HTTP_POLL_READ|KU_HTTP_POLL_WRITE,
+      UINT64_C(0xfedcba9876543210),-1);
+  CHECK(!r.fault && ku_http_reactor_wait(&r,NULL,0)>0 && fixture_wait_flags==KEVENT_FLAG_IMMEDIATE);
+  int writable=0;
+  for(size_t i=0;i<r.ready_count;i++) {
+    CHECK(r.ready[i].token==token && ku_http_reactor_event_valid(&r,&r.ready[i]));
+    writable|=(r.ready[i].events&KU_HTTP_POLL_WRITE)!=0;
+  }
+  CHECK(writable);
+  ku_http_reactor_interest(&r,0u,pair[0],KU_HTTP_POLL_READ,UINT64_C(0xfedcba9876543210),-1);
+  CHECK(!r.fault && ku_http_reactor_wait(&r,NULL,0)==0);
+  CHECK(!close(pair[1]) && ku_http_reactor_wait(&r,NULL,0)>0);
+  CHECK(r.ready_count==1u && r.ready[0].token==token
+      && (r.ready[0].events&KU_HTTP_POLL_READ) && (r.ready[0].events&POLLHUP));
+  ku_http_reactor_delete(&r,0u);
+  CHECK(!r.fault && !r.registrations[0].registered && !fixture_bad_kqueue_changes);
+  CHECK(!close(pair[0]));ku_http_reactor_destroy(&r);
+#endif
+  return 0;
+}
 static int fixture_token_limit_and_failed_install(void) {
   KuHttpConnection connections[5]={{0}};KuHttpActiveSet active={connections,5,NULL};KuHttpReactor r;
   CHECK(ku_http_reactor_init(&r,&active,0u));
@@ -8867,6 +8937,7 @@ int main(int argc,char** argv) {
   ku_http_reactor_destroy(&reactor);
   CHECK(!fixture_token_limit_and_failed_install());
   CHECK(!fixture_renew_failure_keeps_old_descriptor());
+  CHECK(!fixture_darwin_immediate_poll());
   puts("http-persistent-owner-generation-idle-ok");return 0;
 }
 "#;
