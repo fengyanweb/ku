@@ -83,6 +83,19 @@ static bool file_next_to_bridge(wchar_t output[JS_PATH_LIMIT], const wchar_t *le
                            (LPCWSTR)(const void *)&file_next_to_bridge, &owner)) return false;
     DWORD length = GetModuleFileNameW(owner, output, JS_PATH_LIMIT);
     if (!length || length >= JS_PATH_LIMIT || !absolute_path(output, length)) return false;
+    /* Node's CLI main-module resolver cannot realpath a verbatim drive path.
+       Convert only the JavaScript argv paths, after Windows has located the DLL. */
+    if (length >= 4 && wmemcmp(output, L"\\\\?\\", 4) == 0) {
+        if (length >= 8 && CompareStringOrdinal(output + 4, 4, L"UNC\\", 4, TRUE) == CSTR_EQUAL) {
+            memmove(output + 2, output + 8, (length - 7) * sizeof(*output));
+            length -= 6;
+        } else if (length >= 7 && output[5] == L':' && path_separator(output[6])) {
+            memmove(output, output + 4, (length - 3) * sizeof(*output));
+            length -= 4;
+        } else {
+            return false;
+        }
+    }
     while (length && !path_separator(output[length - 1])) --length;
     size_t suffix = wcslen(leaf);
     if (!length || suffix >= JS_PATH_LIMIT - length) return false;
