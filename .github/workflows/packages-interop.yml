@@ -86,6 +86,13 @@ jobs:
             }
             "KU_INTEROP_CC=$clang" >> $env:GITHUB_ENV
           }
+      - name: Check the Windows Node companion transport
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $node = (Get-Command node -ErrorAction Stop).Source
+          python -B tests/acceptance/javascript_windows_smoke.py --node $node
+          if ($LASTEXITCODE) { throw 'Windows Node companion transport check failed' }
       - name: Build and install the matching CLI and SDK from source
         id: install
         shell: pwsh
@@ -113,13 +120,11 @@ jobs:
           python -B tests/acceptance/foreign_interop.py --ku $env:INSTALLED_KU --node $node --target '${{ matrix.rust-host }}' --commit $env:GITHUB_SHA
           if ($LASTEXITCODE) { throw 'Installed Rust, Go or JavaScript package consumption failed' }
       - name: Consume a public Git package and previously unknown C SDK
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
         run: |
           python -B tests/acceptance/packages_interop.py --ku $env:INSTALLED_KU --public-git
           if ($LASTEXITCODE) { throw 'Installed package smoke test failed' }
       - name: Run actual C and C++ consumers in all three engines
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -152,13 +157,12 @@ jobs:
             if ($LASTEXITCODE -or (Compare-Object $wanted $got -SyncWindow 0)) { throw "Moved native provider output differed for $entry" }
           }
       - name: Run actual Python and wheel consumers in all three engines
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
         run: |
           python -B tests/acceptance/python_interop.py --ku $env:INSTALLED_KU --wheels
           if ($LASTEXITCODE) { throw 'Python package consumption failed' }
       - name: Run a bundled Python wheel app without its author interpreter
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.rust-host == 'aarch64-apple-darwin' }}
+        if: matrix.rust-host == 'aarch64-apple-darwin'
         shell: pwsh
         run: |
           python -B tests/acceptance/python_interop.py --ku $env:INSTALLED_KU --standalone-macos

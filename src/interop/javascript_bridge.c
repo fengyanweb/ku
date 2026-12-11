@@ -293,6 +293,7 @@ KU_INTEROP_EXPORT int ku_interop_call_v1(
     wchar_t *node = paths;
     wchar_t *worker = paths + JS_PATH_LIMIT;
     wchar_t *module = worker + JS_PATH_LIMIT;
+    char detail[144];
     const char *error = NULL;
     if (!find_node(node)) {
         error = "JavaScript interop requires node.exe in an absolute PATH directory or KU_INTEROP_NODE";
@@ -302,15 +303,30 @@ KU_INTEROP_EXPORT int ku_interop_call_v1(
     } else {
         JsWindowsChannel channel = {0};
         int64_t deadline = clock_ms() + TIMEOUT_MS;
-        if (!start_node(&channel, node, worker, module, operation)) {
-            error = "could not start the JavaScript interop worker";
-        } else if (!connect_node(&channel, deadline) ||
-                   !send_arguments(&channel, args, count, deadline) ||
-                   !get_response(&channel, deadline, &status, result) ||
-                   !node_exited(&channel, deadline)) {
-            error = remaining_ms(deadline) ?
-                "JavaScript interop worker stopped without a valid result" :
-                "JavaScript interop call timed out";
+        const char *phase = NULL;
+        SetLastError(ERROR_SUCCESS);
+        if (!start_node(&channel, node, worker, module, operation))
+            phase = "start";
+        else if (!connect_node(&channel, deadline))
+            phase = "connect";
+        else if (!send_arguments(&channel, args, count, deadline))
+            phase = "send arguments";
+        else if (!get_response(&channel, deadline, &status, result))
+            phase = "receive result";
+        else if (!node_exited(&channel, deadline))
+            phase = "exit";
+        if (phase) {
+            if (remaining_ms(deadline)) {
+                DWORD native = GetLastError();
+                DWORD worker_status = STILL_ACTIVE;
+                if (channel.process) GetExitCodeProcess(channel.process, &worker_status);
+                snprintf(detail, sizeof(detail),
+                         "JavaScript interop worker did not complete %s (Windows status %lu, worker exit %lu)",
+                         phase, (unsigned long)native, (unsigned long)worker_status);
+                error = detail;
+            } else {
+                error = "JavaScript interop call timed out";
+            }
         }
         close_node(&channel);
     }

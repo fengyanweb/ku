@@ -1115,7 +1115,18 @@ fn main() {
         .iter()
         .find(|block| block.id == body_block)
         .expect("for body block");
-    let continue_block = match &body.terminator {
+    let ir::IrTerminator::Jump(backedge) = body.terminator else {
+        panic!(
+            "for body must jump to its shared back-edge, got {:?}",
+            body.terminator
+        );
+    };
+    let backedge_block = function
+        .blocks
+        .iter()
+        .find(|block| block.id == backedge)
+        .expect("for back-edge block");
+    let continue_block = match &backedge_block.terminator {
         ir::IrTerminator::Safepoint { continue_block, .. } => *continue_block,
         ref other => panic!("for back-edge must poll before iterating again, got {other:?}"),
     };

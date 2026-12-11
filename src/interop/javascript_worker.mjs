@@ -6,9 +6,17 @@ function openChannel() {
     const prefix = "\\\\.\\pipe\\ku-js-";
     const name = process.argv[4];
     if (!name?.startsWith(prefix) || !/^[0-9a-f]{32}$/.test(name.slice(prefix.length))) {
-        throw new Error("invalid Windows JavaScript interop channel");
+        process.exit(72); // The launch arguments did not identify a private pipe.
     }
-    return openSync(name, "r+");
+    try {
+        return openSync(name, "r+");
+    } catch (error) {
+        // Report only a fixed bootstrap status before a channel exists.
+        if (error?.code === "ENOENT") process.exit(73);
+        if (error?.code === "EINVAL") process.exit(74);
+        if (error?.code === "EACCES" || error?.code === "EPERM") process.exit(75);
+        process.exit(76);
+    }
 }
 
 const channel = openChannel();

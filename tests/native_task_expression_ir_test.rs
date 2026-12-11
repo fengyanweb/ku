@@ -152,13 +152,13 @@ fn binary_types_match(op: TaskBinaryOp, left: &IrType, right: &IrType, output: &
 
 #[test]
 fn native_task_expression_ir_unary_exact_type_matrix() {
-    for op in [TaskUnaryOp::Negate, TaskUnaryOp::Not] {
+    for (op, operand) in [
+        (TaskUnaryOp::Negate, IrType::Int),
+        (TaskUnaryOp::Not, IrType::Bool),
+    ] {
         for input in type_cases() {
             for output in type_cases() {
-                let expected = match op {
-                    TaskUnaryOp::Negate => input == IrType::Int && output == IrType::Int,
-                    TaskUnaryOp::Not => input == IrType::Bool && output == IrType::Bool,
-                };
+                let expected = input == operand && output == operand;
                 let program = unary(op, input.clone(), output.clone());
                 assert_eq!(
                     verify_and_plan(&program, TaskLimits::default()).is_ok(),

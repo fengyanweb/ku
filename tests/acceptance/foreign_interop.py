@@ -172,9 +172,15 @@ fn main(): null! {{
     rust_package(project)
     go_package(project)
     javascript_package(project)
+    install_errors = []
     for dependency in ("rust_text", "go_text", "js_hash"):
-        stdout, _ = run([ku, "i", f"./vendor/{dependency}"], project, env)
-        assert f"@{dependency}/api" in stdout, stdout
+        try:
+            stdout, _ = run([ku, "i", f"./vendor/{dependency}"], project, env)
+            assert f"@{dependency}/api" in stdout, stdout
+        except AssertionError as error:
+            install_errors.append(f"{dependency}: {error}")
+    if install_errors:
+        raise AssertionError("\n".join(install_errors))
     lock = (project / "ku.lock").read_bytes()
     run([ku, "i", "--offline"], project, env)
     run([ku, "check", "--offline"], project, env)

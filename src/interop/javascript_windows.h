@@ -6,6 +6,7 @@
 #endif
 #include <windows.h>
 #include <bcrypt.h>
+#include <stdio.h>
 #include <wchar.h>
 
 #define JS_PATH_LIMIT 32768u
@@ -104,9 +105,11 @@ static bool finish_pending(JsChannel channel, OVERLAPPED *operation, DWORD *coun
     DWORD signal = WaitForMultipleObjects(2, wake, FALSE, remaining_ms(deadline));
     if ((signal == WAIT_OBJECT_0 || signal == WAIT_OBJECT_0 + 1) &&
         GetOverlappedResult(channel->pipe, operation, count, FALSE)) return true;
+    DWORD error = signal == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
     /* Keep the stack record and caller buffer alive until NPFS finishes cancellation. */
     CancelIoEx(channel->pipe, operation);
     GetOverlappedResult(channel->pipe, operation, count, TRUE);
+    SetLastError(error);
     return false;
 }
 
@@ -123,7 +126,10 @@ static bool channel_io(JsChannel channel, void *buffer, size_t length, bool send
                             : ReadFile(channel->pipe, next, amount, &count, &operation);
         if (!done && (GetLastError() != ERROR_IO_PENDING ||
                       !finish_pending(channel, &operation, &count, deadline))) return false;
-        if (!count || count > amount) return false;
+        if (!count || count > amount) {
+            SetLastError(ERROR_INVALID_DATA);
+            return false;
+        }
         next += count;
         length -= count;
     }
@@ -142,7 +148,10 @@ static bool connect_node(JsChannel channel, int64_t deadline) {
     }
     ULONG client = 0;
     /* A guessed pipe name cannot cause transfer to a process other than our Node. */
-    return GetNamedPipeClientProcessId(channel->pipe, &client) && client == channel->pid;
+    if (!GetNamedPipeClientProcessId(channel->pipe, &client)) return false;
+    if (client == channel->pid) return true;
+    SetLastError(ERROR_ACCESS_DENIED);
+    return false;
 }
 
 static bool open_channel(JsChannel channel, wchar_t name[64]) {

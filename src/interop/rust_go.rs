@@ -485,17 +485,29 @@ fn build_rust(
             .filter_map(|message| message["message"]["message"].as_str())
             .find_map(|message| message.strip_prefix("native-static-libs:"))
             .unwrap_or_default();
-        windows_link_args(libraries)
+        windows_link_args(libraries, cfg!(target_env = "msvc"))
     } else {
         Ok(Vec::new())
     }
 }
 
-fn windows_link_args(libraries: &str) -> KuResult<Vec<String>> {
+fn windows_link_args(libraries: &str, msvc: bool) -> KuResult<Vec<String>> {
     let mut args = Vec::new();
     for argument in libraries.split_ascii_whitespace() {
-        let name = if cfg!(target_env = "msvc") {
-            argument.strip_suffix(".lib")
+        let name = if msvc {
+            // Rustc may name an import library either as a library file or
+            // with the MSVC linker's /DEFAULTLIB shorthand.
+            const DEFAULT_LIB: &str = "/defaultlib:";
+            let default_library = argument
+                .get(..DEFAULT_LIB.len())
+                .filter(|prefix| prefix.eq_ignore_ascii_case(DEFAULT_LIB))
+                .map(|_| &argument[DEFAULT_LIB.len()..]);
+            default_library
+                .unwrap_or(argument)
+                .rsplit_once('.')
+                .filter(|(_, suffix)| suffix.eq_ignore_ascii_case("lib"))
+                .map(|(stem, _)| stem)
+                .or(default_library)
         } else {
             argument
                 .strip_prefix("-l")
@@ -515,13 +527,13 @@ fn windows_link_args(libraries: &str) -> KuResult<Vec<String>> {
                 ))
             })?;
         // Clang maps -lname to name.lib for its MSVC linker driver.
-        if cfg!(target_env = "msvc") {
+        if msvc {
             args.push(format!("-l{name}"));
         } else {
             args.push(argument.to_owned());
         }
     }
-    if cfg!(target_env = "msvc") && args.iter().any(|arg| arg == "-lmsvcrt") {
+    if msvc && args.iter().any(|arg| arg.eq_ignore_ascii_case("-lmsvcrt")) {
         // Rust uses the DLL CRT by default. The Clang driver adds libcmt
         // for a C translation unit unless its automatic CRT selection is
         // disabled. Keep the shim and Rust archive on the same CRT.
