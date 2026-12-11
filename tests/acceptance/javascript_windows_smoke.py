@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from uuid import uuid4
 
 
 HOST = r"""
@@ -66,6 +67,58 @@ export function echo(value) {
 """
 
 
+def probe_node_entry(node, install, cwd, root):
+    pipe = "\\\\.\\pipe\\ku-js-" + uuid4().hex
+    worker = str(install / "javascript_worker.mjs")
+    module = str(install / "modules" / "main.mjs")
+    for label, prefix in (("ordinary", ""), ("verbatim", "\\\\?\\")):
+        result = subprocess.run(
+            [node, prefix + worker, prefix + module, "echo", pipe],
+            cwd=cwd, env={"SystemRoot": root}, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        # The worker returns 73 when it starts and encounters the absent pipe.
+        print(f"Node entry {label} exit {result.returncode}", flush=True)
+        if result.returncode != 73 and result.stderr:
+            print(result.stderr[:2048], flush=True)
+
+
+def capture_child_startup(build, install, bridge_command, executable, environment):
+    # Recompile a disposable test copy with a separate startup stderr handle.
+    # Keep CreateProcessW arguments, pipe, job, and launch environment identical.
+    path = build / "javascript_windows.h"
+    header = path.read_text(encoding="utf-8")
+    replacements = (
+        ("startup.StartupInfo.hStdError = silence;", r"""
+    HANDLE captured = CreateFileW(L"node-startup.log", GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, CREATE_ALWAYS, 0, NULL);
+    if (captured == INVALID_HANDLE_VALUE) { CloseHandle(silence); return false; }
+    HANDLE captured_handles[] = {silence, captured};
+    startup.StartupInfo.hStdError = captured;
+"""),
+        ("&silence, sizeof(silence), NULL, NULL)",
+         "captured_handles, sizeof(captured_handles), NULL, NULL)"),
+        ("free(startup.lpAttributeList);", "free(startup.lpAttributeList);\n    CloseHandle(captured);"),
+    )
+    for before, after in replacements:
+        if header.count(before) != 1:
+            raise AssertionError("Windows Node startup fixture could not isolate stderr")
+        header = header.replace(before, after)
+    path.write_text(header, encoding="utf-8")
+    subprocess.run(bridge_command, cwd=build, check=True, timeout=30)
+    (build / "ku_bridge.dll").replace(install / "ku_bridge.dll")
+    result = subprocess.run([executable], cwd=build, env=environment,
+                            capture_output=True, text=True, check=False, timeout=10)
+    print(f"Node companion capture host exit {result.returncode}", flush=True)
+    if result.stderr:
+        print(result.stderr[:2048], flush=True)
+    captured = build / "node-startup.log"
+    if captured.is_file():
+        with captured.open("rb") as stream:
+            print(stream.read(8192).decode("utf-8", errors="replace"), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--node", required=True, type=Path)
@@ -85,11 +138,11 @@ def main():
         (build / "host.c").write_text(HOST, encoding="utf-8")
         flags = ["-std=c11", "-O2"]
         portable = ["-static", "-static-libgcc"] if gnu else []
-        subprocess.run(
-            [compiler, *flags, "-shared", *portable, '-DKU_JS_MODULE="modules/main.mjs"',
-             "javascript_bridge.c", "-o", "ku_bridge.dll", "-lbcrypt"],
-            cwd=build, check=True, timeout=30,
-        )
+        bridge_command = [
+            compiler, *flags, "-shared", *portable, '-DKU_JS_MODULE="modules/main.mjs"',
+            "javascript_bridge.c", "-o", "ku_bridge.dll", "-lbcrypt",
+        ]
+        subprocess.run(bridge_command, cwd=build, check=True, timeout=30)
         subprocess.run(
             [compiler, *flags, *portable, "host.c", "-o", "host.exe"],
             cwd=build, check=True, timeout=30,
@@ -102,11 +155,14 @@ def main():
             (build / name).rename(install / name)
         environment = dict(os.environ, KU_INTEROP_NODE=str(args.node.resolve(strict=True)),
                            KU_JS_SMOKE_PRIVATE="isolated fixture value")
+        probe_node_entry(environment["KU_INTEROP_NODE"], install.resolve(), build,
+                         os.environ["SystemRoot"])
         # Ku's interpreted loader can hand LoadLibraryExW a verbatim Unicode path.
         executable = "\\\\?\\" + str(install.resolve() / "host.exe")
         result = subprocess.run([executable], cwd=build, env=environment,
                                 capture_output=True, text=True, check=False, timeout=10)
         if result.returncode or result.stdout.strip() != "Windows JavaScript companion smoke passed":
+            capture_child_startup(build, install, bridge_command, executable, environment)
             raise SystemExit(result.stderr or "unexpected Windows JavaScript companion smoke result")
         print(result.stdout.strip())
 
