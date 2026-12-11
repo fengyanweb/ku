@@ -57,6 +57,8 @@ int main(void) {
 MODULE = """\
 import { writeSync } from 'node:fs';
 export function echo(value) {
+    if (!process.env.SystemRoot || process.env.KU_JS_SMOKE_PRIVATE !== undefined)
+        throw new Error('unexpected JavaScript companion environment');
     console.log('library output is private');
     writeSync(1, 'direct standard output is also private');
     return value;
@@ -98,7 +100,8 @@ def main():
         (modules / "main.mjs").write_text(MODULE, encoding="utf-8")
         for name in ("host.exe", "ku_bridge.dll", "javascript_worker.mjs"):
             (build / name).rename(install / name)
-        environment = dict(os.environ, KU_INTEROP_NODE=str(args.node.resolve(strict=True)))
+        environment = dict(os.environ, KU_INTEROP_NODE=str(args.node.resolve(strict=True)),
+                           KU_JS_SMOKE_PRIVATE="isolated fixture value")
         # Ku's interpreted loader can hand LoadLibraryExW a verbatim Unicode path.
         executable = "\\\\?\\" + str(install.resolve() / "host.exe")
         result = subprocess.run([executable], cwd=build, env=environment,

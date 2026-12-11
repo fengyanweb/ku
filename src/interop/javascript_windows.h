@@ -197,6 +197,13 @@ static bool append_argument(wchar_t **next, const wchar_t *limit, const wchar_t 
 }
 
 static bool launch_node(JsChannel channel, const wchar_t *node, wchar_t *command) {
+    /* Node's Windows startup needs SystemRoot, including for OS crypto. Get it
+       from Win32 without inheriting the caller's environment or Node options. */
+    enum { root_prefix = sizeof(L"SystemRoot=") / sizeof(wchar_t) - 1 };
+    wchar_t runtime_env[root_prefix + MAX_PATH + 1] = L"SystemRoot=";
+    DWORD root_size = GetSystemWindowsDirectoryW(runtime_env + root_prefix, MAX_PATH);
+    if (!root_size || root_size >= MAX_PATH) return false;
+
     SECURITY_ATTRIBUTES inherit = {sizeof(inherit), NULL, TRUE};
     HANDLE silence = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, NULL);
@@ -215,7 +222,6 @@ static bool launch_node(JsChannel channel, const wchar_t *node, wchar_t *command
         InitializeProcThreadAttributeList(startup.lpAttributeList, 2, 0, &bytes);
     PROCESS_INFORMATION child = {0};
     /* Attach the job during creation so even a killed host cannot leave a worker behind. */
-    wchar_t empty_env[2] = {0};
     bool launched = initialized &&
         UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                   &silence, sizeof(silence), NULL, NULL) &&
@@ -223,7 +229,7 @@ static bool launch_node(JsChannel channel, const wchar_t *node, wchar_t *command
                                   &channel->job, sizeof(channel->job), NULL, NULL) &&
         CreateProcessW(node, command, NULL, NULL, TRUE,
                        EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
-                       empty_env, NULL, &startup.StartupInfo, &child);
+                       runtime_env, NULL, &startup.StartupInfo, &child);
     if (initialized) DeleteProcThreadAttributeList(startup.lpAttributeList);
     free(startup.lpAttributeList);
     CloseHandle(silence);
