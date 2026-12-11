@@ -27,6 +27,8 @@ def main():
     p.add_argument('--target', choices=TARGETS)
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--key', type=Path)
+    p.add_argument('--example', action='store_true')
+    p.add_argument('--sealed', type=Path)
     p.add_argument('--delete-owned-draft', action='store_true')
     opts = p.parse_args()
     spec = importlib.util.spec_from_file_location('transfer',opts.product_repo/'.github/scripts/release-transfer.py')
@@ -45,16 +47,21 @@ def main():
         return
     assert opts.target and opts.key and opts.key.is_file()
     target = opts.target
-    asset = target + '.cms'
+    assert not opts.example or target=='x86_64-unknown-linux-gnu'
+    asset = target + ('-rust-example' if opts.example else '') + '.cms'
     archive = TARGETS[target]
     remote = [a for a in metadata['assets'] if a['name']==asset]
     assert len(remote)==1
-    allowed={archive,archive+'.install.json',archive+'.manifest.json'}
+    allowed=({'private-baota-rust-smoke.tar.gz','private-baota-rust-smoke.json'} if opts.example else {archive,archive+'.install.json',archive+'.manifest.json'})
     opts.output.mkdir(parents=True,exist_ok=True)
     with TemporaryDirectory(dir=opts.output.parent) as tmp:
         work=Path(tmp)
-        subprocess.run(["gh","release","download",tag,"--repo",REPO,"--pattern",asset,"--dir",str(work)], check=True, timeout=900, stdin=subprocess.DEVNULL)
-        sealed=work/asset
+        sealed = opts.sealed if opts.sealed else work/asset
+        if not opts.sealed:
+            spec=importlib.util.spec_from_file_location('read_private_asset',Path(__file__).with_name('read-private-asset.py'))
+            downloader=importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(downloader)
+            downloader.download(remote[0], sealed)
         assert sealed.stat().st_size==remote[0]['size']
         if remote[0].get('digest'):
             assert 'sha256:'+hash_file(sealed)==remote[0]['digest']
@@ -69,11 +76,21 @@ def main():
                 with f.extractfile(row) as src,(work/name).open('xb') as out:shutil.copyfileobj(src,out)
                 seen.add(name)
         assert allowed==seen
-        m=json.loads((work/(archive+'.manifest.json')).read_bytes())
-        r=json.loads((work/(archive+'.install.json')).read_bytes())
-        assert m['source_commit']==r['source_commit']==PRODUCT and m['target']==r['target']==target
-        assert m['sha256']==r['sha256']==hash_file(work/archive) and m['bundle_id']==r['bundle_id']
-        assert m['entry_count']==r['verified_entries'] and r['foreign_interop']
+        if opts.example:
+            r=json.loads((work/'private-baota-rust-smoke.json').read_bytes())
+            assert r['source_commit']==PRODUCT and r['target']==target and r['expect_stdout']=='3\n'
+            assert r['archive_sha256']==hash_file(work/'private-baota-rust-smoke.tar.gz')
+            assert r['app_sha256']==r['files']['moved/rust-consumer']
+            with tarfile.open(work/'private-baota-rust-smoke.tar.gz','r:gz') as af:
+                members=af.getmembers()
+                assert all(row.isreg() and row.name.startswith('moved/') and '..' not in row.name.split('/') for row in members)
+                assert {row.name:hashlib.sha256(af.extractfile(row).read()).hexdigest() for row in members} == r['files']
+        else:
+            m=json.loads((work/(archive+'.manifest.json')).read_bytes())
+            r=json.loads((work/(archive+'.install.json')).read_bytes())
+            assert m['source_commit']==r['source_commit']==PRODUCT and m['target']==r['target']==target
+            assert m['sha256']==r['sha256']==hash_file(work/archive) and m['bundle_id']==r['bundle_id']
+            assert m['entry_count']==r['verified_entries'] and r['foreign_interop']
         for name in allowed:
             dest=opts.output/name
             if dest.exists():
