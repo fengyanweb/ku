@@ -6,7 +6,7 @@ on:
         description: Native installer platforms to build and verify
         type: choice
         default: all
-        options: [all, linux, windows, gnu, msvc]
+        options: [all, linux, windows, gnu, msvc, rust-example]
 
 permissions:
   contents: read
@@ -19,6 +19,7 @@ env:
 
 jobs:
   candidate-transport:
+    if: inputs.platforms != 'rust-example'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -151,3 +152,50 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python -B recipe/delivery/transfer.py product "$TARGET-rust-example" "sealed/$TARGET-rust-example.cms"
+  private-example:
+    if: inputs.platforms == 'rust-example'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      ORIGINAL: '48718437939'
+      FINAL: ku-0.0.21-linux-x64-gnu.tar.gz
+      FINAL_SHA: ea148a5c6c13f3d303ea0a3af533d793decbb8fa8a5e5e812ac631f4aab5459f
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: recipe
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.PRODUCT }}
+          path: product
+          persist-credentials: false
+      - name: Read back the exact previously verified distribution
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -B recipe/delivery/check-existing.py product "$ORIGINAL"
+          mkdir out
+          gh release download "ku-v0.0.21-candidate-249dbaac7c05-rg-$ORIGINAL" --repo "$GITHUB_REPOSITORY" --pattern "$FINAL" --pattern "$FINAL.manifest.json" --dir out
+          (cd out && echo "$FINAL_SHA  $FINAL" | sha256sum -c -)
+      - name: Build, relocate and run the app from the verified archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/ku-distribution" -v "$HOME/.cargo:/root/.cargo" -v "$HOME/.rustup:/root/.rustup" \
+            python:3.12-bullseye@sha256:7cc929040c5e8cf6036c5099d62a83708427c131fb7a7c965b5ba51e995eea1c \
+            bash /ku-distribution/recipe/delivery/linux-foreign.sh
+          sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE/private-example"
+          mkdir sealed
+          tar czf - -C private-example . | openssl cms -encrypt -binary -stream -outform DER -aes-256-cbc -out sealed/x86_64-unknown-linux-gnu-rust-example.cms recipe/delivery/recipient.pem
+      - name: Return only the private example to its verified original draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -B recipe/delivery/check-existing.py product "$ORIGINAL" sealed/x86_64-unknown-linux-gnu-rust-example.cms

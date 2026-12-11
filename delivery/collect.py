@@ -38,7 +38,7 @@ def main():
     identity = transfer.identity(REPO,tag,'0.0.21',PRODUCT,opts.run)
     metadata = transfer.release(identity)
     if opts.delete_owned_draft:
-        assert set(a['name'] for a in metadata['assets']) <= {k+'.cms' for k in TARGETS} | {'x86_64-unknown-linux-gnu-rust-example.cms'}
+        assert set(a['name'] for a in metadata['assets']) <= {k+'.cms' for k in TARGETS} | {'x86_64-unknown-linux-gnu-rust-example.cms', TARGETS['x86_64-unknown-linux-gnu'], TARGETS['x86_64-unknown-linux-gnu']+'.manifest.json'}
         response = json.loads(transfer.gh(['api','--paginate', f'repos/{REPO}/releases?per_page=100']))
         drafts = [r for r in response if r['tag_name']==tag and r['draft'] and r['target_commitish']==PRODUCT]
         assert len(drafts) == 1 and transfer.marker(identity) in drafts[0]['body']
