@@ -64,6 +64,21 @@ pub fn generate(root: &Path, out: &Path) {
         part(&source, "    fn load_virtual_entry(", "    fn load_entry("),
         "",
     );
+    replace(
+        &mut code,
+        part(&source, "fn local_import_error(", "fn std_import_modules("),
+        "",
+    );
+    replace(
+        &mut code,
+        "        requested_import: &str,\n",
+        "        _requested_import: &str,\n",
+    );
+    replace(
+        &mut code,
+        "        let canonical = canonical_file(path, span)\n            .map_err(|error| local_import_error(error, path, requested_import))?;",
+        "        let canonical = canonical_file(path, span)?;",
+    );
     // The CLI tests use this wrapper. The browser keeps the shared rewriter.
     replace(
         &mut code,

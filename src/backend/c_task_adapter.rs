@@ -208,7 +208,10 @@ fn active_http_maps(ty: &IrType, place: &str, body: &impl Fn(&str) -> String) ->
             .collect();
     }
     if crate::ir::task::http_response_type(ty) {
-        return format!("#if KU_HTTP_RESPONSE_HAS_HEADER_MAP\n{}#endif\n", body(&format!("({place}).headers")));
+        return format!(
+            "#if KU_HTTP_RESPONSE_HAS_HEADER_MAP\n{}#endif\n",
+            body(&format!("({place}).headers"))
+        );
     }
     if let IrType::Result(inner) = ty {
         let body = active_http_maps(inner, &format!("({place}).value"), body);

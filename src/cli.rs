@@ -10456,12 +10456,8 @@ impl ModuleLoader {
                 matches_host: *matches_host,
                 needs_linked_runner: None,
             });
-        let binding = interop_binding::prepare(
-            scope,
-            context,
-            self.interop_mode,
-            delivery.as_ref(),
-        )?;
+        let binding =
+            interop_binding::prepare(scope, context, self.interop_mode, delivery.as_ref())?;
         self.interop_bindings
             .insert(scope.import_root.clone(), binding.clone());
         Ok(Some(binding))

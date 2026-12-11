@@ -2,7 +2,7 @@
 use crate::{
     ast::*,
     checker::Checker,
-    error::{KuError, KuResult},
+    error::{unique_spelling_candidate, KuError, KuResult},
     lexer::Lexer,
     parser::Parser,
     span::Span,

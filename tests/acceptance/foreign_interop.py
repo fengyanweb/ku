@@ -253,7 +253,7 @@ def main():
         assert status["ready"] and status["installation_mode"] == "release-bundle", status
         assert status["source_commit"] == status["runtime_source_commit"] == arguments.commit, status
         assert status["runtime_target"] == arguments.target, status
-        assert Path(status["installation_root"]).resolve() == ku.parent, status
+        assert Path(status["installation_root"]).samefile(ku.parent), status
         project = root / "source"
         prepare(ku, project, env)
         assert run([ku, "run", "--offline"], project, env)[0] == EXPECTED

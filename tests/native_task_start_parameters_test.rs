@@ -68,7 +68,7 @@ fn move_to_slot_63(function: &mut TaskFunction, from: SlotId) {
                         map(task);
                     }
                 }
-                TaskOp::ArrayMake { dst, elements } => {
+                TaskOp::ArrayMake { dst, elements } | TaskOp::RecordMake { dst, elements } => {
                     map(dst);
                     for element in elements {
                         map(element);
@@ -92,6 +92,7 @@ fn move_to_slot_63(function: &mut TaskFunction, from: SlotId) {
                 | TaskOp::StringClone { dst, src }
                 | TaskOp::PrimitiveString { dst, src }
                 | TaskOp::Move { dst, src }
+                | TaskOp::RecordField { dst, src, .. }
                 | TaskOp::EnumStringMove { dst, src, .. }
                 | TaskOp::WrapOk { dst, src }
                 | TaskOp::WrapError { dst, src }
@@ -132,7 +133,7 @@ fn move_to_slot_63(function: &mut TaskFunction, from: SlotId) {
                 | TaskOp::CheckForLimit { slot }
                 | TaskOp::Drop { slot }
                 | TaskOp::DropIfInit { slot } => map(slot),
-                TaskOp::Start { dst, arguments, .. } => {
+                TaskOp::Start { dst, arguments, .. } | TaskOp::SyncCall { dst, arguments, .. } => {
                     map(dst);
                     for argument in arguments {
                         map(argument);
@@ -150,6 +151,23 @@ fn move_to_slot_63(function: &mut TaskFunction, from: SlotId) {
                     }
                 }
                 TaskOp::Print { value, .. } => map(value),
+                TaskOp::Collection {
+                    dst, source, other, ..
+                } => {
+                    map(dst);
+                    for input in [source, other].into_iter().flatten() {
+                        map(input);
+                    }
+                }
+                TaskOp::HttpHeaderSet {
+                    response,
+                    key,
+                    value,
+                } => {
+                    map(response);
+                    map(key);
+                    map(value);
+                }
                 TaskOp::HttpMapGet {
                     dst, request, key, ..
                 } => {

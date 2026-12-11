@@ -18,10 +18,10 @@ mod checked_int;
 mod compression;
 #[path = "c_database_budget.rs"]
 mod database_budget;
-#[path = "c_http_short.rs"]
-mod http_short;
 #[path = "c_http_response_storage.rs"]
 mod http_response_storage;
+#[path = "c_http_short.rs"]
+mod http_short;
 #[path = "c_http_status.rs"]
 mod http_status;
 #[path = "c_input.rs"]
