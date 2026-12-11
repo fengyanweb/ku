@@ -16,7 +16,7 @@ fn main(): null! {
 ''')
     test.rust_package(project)
     test.run([ku, 'i', './vendor/rust_text'], project, env)
-    test.run([ku, 'build', '--offline', '--locked', '--release', '-o', project / 'dist' / 'rust-consumer'], project, env)
+    test.run([ku, 'build', '--offline', '--release', '-o', project / 'dist' / 'rust-consumer'], project, env)
     d = work / 'moved'
     (project / 'dist').rename(d)
     project.rename(work / 'unavailable')

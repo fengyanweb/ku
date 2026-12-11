@@ -80,8 +80,8 @@ def pack(repo, target, source, out):
         stage = export.Stager(root)
         licenses = export.collect_licenses(stage, metadata, repo, sysroot, tools)
         write(root / "THIRD_PARTY.json", licenses)
-        for name in ("README.md", "README.en.md"):
-            shutil.copyfile(repo / name, root / name)
+        for name, notes in (("README.md", "v0.0.21.md"), ("README.en.md", "v0.0.21.en.md")):
+            (root / name).write_text((repo / "docs" / notes).read_text(encoding="utf-8").replace("(interop-rust-go-js.md)", "(docs/interop-rust-go-js.md)") + "\n[Installation / 安装](INSTALL.md)\n", encoding="utf-8")
         shutil.copytree(repo / "examples", root / "examples", dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
         docs = root / "docs"
         docs.mkdir(exist_ok=True)
@@ -145,6 +145,10 @@ def verify(repo, target, out, unpack, external):
         source = run([ku, "run", "verify.ku"], work).strip()
         assert source == "Ku 安装成功", source
         outputs = {"run": source}
+        if os.name == "nt":
+            env = dict(os.environ, PATH=str(Path(os.environ["SystemRoot"]) / "System32"))
+            clean = subprocess.check_output([str(ku),"run","verify.ku"],cwd=work,env=env,encoding="utf-8",timeout=30)
+            assert clean.strip() == source, clean
         for label, args in [("native", []), ("runner", ["--backend", "runner"])]:
             output = work / (label + (".exe" if os.name == "nt" else ""))
             msg = run([ku, "build", "--release", *args, "verify.ku", "-o", output], work)

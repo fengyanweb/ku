@@ -1,6 +1,12 @@
 name: Verify sealed Ku 0.0.21 distributions
 on:
   workflow_dispatch:
+    inputs:
+      platforms:
+        description: Native installer platforms to build and verify
+        type: choice
+        default: all
+        options: [all, linux, windows, gnu, msvc]
 
 permissions:
   contents: read
@@ -34,13 +40,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            triple: x86_64-unknown-linux-gnu
-          - os: windows-2022
-            triple: x86_64-pc-windows-msvc
-          - os: windows-2025
-            triple: x86_64-pc-windows-gnu
+        include: >-
+          ${{ fromJSON(
+          inputs.platforms == 'linux' && '[{"os":"ubuntu-24.04","triple":"x86_64-unknown-linux-gnu"}]' ||
+          inputs.platforms == 'windows' && '[{"os":"windows-2022","triple":"x86_64-pc-windows-msvc"},{"os":"windows-2025","triple":"x86_64-pc-windows-gnu"}]' ||
+          inputs.platforms == 'msvc' && '[{"os":"windows-2022","triple":"x86_64-pc-windows-msvc"}]' ||
+          inputs.platforms == 'gnu' && '[{"os":"windows-2025","triple":"x86_64-pc-windows-gnu"}]' ||
+          '[{"os":"ubuntu-24.04","triple":"x86_64-unknown-linux-gnu"},{"os":"windows-2022","triple":"x86_64-pc-windows-msvc"},{"os":"windows-2025","triple":"x86_64-pc-windows-gnu"}]'
+          ) }}
     runs-on: ${{ matrix.os }}
     env:
       TARGET: ${{ matrix.triple }}
@@ -93,6 +100,10 @@ jobs:
             "KU_CC=$cc" >> $env:GITHUB_ENV
             "KU_INTEROP_CC=$cc" >> $env:GITHUB_ENV
             "KU_INTEROP_CXX=$((Get-Command g++.exe).Source)" >> $env:GITHUB_ENV
+          }
+          if ($env:TARGET -eq 'x86_64-pc-windows-gnu') {
+            rustup set default-host x86_64-pc-windows-gnu
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
           $env:RUSTUP_TOOLCHAIN = "1.99.1-$env:TARGET"
           "RUSTUP_TOOLCHAIN=$env:RUSTUP_TOOLCHAIN" >> $env:GITHUB_ENV
