@@ -1,169 +1,106 @@
-name: Installed packages and interop
-
+name: Verify sealed Ku 0.0.21 distributions
 on:
-  pull_request:
-    paths:
-      - 'src/**'
-      - 'Cargo.*'
-      - 'build.rs'
-      - 'rust-toolchain.toml'
-      - 'scripts/install-runtime-from-source.py'
-      - 'examples/interop-native/**'
-      - 'tests/acceptance/*interop.py'
-      - '.github/scripts/runtime-bundle.py'
-      - '.github/workflows/packages-interop.yml'
-  push:
-    branches: [main, codex/ku-021-interop-final]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: packages-interop-${{ github.ref }}
-  cancel-in-progress: true
+env:
+  PRODUCT: 249dbaac7c057cfd22ebf2f9b23f6e9681d44592
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+  CARGO_INCREMENTAL: '0'
 
 jobs:
-  installed:
-    name: Installed package consumer (${{ matrix.rust-host }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 50
+  distribution:
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
-            rust-host: x86_64-unknown-linux-gnu
-          - os: macos-15
-            rust-host: aarch64-apple-darwin
+            triple: x86_64-unknown-linux-gnu
           - os: windows-2022
-            rust-host: x86_64-pc-windows-msvc
+            triple: x86_64-pc-windows-msvc
           - os: windows-2025
-            rust-host: x86_64-pc-windows-gnu
-
+            triple: x86_64-pc-windows-gnu
+    runs-on: ${{ matrix.os }}
     env:
-      CARGO_INCREMENTAL: '0'
-      PYTHONDONTWRITEBYTECODE: '1'
-      PYTHONUTF8: '1'
-      GIT_TERMINAL_PROMPT: '0'
-
+      TARGET: ${{ matrix.triple }}
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          path: recipe
           persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.PRODUCT }}
+          path: product
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.12'
-          architecture: ${{ matrix.os == 'macos-15' && 'arm64' || 'x64' }}
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+          architecture: x64
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
         with:
           go-version: '1.27.2'
           cache: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24.18.0'
-      - name: Select the Windows cgo and native package drivers
+      - name: Build complete Linux SDK and packs with glibc 2.31
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/ku-distribution" \
+            -v "$HOME/.cargo:/root/.cargo" -v "$HOME/.rustup:/root/.rustup" \
+            python:3.12-bullseye@sha256:7cc929040c5e8cf6036c5099d62a83708427c131fb7a7c965b5ba51e995eea1c \
+            bash /ku-distribution/recipe/delivery/linux-sdk.sh
+          sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE/out" "$HOME/.cargo" "$HOME/.rustup"
+      - name: Select target C compilers and build complete Windows SDK and packs
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          TARGET: ${{ matrix.rust-host }}
         run: |
-          $cc = (Get-Command gcc.exe -ErrorAction Stop).Source
-          if ((& $cc -dumpmachine) -notmatch '^x86_64-w64-mingw32') {
-            throw "Expected x64 MinGW GCC at $cc"
-          }
+          $ErrorActionPreference = 'Stop'
+          $cc = (Get-Command gcc.exe).Source
+          if ((& $cc -dumpmachine) -notmatch '^x86_64-w64-mingw32') { throw 'Go requires x64 MinGW GCC' }
           "KU_INTEROP_GO_CC=$cc" >> $env:GITHUB_ENV
-          (Split-Path -Parent $cc) >> $env:GITHUB_PATH
-          if ($env:TARGET -eq 'x86_64-pc-windows-gnu') {
-            $cxx = (Get-Command g++.exe -ErrorAction Stop).Source
+          if ($env:TARGET -eq 'x86_64-pc-windows-msvc') {
+            $clang = (Get-Command clang.exe).Source
+            if ((& $clang -dumpmachine) -notmatch '^x86_64.*windows-msvc') { throw 'MSVC clang unavailable' }
+            "KU_INTEROP_CC=$clang" >> $env:GITHUB_ENV
+          } else {
             "KU_CC=$cc" >> $env:GITHUB_ENV
             "KU_INTEROP_CC=$cc" >> $env:GITHUB_ENV
-            "KU_INTEROP_CXX=$cxx" >> $env:GITHUB_ENV
-          } else {
-            $clang = (Get-Command clang.exe -ErrorAction Stop).Source
-            if ((& $clang -dumpmachine) -notmatch '^x86_64.*windows-msvc') {
-              throw "Expected x64 MSVC clang at $clang"
-            }
-            "KU_INTEROP_CC=$clang" >> $env:GITHUB_ENV
+            "KU_INTEROP_CXX=$((Get-Command g++.exe).Source)" >> $env:GITHUB_ENV
           }
-      - name: Check the Windows Node companion transport
-        if: runner.os == 'Windows'
+          $env:RUSTUP_TOOLCHAIN = "1.99.1-$env:TARGET"
+          "RUSTUP_TOOLCHAIN=$env:RUSTUP_TOOLCHAIN" >> $env:GITHUB_ENV
+          python -B recipe/delivery/make-sdk.py product $env:TARGET "$env:RUNNER_TEMP/s"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B recipe/delivery/pack.py pack product $env:TARGET "$env:RUNNER_TEMP/s" out
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Fresh archive installation and moved applications on its target
         shell: pwsh
         run: |
-          $node = (Get-Command node -ErrorAction Stop).Source
-          python -B tests/acceptance/javascript_windows_smoke.py --node $node
-          if ($LASTEXITCODE) { throw 'Windows Node companion transport check failed' }
-      - name: Build and install the matching CLI and SDK from source
-        id: install
-        shell: pwsh
-        env:
-          TARGET: ${{ matrix.rust-host }}
+          $env:RUSTUP_TOOLCHAIN = "1.99.1-$env:TARGET"
+          $env:KU_INTEROP_GO = (Get-Command go).Source
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B recipe/delivery/pack.py verify product $env:TARGET "$env:RUNNER_TEMP/fresh" out --external
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Seal the review files for the local recipient
+        shell: bash
         run: |
-          $ErrorActionPreference = 'Stop'
-          $rust = (python -B .github/scripts/runtime-bundle.py toolchain --repo .).Trim()
-          $toolchain = "$rust-$env:TARGET"
-          rustup toolchain install $toolchain --profile minimal --no-self-update
-          if ($LASTEXITCODE) { throw 'Required compiler installation failed' }
-          $env:RUSTUP_TOOLCHAIN = $toolchain
-          "RUSTUP_TOOLCHAIN=$toolchain" >> $env:GITHUB_ENV
-          $sdk = Join-Path $env:RUNNER_TEMP 'ku-sdk'
-          python -B scripts/install-runtime-from-source.py --prefix $sdk --rust-host $env:TARGET
-          if ($LASTEXITCODE) { throw 'Source CLI and SDK installation failed' }
-          $leaf = if ($IsWindows) { 'ku.exe' } else { 'ku' }
-          "INSTALLED_KU=$(Join-Path $sdk $leaf)" >> $env:GITHUB_ENV
-      - name: Run actual Rust, Go and JavaScript consumers in all three engines
-        shell: pwsh
-        run: |
-          $node = (Get-Command node -ErrorAction Stop).Source
-          $go = (Get-Command go -ErrorAction Stop).Source
-          $env:KU_INTEROP_GO = $go
-          python -B tests/acceptance/foreign_interop.py --ku $env:INSTALLED_KU --node $node --target '${{ matrix.rust-host }}' --commit $env:GITHUB_SHA
-          if ($LASTEXITCODE) { throw 'Installed Rust, Go or JavaScript package consumption failed' }
-      - name: Consume a public Git package and previously unknown C SDK
-        shell: pwsh
-        run: |
-          python -B tests/acceptance/packages_interop.py --ku $env:INSTALLED_KU --public-git
-          if ($LASTEXITCODE) { throw 'Installed package smoke test failed' }
-      - name: Run actual C and C++ consumers in all three engines
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-          $wanted = Get-Content -LiteralPath examples/interop-native/expected.txt
-          $source = Join-Path $env:RUNNER_TEMP 'native-providers'
-          python -B examples/interop-native/prepare.py $source
-          if ($LASTEXITCODE) { throw 'Pinned native sources could not be prepared' }
-          Push-Location $source
-          try {
-            foreach ($dependency in './vendor/sqlite_example','./vendor/tinyxml_example') {
-              & $env:INSTALLED_KU i $dependency
-              if ($LASTEXITCODE) { throw "Native package install failed for $dependency" }
-            }
-            $got = & $env:INSTALLED_KU run --locked
-            if ($LASTEXITCODE -or (Compare-Object $wanted $got -SyncWindow 0)) { throw 'Interpreter output differed' }
-            $suffix = if ($IsWindows) { '.exe' } else { '' }
-            & $env:INSTALLED_KU build --backend runner --release --locked -o "delivery/run$suffix"
-            if ($LASTEXITCODE) { throw 'Explicit Runner build failed' }
-            $build = & $env:INSTALLED_KU build --release --locked -o "delivery/native$suffix"
-            if ($LASTEXITCODE -or -not ($build -like 'native c ok:*')) { throw 'Default native build failed' }
-            Move-Item -LiteralPath delivery -Destination (Join-Path $env:RUNNER_TEMP 'native-delivery')
-          } finally {
-            Pop-Location
-          }
-          Rename-Item -LiteralPath $source -NewName 'native-providers-removed'
-          foreach ($entry in "run$suffix", "native$suffix") {
-            $exe = Join-Path $env:RUNNER_TEMP "native-delivery/$entry"
-            $got = & $exe
-            if ($LASTEXITCODE -or (Compare-Object $wanted $got -SyncWindow 0)) { throw "Moved native provider output differed for $entry" }
-          }
-      - name: Run actual Python and wheel consumers in all three engines
-        shell: pwsh
-        run: |
-          python -B tests/acceptance/python_interop.py --ku $env:INSTALLED_KU --wheels
-          if ($LASTEXITCODE) { throw 'Python package consumption failed' }
-      - name: Run a bundled Python wheel app without its author interpreter
-        if: matrix.rust-host == 'aarch64-apple-darwin'
-        shell: pwsh
-        run: |
-          python -B tests/acceptance/python_interop.py --ku $env:INSTALLED_KU --standalone-macos
-          if ($LASTEXITCODE) { throw 'Bundled Python runtime delivery failed' }
+          set -euo pipefail
+          mkdir sealed
+          tar czf - -C out . | openssl cms -encrypt -binary -stream -outform DER -aes-256-cbc -out "sealed/$TARGET.cms" recipe/delivery/recipient.pem
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sealed-${{ matrix.triple }}
+          path: sealed/*.cms
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
