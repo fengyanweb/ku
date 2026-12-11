@@ -207,7 +207,7 @@ fn main(): null! {{
     print("JavaScript worker timeout and next-call recovery passed")
 
 
-def assert_delivery(ku, project, deploy, env, node):
+def assert_delivery(ku, project, deploy, env, node, target):
     suffix = ".exe" if os.name == "nt" else ""
     native = deploy / f"native{suffix}"
     runner = deploy / f"runner{suffix}"
@@ -217,8 +217,12 @@ def assert_delivery(ku, project, deploy, env, node):
     assert "build ok:" in runner_out and "native c ok:" not in runner_out, runner_out
 
     interop = deploy / "ku-runtime.d" / "interop"
-    companions = [child for child in interop.iterdir() if child.is_dir()]
+    companions = [child for child in interop.iterdir()
+                  if child.is_dir() and child.name != "toolchain-notices"]
     assert len(companions) == 3, companions
+    assert all((child / ".ku-bridge-identity").is_file() for child in companions), companions
+    if target == "x86_64-pc-windows-gnu":
+        assert (interop / "toolchain-notices" / "windows-gnu.txt").is_file(), interop
     assert sum(1 for child in companions if (child / "modules" / "hash.mjs").is_file()) == 1
 
     moved = deploy.with_name("moved 雪 delivery")
@@ -265,7 +269,7 @@ def main():
         assert run([ku, "run", "--offline"], project, env)[0] == EXPECTED
         if os.name == "nt":
             assert_timeout_and_recovery(ku, project, env)
-        assert_delivery(ku, project, root / "delivery", env, node)
+        assert_delivery(ku, project, root / "delivery", env, node, arguments.target)
     print(json.dumps({
         "commit": arguments.commit,
         "target": arguments.target,
