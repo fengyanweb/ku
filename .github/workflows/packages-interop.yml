@@ -12,7 +12,25 @@ env:
   CARGO_INCREMENTAL: '0'
 
 jobs:
+  candidate-transport:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.PRODUCT }}
+          persist-credentials: false
+      - name: Create this run's unpublished, marker-bound transfer draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -B .github/scripts/release-transfer.py create --repository "$GITHUB_REPOSITORY" --candidate-tag "ku-v0.0.21-candidate-249dbaac7c05-rg-$GITHUB_RUN_ID" --version 0.0.21 --commit "$PRODUCT" --run-id "$GITHUB_RUN_ID"
   distribution:
+    needs: candidate-transport
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -97,10 +115,9 @@ jobs:
           set -euo pipefail
           mkdir sealed
           tar czf - -C out . | openssl cms -encrypt -binary -stream -outform DER -aes-256-cbc -out "sealed/$TARGET.cms" recipe/delivery/recipient.pem
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: sealed-${{ matrix.triple }}
-          path: sealed/*.cms
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
+      - name: Return the sealed archive on this exact run's private transfer draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -B recipe/delivery/transfer.py product "$TARGET" "sealed/$TARGET.cms"

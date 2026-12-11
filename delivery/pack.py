@@ -6,7 +6,7 @@ from hashlib import sha256
 import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
 import sys
@@ -118,6 +118,8 @@ def verify(repo, target, out, unpack, external):
     assert m["sha256"] == digest(archive)
     unpack.mkdir(exist_ok=False, parents=True)
     expected = {target + "/" + path for path in m["files"]}
+    for path in expected:
+        assert not PurePosixPath(path).is_absolute() and ".." not in PurePosixPath(path).parts and "\\" not in path and ":" not in path
     if archive.suffix == ".zip":
         with zipfile.ZipFile(archive) as z:
             assert len(expected) == len(z.namelist()) and expected == set(z.namelist())
@@ -126,7 +128,12 @@ def verify(repo, target, out, unpack, external):
         with tarfile.open(archive, "r:gz") as tar:
             members = tar.getmembers()
             assert len(members) == len(expected) and {v.name for v in members} == expected and all(v.isreg() for v in members)
-            tar.extractall(unpack, members=members, filter="data")
+            for member in members:
+                dest = unpack / member.name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with tar.extractfile(member) as raw, dest.open("xb") as f:
+                    shutil.copyfileobj(raw, f)
+                dest.chmod(member.mode & 0o755)
     root = unpack / target
     assert entries(root) == m["files"]
     ku = root / ("ku.exe" if os.name == "nt" else "ku")
