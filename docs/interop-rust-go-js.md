@@ -90,7 +90,7 @@ func twice(value C.int64_t) C.int64_t {
 func main() {}
 ```
 
-Ku 使用 cgo 构建静态库。可以用 `KU_INTEROP_GO` 选择 Go 工具链。
+Ku 使用 cgo 构建静态库。可以用 `KU_INTEROP_GO` 选择 Go 工具链。Windows 上两种 Ku 工具链都使用 x64 MinGW-w64 GCC 来构建 Go 桥接 DLL。可以用 `KU_INTEROP_GO_CC` 指定 `gcc.exe` 的绝对路径。它独立于 MSVC 版 Ku 构建应用程序时使用的 C 工具链。
 
 ### Rust 和 Go 共用的绑定文件
 
@@ -146,8 +146,8 @@ fn Twice(value: int): int! {
 }
 ```
 
-构建和运行需要 Node.js 20 或更高版本。若 `PATH` 上有多个 Node，可以给 `KU_INTEROP_NODE` 指定绝对路径。也支持同步的 CommonJS 导出。模块依赖可以放进包内，用相对路径导入。每次调用有独立的 Node 进程和有界的输入、输出与等待时间。适合将多步 JavaScript 工作放进一个导出函数中执行。
+构建和运行需要匹配系统架构的 Node.js 20 或更高版本。若 `PATH` 上有多个 Node，可以给 `KU_INTEROP_NODE` 指定 `node` 或 `node.exe` 的绝对路径。也支持同步的 CommonJS 导出。模块依赖可以放进包内，用相对路径导入。每次调用有独立的 Node 进程和有界的输入、输出与等待时间。适合将多步 JavaScript 工作放进一个导出函数中执行。
 
 JavaScript 接收和返回 `str`、`bool`、`int`、`null`。超出安全整数范围的 Ku 整数以 `BigInt` 传入，返回整数必须能装入 Ku 的有符号 64 位整数。JavaScript 抛出的异常通过 Ku 的 Result 返回。
 
-Rust/Go 构建路径面向 macOS 与 GNU Linux 的受支持主机目标。JavaScript 在 Linux 上要求 glibc 2.34 或更新版本。Windows 暂未启用这三个新 provider。外库适配器沿用现有同步调用合同。
+Rust、Go 和 JavaScript 接入面向 macOS ARM64、Linux GNU x64、Windows MSVC x64 和 Windows GNU x64 的 Ku 安装。Rust 桥接的编译器应与安装版 Ku 的主机 ABI 一致。JavaScript 在 Linux 上要求 glibc 2.34 或更新版本。外库适配器沿用现有同步调用合同。

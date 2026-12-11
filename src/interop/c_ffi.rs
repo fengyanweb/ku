@@ -379,12 +379,21 @@ fn compiler_probe(compiler: &OsString, flag: &str) -> KuResult<String> {
 }
 
 pub(crate) fn prepare_bridge(import_root: &Path, staging: &Path) -> KuResult<PathBuf> {
+    prepare_bridge_with_compiler(import_root, staging, None, &[])
+}
+
+pub(super) fn prepare_bridge_with_compiler(
+    import_root: &Path,
+    staging: &Path,
+    compiler: Option<OsString>,
+    platform_link_args: &[String],
+) -> KuResult<PathBuf> {
     let root = fs::canonicalize(import_root)
         .map_err(|error| io_failure("resolve import root", import_root, error))?;
     let staging = fs::canonicalize(staging)
         .map_err(|error| io_failure("resolve build directory", staging, error))?;
     let descriptor = NativeDescriptor::read(&root)?;
-    let compiler = descriptor.language.compiler();
+    let compiler = compiler.unwrap_or_else(|| descriptor.language.compiler());
     let target = if cfg!(windows) || descriptor.target.is_some() {
         Some(compiler_probe(&compiler, "-dumpmachine")?)
     } else {
@@ -506,6 +515,7 @@ pub(crate) fn prepare_bridge(import_root: &Path, staging: &Path) -> KuResult<Pat
             command.arg(format!("-l{library}"));
         }
     }
+    command.args(platform_link_args);
     command.arg("-o");
     if workspace.is_some() {
         command.arg(output_leaf);

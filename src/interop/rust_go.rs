@@ -24,6 +24,7 @@ const COMMAND_LIMIT: Duration = Duration::from_secs(120);
 const TOOL_OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
 const TOOL_ID_LIMIT: usize = 16 * 1024;
 const ARCHIVE: &str = "ku-foreign-build.a";
+const MSVC_ARCHIVE: &str = "ku-foreign-build.lib";
 
 fn error(message: impl std::fmt::Display) -> KuError {
     KuError::message(format!("Rust/Go package interop: {message}"))
@@ -116,10 +117,8 @@ fn tool(setting: &str, fallback: &str) -> OsString {
     env::var_os(setting).unwrap_or_else(|| OsString::from(fallback))
 }
 
-fn cc() -> OsString {
-    env::var_os("KU_INTEROP_CC")
-        .or_else(|| env::var_os("CC"))
-        .unwrap_or_else(|| OsString::from("clang"))
+fn common_cc() -> Option<OsString> {
+    env::var_os("KU_INTEROP_CC").or_else(|| env::var_os("CC"))
 }
 
 fn probe(command: &mut Command) -> KuResult<String> {
@@ -135,8 +134,23 @@ fn probe(command: &mut Command) -> KuResult<String> {
     String::from_utf8(bytes).map_err(error)
 }
 
-fn clang_target() -> KuResult<String> {
-    let target = probe(Command::new(cc()).arg("-dumpmachine"))?;
+fn native_compiler(kind: &str) -> KuResult<(OsString, String)> {
+    let compiler = if cfg!(windows) && kind == "go" {
+        // Go's Windows cgo archive and the allocating C shim must use the
+        // same MinGW toolchain, independent of the Ku consumer's Rust ABI.
+        env::var_os("KU_INTEROP_GO_CC")
+            .or_else(|| {
+                if cfg!(target_env = "gnu") {
+                    common_cc()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| OsString::from("gcc"))
+    } else {
+        common_cc().unwrap_or_else(|| OsString::from("clang"))
+    };
+    let target = probe(Command::new(&compiler).arg("-dumpmachine"))?;
     let target = target.trim();
     let matching_arch = match env::consts::ARCH {
         "aarch64" => target.starts_with("arm64-") || target.starts_with("aarch64-"),
@@ -146,18 +160,26 @@ fn clang_target() -> KuResult<String> {
     let matching_os = match env::consts::OS {
         "macos" => target.contains("-apple-darwin") || target.contains("-apple-macos"),
         "linux" => cfg!(target_env = "gnu") && target.contains("-linux-gnu"),
+        "windows" if kind == "go" || cfg!(target_env = "gnu") => {
+            env::consts::ARCH == "x86_64" && super::gnu_paths::is_target(target)
+        }
+        "windows" if cfg!(target_env = "msvc") => {
+            env::consts::ARCH == "x86_64" && target.contains("-windows-msvc")
+        }
         _ => false,
     };
     if !matching_arch || !matching_os {
-        return Err(error(format!("C compiler target {target:?} does not match a supported host (macOS or GNU Linux, x86_64 or ARM64)")));
+        return Err(error(format!(
+            "C compiler target {target:?} does not match the {kind} companion ABI for host {}",
+            env!("KU_BUILD_TARGET")
+        )));
     }
-    Ok(target.to_owned())
+    Ok((compiler, target.to_owned()))
 }
 
 pub(crate) fn compiler_identity(root: &Path, kind: &str) -> KuResult<String> {
     let descriptor = Descriptor::read(root, kind)?;
-    let target = clang_target()?;
-    let compiler = cc();
+    let (compiler, target) = native_compiler(kind)?;
     let version = probe(Command::new(&compiler).arg("--version"))?;
     let language_tools = match kind {
         "rust" => rust_identity(&root.join(descriptor.manifest))?,
@@ -222,18 +244,30 @@ pub(crate) fn prepare_bridge(
     kind: &str,
     copy_tree: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> KuResult<PathBuf> {
-    let target = clang_target()?;
+    let (compiler, target) = native_compiler(kind)?;
     let staging = staging.canonicalize().map_err(error)?;
-    let scratch = Scratch::create(&staging)?;
-    let source = scratch.0.join("source");
+    // Use tool-compatible short paths on Windows, while the bound companion
+    // is still delivered back to the project's original Unicode path.
+    let windows_scratch = if cfg!(windows) {
+        Some(super::gnu_paths::Workspace::create()?)
+    } else {
+        None
+    };
+    let local_scratch;
+    let scratch = if let Some(workspace) = &windows_scratch {
+        workspace.path()
+    } else {
+        local_scratch = Scratch::create(&staging)?;
+        &local_scratch.0
+    };
+    let source = scratch.join("source");
     fs::create_dir(&source).map_err(error)?;
     copy_tree(root, &source).map_err(error)?;
     let descriptor = Descriptor::read(&source, kind)?;
-    let manifest = source
-        .join(&descriptor.manifest)
-        .canonicalize()
-        .map_err(error)?;
-    if !manifest.starts_with(&source) || !manifest.is_file() {
+    let manifest = source.join(&descriptor.manifest);
+    let source_path = source.canonicalize().map_err(error)?;
+    let manifest_path = manifest.canonicalize().map_err(error)?;
+    if !manifest_path.starts_with(&source_path) || !manifest_path.is_file() {
         return Err(error(
             "manifest is outside the staged source or is not a file",
         ));
@@ -263,29 +297,38 @@ pub(crate) fn prepare_bridge(
     if !is_c {
         return Err(error("Rust and Go bindings require language = \"c\""));
     }
-    let archive = source.join(ARCHIVE);
+    let archive_name = if cfg!(all(windows, target_env = "msvc")) && kind == "rust" {
+        MSVC_ARCHIVE
+    } else {
+        ARCHIVE
+    };
+    let archive = source.join(archive_name);
     if fs::symlink_metadata(&archive).is_ok() {
         return Err(error(format!(
-            "{ARCHIVE} is reserved for the generated archive"
+            "{archive_name} is reserved for the generated archive"
         )));
     }
-    match kind {
+    let link_args = match kind {
         "rust" => {
             if rust_identity(&root.join(descriptor.manifest))? != rust_identity(&manifest)? {
                 return Err(error("Rust compiler identity differs in the private build directory. Set KU_INTEROP_CARGO and KU_INTEROP_RUSTC to the installed tools"));
             }
-            build_rust(
-                &source,
-                &manifest,
-                &scratch.0.join("cargo-target"),
-                &archive,
-            )?;
+            build_rust(&source_path, &manifest, &manifest_path, scratch, &archive)?
         }
-        "go" => build_go(&manifest, &scratch.0, &archive)?,
+        "go" => {
+            build_go(&manifest, scratch, &archive, &compiler)?;
+            if cfg!(windows) {
+                ["-lntdll", "-lws2_32", "-lwinmm"]
+                    .map(str::to_owned)
+                    .to_vec()
+            } else {
+                Vec::new()
+            }
+        }
         _ => return Err(error("unexpected interop kind")),
-    }
+    };
     bindings.push_str(&format!(
-        "\ntarget = \"{target}\"\narchive.1 = \"{ARCHIVE}\"\n"
+        "\ntarget = \"{target}\"\narchive.1 = \"{archive_name}\"\n"
     ));
     if cfg!(target_os = "linux") {
         // The Rust standard library and cgo may require these platform libraries.
@@ -299,7 +342,7 @@ pub(crate) fn prepare_bridge(
         }
     }
     fs::write(source.join("ku.interop"), bindings).map_err(error)?;
-    super::c_ffi::prepare_bridge(&source, &staging)
+    super::c_ffi::prepare_bridge_with_compiler(&source, &staging, Some(compiler), &link_args)
 }
 
 fn cargo_command(manifest: &Path, subcommand: &str) -> Command {
@@ -326,7 +369,13 @@ fn cargo_command(manifest: &Path, subcommand: &str) -> Command {
     command
 }
 
-fn build_rust(source: &Path, manifest: &Path, target: &Path, archive: &Path) -> KuResult<()> {
+fn build_rust(
+    source: &Path,
+    manifest: &Path,
+    manifest_path: &Path,
+    scratch: &Path,
+    archive: &Path,
+) -> KuResult<Vec<String>> {
     let (status, bytes) = run_build_process_capture_stdout(
         cargo_command(manifest, "metadata").args(["--format-version", "1"]),
         COMMAND_LIMIT,
@@ -352,29 +401,33 @@ fn build_rust(source: &Path, manifest: &Path, target: &Path, archive: &Path) -> 
                     "Cargo path dependencies must stay inside the Ku package's src tree",
                 ));
             }
-            if path == manifest {
+            if path == manifest_path {
                 root = package["id"].as_str();
             }
         }
     }
     let root = root.ok_or_else(|| error("Cargo manifest does not name a local library package"))?;
-    let (status, bytes) = run_build_process_capture_stdout(
-        cargo_command(manifest, "build")
-            .args([
-                "--release",
-                "--lib",
-                "--jobs",
-                "1",
-                "--message-format=json",
-                "--target",
-                env!("KU_BUILD_TARGET"),
-                "--target-dir",
-            ])
-            .arg(target),
-        COMMAND_LIMIT,
-        TOOL_OUTPUT_LIMIT,
-    )
-    .map_err(error)?;
+    let target = scratch.join("cargo-target");
+    let mut command = cargo_command(manifest, if cfg!(windows) { "rustc" } else { "build" });
+    command
+        .args([
+            "--release",
+            "--lib",
+            "--jobs",
+            "1",
+            "--message-format=json",
+            "--target",
+            env!("KU_BUILD_TARGET"),
+            "--target-dir",
+        ])
+        .arg(&target);
+    if cfg!(windows) {
+        command.args(["--", "--print", "native-static-libs"]);
+        command.env("TMP", scratch).env("TEMP", scratch);
+    }
+    let (status, bytes) =
+        run_build_process_capture_stdout(&mut command, COMMAND_LIMIT, TOOL_OUTPUT_LIMIT)
+            .map_err(error)?;
     let messages: Vec<Value> = bytes
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
@@ -404,7 +457,7 @@ fn build_rust(source: &Path, manifest: &Path, target: &Path, archive: &Path) -> 
         .filter_map(|entry| entry["filenames"].as_array())
         .flatten()
         .filter_map(Value::as_str)
-        .filter(|path| path.ends_with(".a"));
+        .filter(|path| path.ends_with(".a") || (cfg!(windows) && path.ends_with(".lib")));
     let output = outputs
         .next()
         .filter(|_| outputs.next().is_none())
@@ -414,7 +467,7 @@ fn build_rust(source: &Path, manifest: &Path, target: &Path, archive: &Path) -> 
             )
         })?;
     let output = Path::new(output).canonicalize().map_err(error)?;
-    if !output.starts_with(target)
+    if !output.starts_with(target.canonicalize().map_err(error)?)
         || !output.is_file()
         || output.metadata().map_err(error)?.len() > 32 * 1024 * 1024
     {
@@ -423,7 +476,58 @@ fn build_rust(source: &Path, manifest: &Path, target: &Path, archive: &Path) -> 
         ));
     }
     fs::copy(output, archive).map_err(error)?;
-    Ok(())
+    if cfg!(windows) {
+        let libraries = messages
+            .iter()
+            .filter(|message| {
+                message["reason"] == "compiler-message" && message["package_id"] == root
+            })
+            .filter_map(|message| message["message"]["message"].as_str())
+            .find_map(|message| message.strip_prefix("native-static-libs:"))
+            .unwrap_or_default();
+        windows_link_args(libraries)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+fn windows_link_args(libraries: &str) -> KuResult<Vec<String>> {
+    let mut args = Vec::new();
+    for argument in libraries.split_ascii_whitespace() {
+        let name = if cfg!(target_env = "msvc") {
+            argument.strip_suffix(".lib")
+        } else {
+            argument
+                .strip_prefix("-l")
+                .map(|value| value.strip_prefix(':').unwrap_or(value))
+        };
+        let name = name
+            .filter(|name| {
+                !name.is_empty()
+                    && name.as_bytes()[0].is_ascii_alphanumeric()
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+            })
+            .ok_or_else(|| {
+                error(format!(
+                    "unsupported Windows static library linker argument {argument:?}"
+                ))
+            })?;
+        // Clang maps -lname to name.lib for its MSVC linker driver.
+        if cfg!(target_env = "msvc") {
+            args.push(format!("-l{name}"));
+        } else {
+            args.push(argument.to_owned());
+        }
+    }
+    if cfg!(target_env = "msvc") && args.iter().any(|arg| arg == "-lmsvcrt") {
+        // Rust uses the DLL CRT by default. The Clang driver adds libcmt
+        // for a C translation unit unless its automatic CRT selection is
+        // disabled. Keep the shim and Rust archive on the same CRT.
+        args.extend(["-nostartfiles", "-fms-runtime-lib=dll", "-loldnames"].map(str::to_owned));
+    }
+    Ok(args)
 }
 
 fn go_command(go: &OsString) -> Command {
@@ -448,16 +552,21 @@ fn go_command(go: &OsString) -> Command {
     command
 }
 
-fn build_go(manifest: &Path, scratch: &Path, archive: &Path) -> KuResult<()> {
+fn build_go(manifest: &Path, scratch: &Path, archive: &Path, compiler: &OsString) -> KuResult<()> {
     let path = scratch.join(ARCHIVE);
     let mut command = go_command(&tool("KU_INTEROP_GO", "go"));
     command.current_dir(manifest.parent().expect("manifest has a parent"));
-    let compiler = cc();
     let compiler = compiler
         .to_str()
         .ok_or_else(|| error("Go C compiler path must be UTF-8"))?;
     if compiler.contains(['\'', '"']) {
         return Err(error("Go C compiler path cannot contain quotes"));
+    }
+    if cfg!(windows) {
+        command
+            .env("TMP", scratch)
+            .env("TEMP", scratch)
+            .env("GOTMPDIR", scratch);
     }
     command
         .env("CC", format!("\"{compiler}\""))

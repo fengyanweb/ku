@@ -1,7 +1,17 @@
-import { readSync, writeSync } from "node:fs";
+import { openSync, readSync, writeSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-const channel = 3;
+function openChannel() {
+    if (process.platform !== "win32") return 3;
+    const prefix = "\\\\.\\pipe\\ku-js-";
+    const name = process.argv[4];
+    if (!name?.startsWith(prefix) || !/^[0-9a-f]{32}$/.test(name.slice(prefix.length))) {
+        throw new Error("invalid Windows JavaScript interop channel");
+    }
+    return openSync(name, "r+");
+}
+
+const channel = openChannel();
 const limit = 16 * 1024 * 1024;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 

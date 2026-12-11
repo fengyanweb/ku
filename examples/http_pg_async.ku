@@ -1,0 +1,210 @@
+// 异步 HTTP + PostgreSQL 任务清单。启动和建表见 http_pg.README.md。
+
+import http from "std.http"
+import pg from "std.pg"
+import json from "std.json"
+import string from "std.string"
+import "std.fs"
+
+fn frontend_html(): str {
+    body = "frontend file error"
+    try {
+        body = fs.read("http_pg_frontend.html")?
+    } catch (err) {
+        body = "frontend file error"
+    }
+    return body
+}
+
+fn read_config(path: str, message: str): str! {
+    text = ""
+    try {
+        text = string.trim(fs.read(path)?)
+    } catch (err) {
+        fail message
+    }
+    if (text == "") fail message
+    return ok(text)
+}
+
+struct TaskInput {
+    title: str
+    request_id: str
+    title_valid: bool
+    request_id_valid: bool
+}
+
+async fn task_input(body: str): TaskInput! {
+    title = ""
+    request_id = ""
+    valid = false
+    id_valid = true
+    try {
+        input = json.decode(body)?
+        title = input["title"]?.as_str()?
+        nul_value = json.decode("\"\\u0000\"")?
+        nul = nul_value.as_str()?
+        size = title.byte_len()
+        valid = size > 0 && size <= 800 && !title.contains(nul)
+        if (valid) {
+            try {
+                supplied_id = input["request_id"]?
+                id_valid = false
+                request_id = supplied_id.as_str()?
+                id_size = request_id.byte_len()
+                id_valid = id_size > 0 && id_size <= 128 && !request_id.contains(nul)
+            } catch (err) {}
+        }
+    } catch (err) {
+        valid = false
+    }
+    return ok(TaskInput {
+        title: title, request_id: request_id, title_valid: valid, request_id_valid: id_valid
+    })
+}
+
+fn serve(conninfo: str, address: str): null! {
+    db_client = pg.client({
+        conninfo: conninfo,
+        max_connections: 4,
+        max_waiters: 8,
+        connect_timeout_ms: 5000,
+        acquire_timeout_ms: 5000,
+        query_timeout_ms: 30000
+    })?
+    app = http.service()
+
+    // 前端页面
+    app.get("/", fn() {
+        return http.html(frontend_html())
+    })
+
+    async fn create_task(req: HttpRequest): HttpResponse! {
+        parsed = (await task_input(req.body.clone()))?
+        title = parsed.title
+        request_id = parsed.request_id
+        valid = parsed.title_valid
+        id_valid = parsed.request_id_valid
+        status = 400
+        body = "{\"error\":\"invalid_title\"}"
+        if (valid && !id_valid) {
+            body = "{\"error\":\"invalid_request_id\"}"
+        }
+        if (valid && id_valid) {
+            status = 503
+            body = "{\"error\":\"database_error\"}"
+            try {
+                task_id = 0
+                saved_title = ""
+                code = 201
+                if (request_id == "") {
+                    row = db_client.query(
+                        "INSERT INTO ku_tasks (title) VALUES ($1) RETURNING id, title",
+                        [title])?
+                    task_id = row.value_int(0, 0)?
+                    saved_title = row.value(0, 1)?
+                } else {
+                    row = db_client.query(
+                        "INSERT INTO ku_tasks (title, request_id) VALUES ($1, $2) ON CONFLICT (request_id) DO NOTHING RETURNING id, title",
+                        [title.clone(), request_id.clone()])?
+                    if (row.rows() == 0) {
+                        // A separate snapshot can see the winner of a concurrent INSERT.
+                        row = db_client.query(
+                            "SELECT id, title FROM ku_tasks WHERE request_id = $1",
+                            [request_id])?
+                        code = 200
+                    }
+                    saved_title = row.value(0, 1)?
+                    task_id = row.value_int(0, 0)?
+                    if (code == 200 && saved_title != title) {
+                        code = 409
+                    }
+                }
+                if (code == 409) {
+                    body = "{\"error\":\"request_id_conflict\"}"
+                } else {
+                    body = json.encode({id: task_id, title: saved_title})?
+                }
+                status = code
+            } catch (err) {}
+            // A missing acknowledgement never starts another INSERT.
+        }
+        response = http.text(status, body)
+        response.headers["content-type"] = "application/json; charset=utf-8"
+        return ok(response)
+    }
+    app.post("/tasks", create_task)
+
+    app.get("/tasks", fn(): HttpResponse {
+        return http.json(400, {error: "invalid_id"})
+    })
+    async fn read_task(req: HttpRequest): HttpResponse! {
+        id = 0
+        valid = false
+        try {
+            id_text = req.params.id.clone()
+            decoded = json.decode(id_text.clone())?
+            id = decoded.as_int()?
+            valid = id >= 1 && str(id) == id_text
+        } catch (err) {}
+        status = 400
+        body = "{\"error\":\"invalid_id\"}"
+        if (valid) {
+            status = 503
+            body = "{\"error\":\"database_error\"}"
+            try {
+                row = db_client.query("SELECT id, title FROM ku_tasks WHERE id = $1::bigint", [str(id)])?
+                if (row.rows() == 0) {
+                    body = "{\"error\":\"not_found\"}"
+                    status = 404
+                } else {
+                    body = json.encode({id: row.value_int(0, 0)?, title: row.value(0, 1)?})?
+                    status = 200
+                }
+            } catch (err) {}
+        }
+        response = http.text(status, body)
+        response.headers["content-type"] = "application/json; charset=utf-8"
+        return ok(response)
+    }
+    app.get("/tasks/{id}", read_task)
+
+    // 所有 handler 共享线程安全的有界 client；每次查询自动借还连接。
+    app.get("/db/info", fn() {
+        body = "{\"code\":1,\"msg\":\"db error\"}"
+        try {
+            res = db_client.query("SELECT version(), current_database(), now()::text, (SELECT count(*)::text FROM information_schema.tables WHERE table_schema = 'public')", [])?
+            ver = res.value(0, 0)?
+            database = res.value(0, 1)?
+            now = res.value(0, 2)?
+            count = res.value(0, 3)?
+            body = json.stringify({
+                code: 0,
+                msg: "ok",
+                data: {
+                    version: ver,
+                    database: database,
+                    now: now,
+                    public_tables: count
+                }
+            })?
+        } catch (err) {
+            body = "{\"code\":1,\"msg\":\"db error\"}"
+        }
+        return http.text(body)
+    })
+
+    app.listen(address)?
+    return ok(null)
+}
+
+fn main(): null! {
+    conninfo = read_config("db.conn", "Provide a non-empty db.conn beside the executable")?
+    address = read_config("http.addr", "Provide a listen address in http.addr beside the executable")?
+    try {
+        serve(conninfo, address)?
+    } catch (err) {
+        fail "Could not start HTTP + PostgreSQL; check db.conn, http.addr and libpq"
+    }
+    return ok(null)
+}

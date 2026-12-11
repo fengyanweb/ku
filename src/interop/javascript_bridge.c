@@ -6,6 +6,16 @@
 #endif
 
 #include "ku_interop_abi.h"
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define PAYLOAD_LIMIT (16u * 1024u * 1024u)
+#define TIMEOUT_MS 5000
+
+#ifdef _WIN32
+#include "javascript_windows.h"
+#else
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -13,9 +23,6 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
-#include <stdbool.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -23,16 +30,7 @@
 #include <unistd.h>
 
 #define CHANNEL_FD 3
-#define PAYLOAD_LIMIT (16u * 1024u * 1024u)
-#define TIMEOUT_MS 5000
-
-static int fail(KuInteropValue *result, const char *message) {
-    size_t length = strlen(message);
-    uint8_t *copy = malloc(length);
-    if (copy) memcpy(copy, message, length);
-    *result = (KuInteropValue){KU_INTEROP_STR, 0, 0, copy, copy ? length : 0};
-    return 1;
-}
+typedef int JsChannel;
 
 static bool executable(const char *path) {
     struct stat info;
@@ -89,7 +87,7 @@ static int remaining_ms(int64_t deadline) {
 }
 
 static bool channel_io(
-    int fd, void *buffer, size_t length, bool sending, int64_t deadline
+    JsChannel fd, void *buffer, size_t length, bool sending, int64_t deadline
 ) {
     uint8_t *next = buffer;
     while (length) {
@@ -117,6 +115,15 @@ static bool channel_io(
         if (poll(&pending, 1, remaining) < 0 && errno != EINTR) return false;
     }
     return true;
+}
+#endif
+
+static int fail(KuInteropValue *result, const char *message) {
+    size_t length = strlen(message);
+    uint8_t *copy = malloc(length);
+    if (copy) memcpy(copy, message, length);
+    *result = (KuInteropValue){KU_INTEROP_STR, 0, 0, copy, copy ? length : 0};
+    return 1;
 }
 
 static void write_u64(uint8_t out[8], uint64_t value) {
@@ -147,7 +154,7 @@ static bool validate_args(const KuInteropValue *args, size_t count) {
 }
 
 static bool send_arguments(
-    int fd, const KuInteropValue *args, size_t count, int64_t deadline
+    JsChannel fd, const KuInteropValue *args, size_t count, int64_t deadline
 ) {
     uint8_t argument_count = (uint8_t)count;
     if (!channel_io(fd, &argument_count, 1, true, deadline)) return false;
@@ -164,7 +171,7 @@ static bool send_arguments(
 }
 
 static bool get_response(
-    int fd, int64_t deadline, int *status, KuInteropValue *result
+    JsChannel fd, int64_t deadline, int *status, KuInteropValue *result
 ) {
     uint8_t field[10];
     if (!channel_io(fd, field, sizeof(field), false, deadline)) return false;
@@ -189,6 +196,7 @@ static bool get_response(
     return true;
 }
 
+#ifndef _WIN32
 static bool open_channel(int pair[2]) {
     int raw[2];
 #ifdef SOCK_CLOEXEC
@@ -268,6 +276,7 @@ static bool finish_node(pid_t pid, bool responded, int64_t deadline) {
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     return false;
 }
+#endif
 
 KU_INTEROP_EXPORT int ku_interop_call_v1(
     const char *operation, const KuInteropValue *args, size_t count, KuInteropValue *result
@@ -276,6 +285,42 @@ KU_INTEROP_EXPORT int ku_interop_call_v1(
     if (!operation || !operation[0] || strnlen(operation, 201) >= 201 ||
         !validate_args(args, count))
         return fail(result, "invalid JavaScript interop operation or arguments");
+#ifdef _WIN32
+    int status = 1;
+    /* Each of the three paths can use long Unicode Windows path syntax. */
+    wchar_t *paths = malloc(3 * JS_PATH_LIMIT * sizeof(*paths));
+    if (!paths) return fail(result, "could not allocate JavaScript worker paths");
+    wchar_t *node = paths;
+    wchar_t *worker = paths + JS_PATH_LIMIT;
+    wchar_t *module = worker + JS_PATH_LIMIT;
+    const char *error = NULL;
+    if (!find_node(node)) {
+        error = "JavaScript interop requires node.exe in an absolute PATH directory or KU_INTEROP_NODE";
+    } else if (!file_next_to_bridge(worker, L"javascript_worker.mjs") ||
+               !file_next_to_bridge(module, JS_WIDE(KU_JS_MODULE))) {
+        error = "could not locate the JavaScript interop module";
+    } else {
+        JsWindowsChannel channel = {0};
+        int64_t deadline = clock_ms() + TIMEOUT_MS;
+        if (!start_node(&channel, node, worker, module, operation)) {
+            error = "could not start the JavaScript interop worker";
+        } else if (!connect_node(&channel, deadline) ||
+                   !send_arguments(&channel, args, count, deadline) ||
+                   !get_response(&channel, deadline, &status, result) ||
+                   !node_exited(&channel, deadline)) {
+            error = remaining_ms(deadline) ?
+                "JavaScript interop worker stopped without a valid result" :
+                "JavaScript interop call timed out";
+        }
+        close_node(&channel);
+    }
+    free(paths);
+    if (error) {
+        ku_interop_free_v1(result);
+        return fail(result, error);
+    }
+    return status;
+#else
     char node[PATH_MAX], worker[PATH_MAX], module[PATH_MAX];
     if (!find_node(node))
         return fail(result, "JavaScript interop requires node in an absolute PATH directory or KU_INTEROP_NODE");
@@ -305,6 +350,7 @@ KU_INTEROP_EXPORT int ku_interop_call_v1(
             "JavaScript interop call timed out");
     }
     return status;
+#endif
 }
 
 KU_INTEROP_EXPORT void ku_interop_free_v1(KuInteropValue *result) {

@@ -64,6 +64,16 @@ pub fn generate(root: &Path, out: &Path) {
         part(&source, "    fn load_virtual_entry(", "    fn load_entry("),
         "",
     );
+    // The CLI tests use this wrapper. The browser keeps the shared rewriter.
+    replace(
+        &mut code,
+        part(
+            &source,
+            "#[cfg(test)]\nfn rewrite_top_level_references_in_function(",
+            "fn rewrite_top_level_references_in_function_with_bridge(",
+        ),
+        "",
+    );
     replace(
         &mut code,
         part(
