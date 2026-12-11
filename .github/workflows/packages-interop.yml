@@ -132,3 +132,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python -B recipe/delivery/transfer.py product "$TARGET" "sealed/$TARGET.cms"
+      - name: Build the optional moved Rust-only app against this extracted low-glibc SDK
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/ku-distribution" \
+            -v "$HOME/.cargo:/root/.cargo" -v "$HOME/.rustup:/root/.rustup" \
+            python:3.12-bullseye@sha256:7cc929040c5e8cf6036c5099d62a83708427c131fb7a7c965b5ba51e995eea1c \
+            bash /ku-distribution/recipe/delivery/linux-foreign.sh
+          sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE/private-example"
+          tar czf - -C private-example . | openssl cms -encrypt -binary -stream -outform DER -aes-256-cbc -out "sealed/$TARGET-rust-example.cms" recipe/delivery/recipient.pem
+      - name: Return private example with source and archive fingerprints
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -B recipe/delivery/transfer.py product "$TARGET-rust-example" "sealed/$TARGET-rust-example.cms"

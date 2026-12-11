@@ -1,7 +1,7 @@
 from pathlib import Path
 import importlib.util, os, sys
 repo, target, sealed = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
-assert target in ('x86_64-pc-windows-gnu', 'x86_64-pc-windows-msvc', 'x86_64-unknown-linux-gnu')
+assert target in ('x86_64-pc-windows-gnu', 'x86_64-pc-windows-msvc', 'x86_64-unknown-linux-gnu','x86_64-unknown-linux-gnu-rust-example')
 spec = importlib.util.spec_from_file_location('transfer', repo/'.github/scripts/release-transfer.py')
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)

@@ -36,7 +36,7 @@ def main():
     identity = transfer.identity(REPO,tag,'0.0.21',PRODUCT,opts.run)
     metadata = transfer.release(identity)
     if opts.delete_owned_draft:
-        assert set(a['name'] for a in metadata['assets']) <= {k+'.cms' for k in TARGETS}
+        assert set(a['name'] for a in metadata['assets']) <= {k+'.cms' for k in TARGETS} | {'x86_64-unknown-linux-gnu-rust-example.cms'}
         response = json.loads(transfer.gh(['api','--paginate', f'repos/{REPO}/releases?per_page=100']))
         drafts = [r for r in response if r['tag_name']==tag and r['draft'] and r['target_commitish']==PRODUCT]
         assert len(drafts) == 1 and transfer.marker(identity) in drafts[0]['body']
@@ -50,12 +50,10 @@ def main():
     remote = [a for a in metadata['assets'] if a['name']==asset]
     assert len(remote)==1
     allowed={archive,archive+'.install.json',archive+'.manifest.json'}
-    if target.startswith('x86_64-unknown'):
-        allowed.add('private-baota-rust-smoke.tar.gz')
     opts.output.mkdir(parents=True,exist_ok=True)
     with TemporaryDirectory(dir=opts.output.parent) as tmp:
         work=Path(tmp)
-        transfer.gh(['release','download',tag,'--repo',REPO,'--pattern',asset,'--dir',str(work)])
+        subprocess.run(["gh","release","download",tag,"--repo",REPO,"--pattern",asset,"--dir",str(work)], check=True, timeout=900, stdin=subprocess.DEVNULL)
         sealed=work/asset
         assert sealed.stat().st_size==remote[0]['size']
         if remote[0].get('digest'):
