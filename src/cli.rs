@@ -10457,8 +10457,8 @@ impl ModuleLoader {
                 needs_linked_runner: None,
             });
         let binding = interop_binding::prepare(
-            &scope.import_root,
-            &context.cache_dir,
+            scope,
+            context,
             self.interop_mode,
             delivery.as_ref(),
         )?;

@@ -11,9 +11,13 @@ pub(crate) mod c_ffi;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod gnu_paths;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod javascript;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod python;
 #[cfg(not(target_arch = "wasm32"))]
 mod runtime;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod rust_go;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use runtime::invoke;
@@ -171,7 +175,7 @@ pub(crate) fn prepare_install(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn implementation_digest() -> String {
+pub(crate) fn implementation_digest(kind: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     for unit in [
@@ -186,6 +190,15 @@ pub(crate) fn implementation_digest() -> String {
         include_bytes!("python_prepare.py").as_slice(),
         include_bytes!("python_bridge.c").as_slice(),
     ] {
+        hash.update((unit.len() as u64).to_le_bytes());
+        hash.update(unit);
+    }
+    let inputs = match kind {
+        "kind = \"rust\"" | "kind = \"go\"" => rust_go::IMPLEMENTATION_SOURCES,
+        "kind = \"javascript\"" => javascript::IMPLEMENTATION_SOURCES,
+        _ => &[],
+    };
+    for unit in inputs {
         hash.update((unit.len() as u64).to_le_bytes());
         hash.update(unit);
     }

@@ -181,7 +181,7 @@ pub const COMMANDS: &[CommandContract] = &[
         name: "package install",
         usage: "ku package install [source] [--dev] [--python PATH] [--module NAME]\n  ku package install [--locked|--offline] [--prod]\n  ku i [source] [options]",
         description: "Add a direct project dependency or restore the existing lock.",
-        notes: "Sources include a package name from the configured signed registry, ./vendor/library, an HTTPS Git URL with optional #TAG or #FULL_COMMIT[:SUBDIR], ./module.py, or pypi:DISTRIBUTION. For a Python distribution use --module when its import name must be supplied, and --python to select a compatible interpreter. --dev adds a development dependency. --prod restores production dependencies from the same lock. --locked requires the existing lock; --offline also prohibits network access. Without a source, restore preserves valid pins. Use package resolve to refresh.",
+        notes: "Sources include a package name from the configured signed registry, ./vendor/library, an HTTPS Git URL with optional #TAG or #FULL_COMMIT[:SUBDIR], ./module.py, or pypi:DISTRIBUTION. Rust, Go and JavaScript interop use project-local Ku packages with an explicit src/ku.interop descriptor. For a Python distribution use --module when its import name must be supplied, and --python to select a compatible interpreter. --dev adds a development dependency. --prod restores production dependencies from the same lock. --locked requires the existing lock; --offline also prohibits network access. Without a source, restore preserves valid pins. Use package resolve to refresh.",
         value_options: &["--python", "--module"],
         flags: &["--dev", "--prod", "--locked", "--offline"],
         maximum_paths: 1,
