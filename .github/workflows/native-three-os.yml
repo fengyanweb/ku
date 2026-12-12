@@ -850,7 +850,7 @@ jobs:
 
       - name: Build Ku CLI
         id: build_ku
-        run: cargo build --locked --release --lib --bin ku
+        run: cargo build --locked --release --bin ku
 
       - name: Verify resident deployment budget and rollback contracts
         shell: bash
@@ -949,6 +949,11 @@ jobs:
       - name: Reject platform-specific clippy warnings
         if: runner.os != 'Linux' || inputs.scope == 'service-recovery'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Build the matching workspace Runner pair
+        if: github.event_name != 'workflow_dispatch' || inputs.scope == 'full'
+        # Workspace tests enable the browser feature through ku-web.
+        run: cargo build --locked --release --workspace --lib --bin ku
 
       - name: Run every default test target without stopping at the first failure
         if: github.event_name != 'workflow_dispatch' || inputs.scope == 'full'
