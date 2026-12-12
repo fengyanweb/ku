@@ -1,1 +1,3 @@
 /.github/fixtures/native-three-os/fs-relative/src/asset.txt text eol=lf
+# The browser import generator reads CLI source using LF-delimited markers.
+/src/cli.rs text eol=lf
