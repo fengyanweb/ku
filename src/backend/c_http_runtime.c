@@ -1,4 +1,7 @@
 #define KU_NATIVE_RUNTIME_HTTP_SOCKET 1
+#if !KU_HTTP_RESPONSE_HAS_HEADER_MAP && !defined(KU_HTTP_ONLY_PROVEN_TASK_ROUTES)
+#error "compact HTTP response requires closed generated Task routes"
+#endif
 #if !defined(_WIN32)
 #include <sys/uio.h>
 #endif
@@ -145,6 +148,22 @@ static int ku_http_socket_last_error(void) {
 #endif
 }
 
+/* Linux can set O_NONBLOCK as part of accept instead of reading/updating
+   descriptor flags for every new transport. The fallback is per owner so a
+   host without accept4 keeps the old configuration and error path. Do not
+   change FD_CLOEXEC: this is only the previous O_NONBLOCK setup. */
+static KuHttpSocket ku_http_accept_data(KuHttpSocket listener, int* atomic_nonblock) {
+#if defined(__linux__) && defined(SOCK_NONBLOCK)
+  if (*atomic_nonblock) {
+    KuHttpSocket fd=accept4(listener,NULL,NULL,SOCK_NONBLOCK);
+    if (fd!=KU_HTTP_INVALID_SOCKET ||
+        (errno!=ENOSYS && errno!=EINVAL && errno!=EPERM && errno!=EACCES)) return fd;
+  }
+#endif
+  *atomic_nonblock=0;
+  return accept(listener,NULL,NULL);
+}
+
 static int ku_http_socket_error_interrupted(int error) {
 #if defined(_WIN32)
   return error == WSAEINTR;
@@ -272,7 +291,17 @@ static int ku_http_socket_recv(KuHttpSocket socket_value, char* data, size_t len
    names belong to the route/handler, not to shared trie nodes: two methods (or
    two routes with a shared param-shaped prefix) may legitimately use different
    names for the same captured segment positions. */
-typedef struct { char* method; char** param_names; size_t nparams; void* invoke; void* env; int arity; int returns_result; } KuHttpHandler;
+typedef union {
+  KuStruct___ku_http_response (*response)(void*,const KuStruct___ku_http_request*);
+  KuResult_struct___ku_http_response (*result)(void*,const KuStruct___ku_http_request*);
+  KuObject* (*object)(void*,const KuStruct___ku_http_request*);
+  KuResult_struct___ku_object (*object_result)(void*,const KuStruct___ku_http_request*);
+  KuValue (*value)(void*,const KuStruct___ku_http_request*);
+  KuResult_kuvalue (*value_result)(void*,const KuStruct___ku_http_request*);
+} KuHttpViewInvoke;
+typedef struct { char* method; char** param_names; size_t nparams; union { void* invoke; KuHttpViewInvoke view; }; void* env; int arity; int returns_result; } KuHttpHandler;
+/* arity: 0 no request, 1 owned request, 2 View request; response ABI:
+ * 0 response, 1 Result, 2 Task, 3 object, 4 Result<object>, 5 value, 6 Result<value>. */
 /* Stage 8b: a routing trie node. Each node holds static children (keyed by the
    literal path segment) and at most one `{param}` child. Matching prefers a
    static child over the param child at every segment (with backtracking), which
@@ -616,7 +645,7 @@ static int ku_http_valid_route_path(const uint8_t* ptr, size_t len, size_t* segm
   if (segment_count) *segment_count = count;
   return 1;
 }
-static KuHttpServer* ku_http_server_add_route(KuHttpServer* s, KuString method, KuString path, void* invoke, void* env, int arity, int returns_result) {
+static KuHttpServer* ku_http_server_add_route_impl(KuHttpServer* s, KuString method, KuString path, void* invoke, void* env, int arity, int returns_result, KuHttpViewInvoke view) {
   if (method.len == 0 || method.len > 32) {
     fprintf(stderr, "http route method must be a valid HTTP token of at most 32 bytes\n"); exit(1);
   }
@@ -702,15 +731,22 @@ static KuHttpServer* ku_http_server_add_route(KuHttpServer* s, KuString method, 
      ku_http_node_free releases this retained ownership exactly once. */
   if (env) ((KuEnvHeader*)env)->retain(env);
 #if defined(KU_HTTP_HAS_TASK_RUNTIME)
-  void* factory = ku_http_async_factory(invoke);
+  void* factory = arity==2 ? NULL : ku_http_async_factory(invoke);
   if (factory) { invoke = factory; returns_result = 2; }
 #endif
-  h->invoke = invoke; h->env = env; h->arity = arity; h->returns_result = returns_result;
+  if(arity==2) h->view=view; else h->invoke=invoke;
+  h->env = env; h->arity = arity; h->returns_result = returns_result;
   if (h->returns_result == 2) s->has_native_task_route = 1;
   else s->has_sync_route = 1;
   ku_string_drop(&method); ku_string_drop(&path);
   free(pbuf);
   return s;
+}
+static KuHttpServer* ku_http_server_add_route(KuHttpServer* s,KuString method,KuString path,void* invoke,void* env,int arity,int returns_result) {
+  return ku_http_server_add_route_impl(s,method,path,invoke,env,arity,returns_result,(KuHttpViewInvoke){0});
+}
+static KuHttpServer* ku_http_server_add_view_route(KuHttpServer* s,KuString method,KuString path,KuHttpViewInvoke invoke,void* env,int returns_result) {
+  return ku_http_server_add_route_impl(s,method,path,NULL,env,2,returns_result,invoke);
 }
 static KuHttpHandler* ku_http_node_handler(KuHttpNode* node, const char* method) {
   for (size_t i = 0; i < node->nh; i++)
@@ -787,7 +823,7 @@ static uint32_t ku_http_result_failure(KuError* error) {
 static KuStruct___ku_http_response ku_http_response_from_result(KuResult_struct___ku_http_response r) {
   if (r.ok) { if(r.value.status==500) ku_http_failure_current.reason=KU_HTTP_ERROR_HANDLER_500; KuStruct___ku_http_response v = r.value; r.value = (KuStruct___ku_http_response){0}; return v; }
   ku_http_failure_current.reason=ku_http_result_failure(&r.error);
-  KuStruct___ku_http_response v;
+  KuStruct___ku_http_response v={0};
   v.status = 500;
   v.content_type = ku_string_static((const uint8_t*)"text/plain; charset=utf-8", 25);
   v.body = ku_string_static((const uint8_t*)"Internal Server Error", 21);
@@ -795,21 +831,35 @@ static KuStruct___ku_http_response ku_http_response_from_result(KuResult_struct_
   ku_error_drop(&r.error);
   return v;
 }
+#if defined(KU_HTTP_DYNAMIC_ROUTE_RESPONSE)
+/* Object-returning handlers retain their original callable ABI and ownership.
+ * Adapt only after their one invocation, before the owner's ordinary finish
+ * poll, response admission and output handoff. No environment is replaced. */
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
+static KuStruct___ku_http_response __ku_http_response_from_object_result(KuResult_struct___ku_object result) {
+  if(result.ok) {
+    KuStruct___ku_http_response response=__ku_http_response_from_object_owned(ku_object_move(&result.value));
+    if(response.status==500)ku_http_failure_current.reason=KU_HTTP_ERROR_HANDLER_500;
+    return response;
+  }
+  KuResult_struct___ku_http_response failure={0};
+  failure.error=ku_error_move(&result.error);
+  return ku_http_response_from_result(failure);
+}
+static KuStruct___ku_http_response __ku_http_response_from_value_result(KuResult_kuvalue result) {
+  if(result.ok) return __ku_http_response_from_value_owned(ku_value_move(&result.value));
+  KuResult_struct___ku_http_response failure={0};
+  failure.error=ku_error_move(&result.error);
+  return ku_http_response_from_result(failure);
+}
+#endif
+#endif
 static int ku_http_field_value_safe(const uint8_t* ptr, size_t len) {
   for (size_t i = 0; i < len; i++) {
     uint8_t c = ptr[i];
     if (c != '\t' && (c < 0x20 || c == 0x7f)) return 0;
   }
   return 1;
-}
-/* `req.params`/`req.query`/`req.headers` `.field` read: an owned KuString copy of
-   the string value, or an empty string when the key is absent (the interpreter's
-   StringMap `.field` yields str; absent-key aborts there but is never exercised
-   by the routing tests, so native returns "" instead of crashing). */
-static KuString ku_http_map_get(KuObject* o, KuString key) {
-  KuValue* v = ku_object_get(o, key);
-  if (v && v->tag == KU_STR) return ku_string_clone(v->as.s);
-  return ku_string_static((const uint8_t*)"", 0);
 }
 /* `?k=v&k2=v2` -> KuObject{str->str}. Empty parts are skipped; a non-empty
    `=value` part keeps its empty key, and a key without `=` maps to "", matching
@@ -936,7 +986,7 @@ static unsigned long long ku_http_deadline_ms(uint32_t timeout_ms) {
  * callable fields avoids borrowing a reallocatable handler-array element.
  * No pointer below refers to the parser's header buffer or stack. */
 typedef struct KuHttpRouteToken {
-  void* invoke; void* env; char** param_names;
+  union { void* invoke; KuHttpViewInvoke view; }; void* env; char** param_names;
   uint32_t status;
   uint16_t param_count;
   uint8_t arity,returns_result,fields_mask;
@@ -1013,8 +1063,9 @@ static int ku_http_input_select(KuHttpServer* server,const KuHttpInput* input,
   if(input->route) {
     const KuHttpRouteToken* token=input->route;
     if(token->status!=200u)return (int)token->status;
-    if(token->param_count>KU_HTTP_MAX_SEGS || token->arity>1u || token->returns_result>2u)return 500;
-    selected->invoke=token->invoke;selected->env=token->env;selected->param_names=token->param_names;
+    if(token->param_count>KU_HTTP_MAX_SEGS || token->arity>2u || token->returns_result>6u || (token->arity==2u && token->returns_result==2u))return 500;
+    if(token->arity==2u)selected->view=token->view;else selected->invoke=token->invoke;
+    selected->env=token->env;selected->param_names=token->param_names;
     selected->nparams=token->param_count;selected->arity=token->arity;
     selected->returns_result=token->returns_result;*count=token->param_count;
     for(size_t p=0;p<*count;p++) {
@@ -1142,8 +1193,8 @@ static int ku_http_parse_complete_header(KuHttpServer* server, const char* hdr, 
   KuHttpHandler* selected=NULL;
   int route_status=ku_http_select_route(server,input->method,hdr+target_start,path_len,
       &selected,param_values,param_lengths,&param_count);
-  unsigned int fields_mask=selected?ku_http_handler_request_fields(selected->invoke):63u;
-  int public_headers=!server->root || (selected && selected->arity==1 && (fields_mask&1u));
+  unsigned int fields_mask=selected && selected->arity!=2 ? ku_http_handler_request_fields(selected->invoke):63u;
+  int public_headers=!server->root || (selected && selected->arity!=0 && (fields_mask&1u));
   size_t header_capacity=public_headers?ku_http_map_capacity(header_fields):0;
   size_t control_bytes=control_length<=128u?control_length:0;
   size_t rid_bytes=rid_length<48u?rid_length:48u;
@@ -1159,7 +1210,8 @@ static int ku_http_parse_complete_header(KuHttpServer* server, const char* hdr, 
   token->status=(uint32_t)route_status;token->param_count=(uint16_t)param_count;
   token->fields_mask=(uint8_t)fields_mask;
   if(selected) {
-    token->invoke=selected->invoke;token->env=selected->env;token->param_names=selected->param_names;
+    if(selected->arity==2)token->view=selected->view;else token->invoke=selected->invoke;
+    token->env=selected->env;token->param_names=selected->param_names;
     token->arity=(uint8_t)selected->arity;token->returns_result=(uint8_t)selected->returns_result;
   }
   for(size_t p=0;p<param_count;p++) {
@@ -1357,11 +1409,18 @@ static KuStruct___ku_http_response ku_http_execute_request(KuHttpServer* server,
     return ku_http_status_response(500,"Internal Server Error");
   }
   if (route) {
+#if defined(KU_HTTP_ONLY_PROVEN_TASK_ROUTES)
+    /* A recognized Task route is handled before worker admission. The worker
+       still returns routing errors through the existing job/lease path. */
+    (void)job;
+    ku_http_failure_current.reason=KU_HTTP_ERROR_PARSER_INVARIANT;
+    return ku_http_status_response(500,"Internal Server Error");
+#else
     KuStruct___ku_http_response resp = (KuStruct___ku_http_response){0};
     int handler_timed_out = 0;
     KuSyncExitSignal handler_signal = {0};
     __ku_sync_reset();
-    if (route->arity == 1) {
+    if (route->arity != 0) {
       size_t parameter_names=0;
       for (size_t i=0;i<route->nparams;i++) parameter_names+=strlen(route->param_names[i]);
       if (!ku_http_job_projection(job,ku_http_projection_bytes(input,route->nparams,parameter_names)))
@@ -1381,7 +1440,35 @@ static KuStruct___ku_http_response ku_http_execute_request(KuHttpServer* server,
       if(fields&32u) { req.body = ku_http_input_take_body(input); }
       if(fields&4u)req.query = ku_http_parse_query(target, path_len);
       if(fields&1u) {req.headers = input->headers; input->headers = NULL;}
-      if (route->returns_result) {
+      if(route->arity==2) {
+        ku_http_job_begin(job,(unsigned long long)server->handler_timeout_ms);
+        if(route->returns_result==0) resp=route->view.response(route->env,&req);
+        else if(route->returns_result==1) resp=ku_http_response_from_result(route->view.result(route->env,&req));
+#if defined(KU_HTTP_DYNAMIC_ROUTE_RESPONSE)
+        else if(route->returns_result==3) resp=__ku_http_response_from_object_owned(route->view.object(route->env,&req));
+        else if(route->returns_result==4) resp=__ku_http_response_from_object_result(route->view.object_result(route->env,&req));
+        else if(route->returns_result==5) resp=__ku_http_response_from_value_owned(route->view.value(route->env,&req));
+        else resp=__ku_http_response_from_value_result(route->view.value_result(route->env,&req));
+#endif
+        /* The callback only borrowed this one projection. Its owner remains on
+         * this worker through return, including every failure/deadline edge. */
+        ku_drop_struct___ku_http_request(&req);
+        handler_timed_out=__ku_sync_finish_request(&handler_signal);
+#if defined(KU_HTTP_DYNAMIC_ROUTE_RESPONSE)
+      } else if(route->returns_result==5 || route->returns_result==6) {
+        ku_http_job_begin(job,(unsigned long long)server->handler_timeout_ms);
+        resp=route->returns_result==6
+          ? __ku_http_response_from_value_result(((KuResult_kuvalue(*)(void*,KuStruct___ku_http_request))route->invoke)(route->env,req))
+          : __ku_http_response_from_value_owned(((KuValue(*)(void*,KuStruct___ku_http_request))route->invoke)(route->env,req));
+        handler_timed_out=__ku_sync_finish_request(&handler_signal);
+      } else if (route->returns_result==3 || route->returns_result==4) {
+        ku_http_job_begin(job, (unsigned long long)server->handler_timeout_ms);
+        resp=route->returns_result==4
+          ? __ku_http_response_from_object_result(((KuResult_struct___ku_object(*)(void*,KuStruct___ku_http_request))route->invoke)(route->env,req))
+          : __ku_http_response_from_object_owned(((KuObject*(*)(void*,KuStruct___ku_http_request))route->invoke)(route->env,req));
+        handler_timed_out=__ku_sync_finish_request(&handler_signal);
+#endif
+      } else if (route->returns_result) {
         ku_http_job_begin(job, (unsigned long long)server->handler_timeout_ms);
         KuResult_struct___ku_http_response rr = ((KuResult_struct___ku_http_response(*)(void*, KuStruct___ku_http_request))route->invoke)(route->env, req);
         handler_timed_out = __ku_sync_finish_request(&handler_signal);
@@ -1393,6 +1480,21 @@ static KuStruct___ku_http_response ku_http_execute_request(KuHttpServer* server,
         handler_timed_out = __ku_sync_finish_request(&handler_signal);
       }
     } else {
+#if defined(KU_HTTP_DYNAMIC_ROUTE_RESPONSE)
+      if(route->returns_result==5 || route->returns_result==6) {
+        ku_http_job_begin(job,(unsigned long long)server->handler_timeout_ms);
+        resp=route->returns_result==6
+          ? __ku_http_response_from_value_result(((KuResult_kuvalue(*)(void*))route->invoke)(route->env))
+          : __ku_http_response_from_value_owned(((KuValue(*)(void*))route->invoke)(route->env));
+        handler_timed_out=__ku_sync_finish_request(&handler_signal);
+      } else if (route->returns_result==3 || route->returns_result==4) {
+        ku_http_job_begin(job, (unsigned long long)server->handler_timeout_ms);
+        resp=route->returns_result==4
+          ? __ku_http_response_from_object_result(((KuResult_struct___ku_object(*)(void*))route->invoke)(route->env))
+          : __ku_http_response_from_object_owned(((KuObject*(*)(void*))route->invoke)(route->env));
+        handler_timed_out=__ku_sync_finish_request(&handler_signal);
+      } else
+#endif
       if (route->returns_result) {
         ku_http_job_begin(job, (unsigned long long)server->handler_timeout_ms);
         KuResult_struct___ku_http_response rr = ((KuResult_struct___ku_http_response(*)(void*))route->invoke)(route->env);
@@ -1409,7 +1511,7 @@ static KuStruct___ku_http_response ku_http_execute_request(KuHttpServer* server,
       /* The execution worker owns the response until publication. A plain
          handler may complete after its original deadline; drop that response
          before selecting 504/500. Failed Result transport was dropped above. */
-      if (!route->returns_result) ku_drop_struct___ku_http_response(&resp);
+      if (route->arity==2 || !route->returns_result || route->returns_result>=3) ku_drop_struct___ku_http_response(&resp);
       ku_http_failure_current.reason=handler_timed_out ? KU_HTTP_ERROR_DEADLINE : KU_HTTP_ERROR_HANDLER_EXIT;
       return handler_timed_out
         ? ku_http_status_response(504, "Gateway Timeout")
@@ -1417,6 +1519,7 @@ static KuStruct___ku_http_response ku_http_execute_request(KuHttpServer* server,
     } else {
       return resp;
     }
+#endif
   } else {
     if (route_status==405) {
       return ku_http_status_response(405, "Method Not Allowed");
@@ -1676,8 +1779,25 @@ static void ku_http_buffer_refund(KuHttpBufferBudget* budget, size_t bytes) {
   budget->current -= bytes;
   ku_http_mutex_unlock(&budget->lock);
 }
+/* Only a returned response owner is modified; unsupported non-string headers
+ * are discarded exactly as the interpreter's value_to_http_response does. */
+static void __ku_http_headers_flatten(KuObject* map) {
+  if(!map)return;
+  for(size_t i=0;i<map->cap;i++)if(map->entries[i].used && map->entries[i].value.tag!=KU_STR)ku_value_drop(&map->entries[i].value);
+}
+static int __ku_http_response_map_bytes(KuObject* map,size_t* total) {
+  if(!map)return 1;
+  if(map->cap>SIZE_MAX/sizeof(KuEntry)||sizeof(*map)>SIZE_MAX-map->cap*sizeof(KuEntry))return 0;
+  size_t n=sizeof(*map)+map->cap*sizeof(KuEntry);
+  for(size_t i=0;i<map->cap;i++)if(map->entries[i].used) {
+    KuString fields[2]={map->entries[i].key,map->entries[i].value.tag==KU_STR?map->entries[i].value.as.s:(KuString){0}};
+    for(size_t j=0;j<2;j++)if(fields[j].storage==KU_STRING_OWNED){if(fields[j].capacity>SIZE_MAX-n)return 0;n+=fields[j].capacity;}
+  }
+  if(n>SIZE_MAX-*total)return 0;*total+=n;return 1;
+}
 static size_t ku_http_buffer_admit_response(KuHttpBufferBudget* budget, KuStruct___ku_http_response* response, KuHttpFailure* failure) {
   size_t response_charge = 0;
+  __ku_http_headers_flatten(KU_HTTP_RESPONSE_MAP(*response));
   KuString response_strings[3] = { response->body, response->content_type, response->location };
   int response_fits = 1;
   for (int index=0; index<3; index++) if (response_strings[index].storage == KU_STRING_OWNED) {
@@ -1685,7 +1805,7 @@ static size_t ku_http_buffer_admit_response(KuHttpBufferBudget* budget, KuStruct
     if (bytes > SIZE_MAX - response_charge) { response_fits = 0; break; }
     response_charge += bytes;
   }
-  if (!response_fits || !ku_http_buffer_reserve(budget, response_charge)) {
+  if (!response_fits || !__ku_http_response_map_bytes(KU_HTTP_RESPONSE_MAP(*response),&response_charge) || !ku_http_buffer_reserve(budget, response_charge)) {
     if (failure) { failure->reason=KU_HTTP_ERROR_PROJECTION; failure->stage=4; }
     ku_drop_struct___ku_http_response(response);
     *response = ku_http_status_response(503, "Service Unavailable");
@@ -2014,6 +2134,9 @@ typedef struct { const char* bytes; size_t length; } KuHttpPart;
 typedef struct {
   KuStruct___ku_http_response response;
   size_t charge;
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
+  uint8_t* header_storage;
+#endif
   /* Status is normalized to 100..599 before formatting. The longest private
      reason is 31 bytes, so the complete status line including NUL needs 47. */
   char first[64]; char last[128];
@@ -2243,6 +2366,12 @@ static void ku_http_connection_close(KuHttpConnection* connection) {
   free(connection->carry); connection->carry = NULL;
   ku_http_buffer_refund(connection->budget, connection->carry_length); connection->carry_length = 0;
   ku_http_input_drop(&connection->input);
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
+  if (connection->output.header_storage) {
+    free(connection->output.header_storage);
+    connection->output.header_storage=NULL;
+  }
+#endif
   ku_drop_struct___ku_http_response(&connection->output.response);
   ku_http_buffer_refund(connection->budget, connection->output.charge); connection->output.charge = 0;
   if (connection->job) ku_http_queue_cancel_job(connection->job);
@@ -2275,6 +2404,53 @@ static void ku_http_connection_close(KuHttpConnection* connection) {
   connection->reactor=reactor; connection->work_position=-1; connection->idle_position=-1;
 #endif
 }
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
+static uint8_t __ku_http_wire_lower(uint8_t c){return c>='A'&&c<='Z'?(uint8_t)(c+32):c;}
+static int __ku_http_wire_header_compare(const void* a,const void* b) {
+  const KuEntry* x=*(const KuEntry* const*)a;const KuEntry* y=*(const KuEntry* const*)b;
+  size_t n=x->key.len<y->key.len?x->key.len:y->key.len;
+  for(size_t i=0;i<n;i++){uint8_t l=__ku_http_wire_lower(x->key.ptr[i]),r=__ku_http_wire_lower(y->key.ptr[i]);if(l!=r)return l<r?-1:1;}
+  return x->key.len<y->key.len?-1:x->key.len!=y->key.len;
+}
+static int __ku_http_wire_managed(KuString name) {
+  static const char* fields[]={"connection","content-length","keep-alive","proxy-connection","te","trailer","transfer-encoding","upgrade"};
+  for(size_t i=0;i<sizeof(fields)/sizeof(fields[0]);i++)if(ku_http_name_eq((const char*)name.ptr,name.len,fields[i]))return 1;return 0;
+}
+/* 1 success, 0 quota/allocation failure, -1 invalid response. One owned block
+ * holds temporary sort pointers and final bytes; the old NULL path allocates 0. */
+/* Keep custom header validation and serialization out of the ordinary response's stack frame. */
+static
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, cold))
+#endif
+int __ku_http_wire_headers(KuObject* map,KuHttpBufferBudget* budget,uint8_t** storage,size_t* capacity,const char** bytes,size_t* length) {
+  *storage=NULL;*capacity=0;*bytes=NULL;*length=0;if(!map)return 1;
+  size_t count=0,wire=0;
+  for(size_t i=0;i<map->cap;i++)if(map->entries[i].used&&map->entries[i].value.tag==KU_STR) {
+    KuEntry* e=&map->entries[i];
+    if(!e->key.len||!ku_http_field_value_safe(e->value.as.s.ptr,e->value.as.s.len))return -1;
+    for(size_t j=0;j<e->key.len;j++){uint8_t c=e->key.ptr[j];if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||(c&&strchr("!#$%&'*+-.^_`|~",c))))return -1;}
+    if(__ku_http_wire_managed(e->key))continue;
+    if(e->key.len>SIZE_MAX-wire||e->value.as.s.len>SIZE_MAX-wire-e->key.len||4u>SIZE_MAX-wire-e->key.len-e->value.as.s.len)return 0;
+    wire+=e->key.len+e->value.as.s.len+4u;count++;
+  }
+  if(!count)return 1;
+  if(count>SIZE_MAX/sizeof(KuEntry*)||wire>SIZE_MAX-count*sizeof(KuEntry*))return 0;
+  size_t cap=count*sizeof(KuEntry*)+wire;
+  if(!ku_http_buffer_reserve(budget,cap))return 0;
+  uint8_t* memory=(uint8_t*)ku_object_malloc(KU_OBJECT_ALLOC_STRING_CLONE,cap);
+  if(!memory){ku_http_buffer_refund(budget,cap);return 0;}
+  KuEntry** sorted=(KuEntry**)memory;size_t at=0;
+  for(size_t i=0;i<map->cap;i++)if(map->entries[i].used&&map->entries[i].value.tag==KU_STR&&!__ku_http_wire_managed(map->entries[i].key))sorted[at++]=&map->entries[i];
+  if(count>1)qsort(sorted,count,sizeof(*sorted),__ku_http_wire_header_compare);
+  for(size_t i=1;i<count;i++)if(!__ku_http_wire_header_compare(&sorted[i-1],&sorted[i])){free(memory);ku_http_buffer_refund(budget,cap);return -1;}
+  char* dest=(char*)(memory+count*sizeof(KuEntry*));size_t offset=0;
+  for(size_t i=0;i<count;i++){KuEntry* e=sorted[i];for(size_t j=0;j<e->key.len;j++)dest[offset++]=(char)__ku_http_wire_lower(e->key.ptr[j]);memcpy(dest+offset,": ",2);offset+=2;memcpy(dest+offset,e->value.as.s.ptr,e->value.as.s.len);offset+=e->value.as.s.len;memcpy(dest+offset,"\r\n",2);offset+=2;}
+  *storage=memory;*capacity=cap;*bytes=dest;*length=wire;return 1;
+}
+#endif
 static void ku_http_connection_response(KuHttpConnection* connection, KuHttpServer* server, KuStruct___ku_http_response response, size_t response_charge, int admitted) {
   ku_http_request_cancel_pending(connection);
 #if defined(__APPLE__)
@@ -2283,12 +2459,15 @@ static void ku_http_connection_response(KuHttpConnection* connection, KuHttpServ
   free(connection->header); connection->header = NULL;
   ku_http_buffer_refund(connection->budget, connection->capacity); connection->capacity = 0;
   ku_http_input_drop(&connection->input);
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
+  if (connection->output.header_storage) free(connection->output.header_storage);
+#endif
   ku_drop_struct___ku_http_response(&connection->output.response);
   ku_http_buffer_refund(connection->budget, connection->output.charge); connection->output.charge = 0;
   memset(&connection->output, 0, sizeof(connection->output));
   if (response.status < 100 || response.status > 599 ||
-      !ku_http_field_value_safe(response.content_type.ptr, response.content_type.len) ||
-      !ku_http_field_value_safe(response.location.ptr, response.location.len)) {
+      (!KU_HTTP_RESPONSE_MAP(response) && (!ku_http_field_value_safe(response.content_type.ptr, response.content_type.len) ||
+      !ku_http_field_value_safe(response.location.ptr, response.location.len)))) {
     ku_drop_struct___ku_http_response(&response);
     ku_http_buffer_refund(connection->budget, response_charge); response_charge = 0; admitted = 1;
     response = ku_http_status_response(500, "Internal Server Error");
@@ -2296,6 +2475,19 @@ static void ku_http_connection_response(KuHttpConnection* connection, KuHttpServ
     connection->failure.stage=4;
   }
   if (!admitted) response_charge = ku_http_buffer_admit_response(connection->budget, &response, &connection->failure);
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
+  const char* header_bytes=NULL;size_t header_length=0;
+  if (response.headers) {
+    size_t header_capacity=0;
+    int header_status=__ku_http_wire_headers(response.headers,connection->budget,&connection->output.header_storage,&header_capacity,&header_bytes,&header_length);
+    if(header_status!=1) {
+      ku_drop_struct___ku_http_response(&response);ku_http_buffer_refund(connection->budget,response_charge);response_charge=0;
+      response=ku_http_status_response(header_status<0?500:503,header_status<0?"Internal Server Error":"Service Unavailable");
+      connection->failure.reason=header_status<0?KU_HTTP_ERROR_INVALID_RESPONSE:KU_HTTP_ERROR_PROJECTION;connection->failure.stage=4;
+    }
+    response_charge+=header_capacity;
+  }
+#endif
   connection->output.charge = response_charge;
   connection->keep_alive = connection->keep_alive && response.status >= 200 && response.status < 400;
   KuHttpOutput* output = &connection->output;
@@ -2309,12 +2501,15 @@ static void ku_http_connection_response(KuHttpConnection* connection, KuHttpServ
     ku_http_connection_close(connection); return;
   }
   ku_http_output_part(output, output->first, (size_t)first_length);
-  if (response.content_type.len) {
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
+  if(response.headers)ku_http_output_part(output,header_bytes,header_length);
+#endif
+  if (!KU_HTTP_RESPONSE_MAP(response) && response.content_type.len) {
     ku_http_output_part(output, "content-type: ", 14);
     ku_http_output_part(output, (const char*)response.content_type.ptr, response.content_type.len);
     ku_http_output_part(output, "\r\n", 2);
   }
-  if (response.location.len) {
+  if (!KU_HTTP_RESPONSE_MAP(response) && response.location.len) {
     ku_http_output_part(output, "location: ", 10);
     ku_http_output_part(output, (const char*)response.location.ptr, response.location.len);
     ku_http_output_part(output, "\r\n", 2);
@@ -2368,6 +2563,9 @@ static void ku_http_connection_next_request(KuHttpConnection* connection, KuHttp
   }
   if (connection->job) { ku_http_job_release(connection->job); connection->job = NULL; }
   ku_http_request_lease_release(connection);
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
+  if (connection->output.header_storage) free(connection->output.header_storage);
+#endif
   ku_drop_struct___ku_http_response(&connection->output.response);
   ku_http_buffer_refund(connection->budget, connection->output.charge); connection->output.charge = 0;
   memset(&connection->output, 0, sizeof(connection->output));
@@ -2422,7 +2620,7 @@ static void ku_http_connection_submit(KuHttpConnection* connection, KuHttpServer
   connection->phase = KU_HTTP_IO_JOB;
   connection->deadline = 0;
   int local=ku_http_queue_is_current_owner(queue) && queue->owner_inline_remaining
-      && job->input.route && job->input.route->status==200u;
+      && job->input.route && job->input.route->status==200u && job->input.route->arity!=2u;
   int short_handler=local && ku_http_handler_is_short(job->input.route->invoke);
   const KuHttpJsonWork* json_work=local && queue->owner_inline_remaining==32u && !short_handler
       ? ku_http_handler_json_work(job->input.route->invoke):NULL;
@@ -2458,6 +2656,41 @@ static void ku_http_connection_submit(KuHttpConnection* connection, KuHttpServer
     ku_http_count_transport_close(connection,KU_HTTP_CLOSE_QUEUE_NOT_ADMITTED);
     ku_http_connection_close(connection);
   } else ku_http_count_admitted();
+}
+/* Skip only bytes which cannot end or violate CRLF framing. memcpy keeps the
+ * word load alignment-safe and the remaining/max-header bounds keep it inside
+ * already received bytes. Every CR/LF and the byte at max_header+1 still take
+ * the original scalar checks, including cross-recv CR and 431 precedence. */
+static int ku_http_header_framing(const char* header, size_t scan_from, size_t needed,
+    long long max_header, size_t* header_end) {
+  size_t ordinary_end=needed;
+  if (max_header<0) ordinary_end=0;
+  else if ((unsigned long long)max_header<(unsigned long long)ordinary_end)
+    ordinary_end=(size_t)max_header;
+  size_t scalar_until=0;
+  for (size_t index=scan_from; index<needed; index++) {
+    if (index>=scalar_until && index<ordinary_end && ordinary_end-index>=sizeof(uint64_t)
+        && (!index || header[index-1]!='\r')) {
+      uint64_t word;
+      memcpy(&word,header+index,sizeof(word));
+      uint64_t cr=word^UINT64_C(0x0d0d0d0d0d0d0d0d);
+      uint64_t lf=word^UINT64_C(0x0a0a0a0a0a0a0a0a);
+      uint64_t marks=(((cr-UINT64_C(0x0101010101010101))&~cr)
+          |((lf-UINT64_C(0x0101010101010101))&~lf))&UINT64_C(0x8080808080808080);
+      if (!marks) { index+=sizeof(word)-1u; continue; }
+      /* Check this marked word scalarly once, without overlapping word probes. */
+      scalar_until=index+sizeof(word);
+    }
+    char byte=header[index];
+    if ((long long)(index+1)>max_header) return 431;
+    if (byte=='\n' && (!index || header[index-1]!='\r')) return 400;
+    if (index && header[index-1]=='\r' && byte!='\n') return 400;
+    if (index>=3 && header[index-3]=='\r' && header[index-2]=='\n'
+        && header[index-1]=='\r' && byte=='\n') {
+      *header_end=index+1u;return 0;
+    }
+  }
+  return 0;
 }
 static void ku_http_connection_read_header(KuHttpConnection* connection, KuHttpServer* server, KuHttpQueue* queue, int workers) {
   if (ku_http_now_ms() >= connection->deadline) { ku_http_connection_status(connection, server, 408); return; }
@@ -2517,24 +2750,20 @@ static void ku_http_connection_read_header(KuHttpConnection* connection, KuHttpS
     connection->deadline = ku_http_deadline_ms((uint32_t)(server->read_header_timeout_ms > 0 ? server->read_header_timeout_ms : 5000));
   }
   long long max_header = server->max_header_bytes > 0 ? server->max_header_bytes : (16 * 1024);
-  for (size_t index = scan_from; index < needed; index++) {
-    const char* header = connection->header;
-    char byte = header[index];
-    /* Preserve the original byte max_header+1 => 431 precedence even when
-       that same byte would also violate a CRLF framing rule. */
-    if ((long long)(index + 1) > max_header) { ku_http_connection_status(connection, server, 431); return; }
-    if (byte == '\n' && (index < 1 || header[index - 1] != '\r')) { ku_http_connection_status(connection, server, 400); return; }
-    if (index >= 1 && header[index - 1] == '\r' && byte != '\n') { ku_http_connection_status(connection, server, 400); return; }
-    if (index < 3 || header[index - 3] != '\r' || header[index - 2] != '\n' || header[index - 1] != '\r' || byte != '\n') continue;
-    size_t header_length = index - 3;
+  size_t header_end=0;
+  int framing=ku_http_header_framing(connection->header,scan_from,needed,max_header,&header_end);
+  if (framing) { ku_http_connection_status(connection,server,framing); return; }
+  if (header_end) {
+    const char* header=connection->header;
+    size_t header_length=header_end-4u;
     connection->input.budget = connection->budget;
     int status = ku_http_parse_complete_header(server, header, header_length, &connection->input);
     if (status) { if(status==500) connection->failure.reason=KU_HTTP_ERROR_ALLOCATION; else if(status==503) connection->failure.reason=KU_HTTP_ERROR_PROJECTION; ku_http_connection_status(connection, server, status); return; }
     connection->deadline = ku_http_deadline_ms((uint32_t)(server->read_body_timeout_ms > 0 ? server->read_body_timeout_ms : 10000));
     connection->keep_alive = connection->input.keep_alive;
-    size_t prefix = needed - (index + 1);
+    size_t prefix = needed - header_end;
     if (prefix > connection->input.body_len) prefix = connection->input.body_len;
-    size_t extra = needed - (index + 1) - prefix;
+    size_t extra = needed - header_end - prefix;
     if (extra && connection->keep_alive) {
       /* At most this one finite recv chunk can be ahead of the current body. */
       if (extra > KU_HTTP_READ_CHUNK) { connection->failure.reason=KU_HTTP_ERROR_PARSER_INVARIANT; ku_http_connection_status(connection, server, 500); return; }
@@ -2545,10 +2774,10 @@ static void ku_http_connection_read_header(KuHttpConnection* connection, KuHttpS
         connection->failure.reason=KU_HTTP_ERROR_ALLOCATION;
         ku_http_connection_status(connection, server, 500); return;
       }
-      memcpy(connection->carry, header + index + 1 + prefix, extra);
+      memcpy(connection->carry, header + header_end + prefix, extra);
       connection->carry_length = extra;
     }
-    if (prefix) memcpy(connection->input.body, header + index + 1, prefix);
+    if (prefix) memcpy(connection->input.body, header + header_end, prefix);
     connection->body_received = prefix;
     free(connection->header); connection->header = NULL;
   ku_http_buffer_refund(connection->budget, connection->capacity); connection->capacity = 0;
@@ -3002,7 +3231,7 @@ struct KuHttpLoopGroup {
     unsigned char request_id[48]; uint32_t request_id_length,request_id_truncated;
     int phase,status;
   } error_samples[8];
-  KuHttpLoopOwner loops[KU_HTTP_MAX_LOOPS];
+  KuHttpLoopOwner* loops;
 };
 /* Called only by this owner's event thread with group->lock held. A failed or
    backwards clock sample keeps the last valid CPU counter and marks the error. */
@@ -3621,7 +3850,8 @@ static int ku_http_task_slice_interrupted(void* raw) {
 }
 #endif
 /* Persistent owner reactor. Kernel payloads are unique 64-bit registration
- * tokens, never pointers to mutable/recycled slots or truncated generations.
+ * tokens. The low bits locate an owner-local slot and the full token must
+ * match before the event is accepted. Connection generations stay separate.
  * Strict idle sockets have one READ registration and one indexed heap item;
  * they are absent from the owner's per-turn work and interest traversal. */
 #if defined(KU_HTTP_PERSISTENT_EVENT_LOOP)
@@ -3633,20 +3863,20 @@ typedef struct {
   int registered,poll_index;
   size_t resource_slot;
 } KuHttpRegistration;
-typedef struct { uint64_t token; size_t entry; } KuHttpRegistrationHash;
 typedef struct {
-  size_t entry;
+  uint32_t entry,epoch;
   uint64_t token,generation;
   KuHttpSocket fd;
   short events;
 } KuHttpReadyEvent;
 typedef struct KuHttpReactor {
-  int descriptor,fault,slots,work_count,idle_count,idle_initial_count,draining;
-  size_t capacity,hash_capacity,fd_capacity,fd_count,old_net_count,ready_count,pending_base;
-  uint64_t next_token;
+  int descriptor,slots,work_count,idle_count,idle_initial_count,draining;
+  uint32_t epoch;
+  unsigned char fault,renew;
+  size_t capacity,fd_limit,fd_capacity,fd_count,old_net_count,ready_count,pending_base;
+  uint64_t token_stride;
   KuHttpActiveSet* active;
   KuHttpRegistration* registrations;
-  KuHttpRegistrationHash* hash;
   /* Slot+1, not a truncated fd/token. Zero is empty; keys live in registrations. */
   uint32_t* fd_entries;
   int* work;
@@ -3654,6 +3884,8 @@ typedef struct KuHttpReactor {
   KuHttpReadyEvent ready[KU_HTTP_READY_BATCH];
 #if defined(__linux__)
   struct epoll_event events[KU_HTTP_READY_BATCH];
+#elif defined(__APPLE__)
+  struct kevent64_s events[KU_HTTP_READY_BATCH];
 #else
   struct kevent events[KU_HTTP_READY_BATCH];
 #endif
@@ -3661,7 +3893,7 @@ typedef struct KuHttpReactor {
 #if defined(__APPLE__)
 typedef char KuHttpReactorTokenWidth[(sizeof(uintptr_t)>=sizeof(uint64_t))?1:-1];
 #endif
-static size_t ku_http_reactor_hash_capacity(size_t capacity) {
+static size_t ku_http_reactor_fd_limit(size_t capacity) {
   size_t result=8u;
   while(result<capacity*2u) result*=2u;
   return result;
@@ -3669,55 +3901,21 @@ static size_t ku_http_reactor_hash_capacity(size_t capacity) {
 static size_t ku_http_reactor_storage_bytes(size_t slots,size_t net) {
   size_t capacity=slots+3u+net;
   return sizeof(KuHttpReactor)+capacity*sizeof(KuHttpRegistration)
-      +ku_http_reactor_hash_capacity(capacity)*(sizeof(KuHttpRegistrationHash)+sizeof(uint32_t))
+      +ku_http_reactor_fd_limit(capacity)*sizeof(uint32_t)
       +slots*2u*sizeof(int);
 }
 static size_t ku_http_reactor_pending_storage_bytes(size_t slots,size_t net,size_t pending) {
   size_t before=slots+3u+net,after=before+pending;
   return ku_http_reactor_storage_bytes(slots,net)
       +pending*sizeof(KuHttpRegistration)
-      +(ku_http_reactor_hash_capacity(after)-ku_http_reactor_hash_capacity(before))*(sizeof(KuHttpRegistrationHash)+sizeof(uint32_t));
-}
-static size_t ku_http_reactor_hash_start(const KuHttpReactor* r,uint64_t token) {
-  token^=token>>30; token*=UINT64_C(0xbf58476d1ce4e5b9);
-  token^=token>>27; token*=UINT64_C(0x94d049bb133111eb); token^=token>>31;
-  return (size_t)token&(r->hash_capacity-1u);
+      +(ku_http_reactor_fd_limit(after)-ku_http_reactor_fd_limit(before))*sizeof(uint32_t);
 }
 static size_t ku_http_reactor_lookup(const KuHttpReactor* r,uint64_t token) {
   if(!token || token==UINT64_MAX) return SIZE_MAX;
-  size_t start=ku_http_reactor_hash_start(r,token);
-  for(size_t i=0;i<r->hash_capacity;i++) {
-    const KuHttpRegistrationHash* item=&r->hash[(start+i)&(r->hash_capacity-1u)];
-    if(!item->token) break;
-    if(item->token==token) return item->entry;
-  }
-  return SIZE_MAX;
-}
-static int ku_http_reactor_hash_add(KuHttpReactor* r,uint64_t token,size_t entry) {
-  size_t start=ku_http_reactor_hash_start(r,token);
-  for(size_t i=0;i<r->hash_capacity;i++) {
-    size_t at=(start+i)&(r->hash_capacity-1u);
-    if(!r->hash[at].token) {r->hash[at]=(KuHttpRegistrationHash){token,entry};return 1;}
-  }
-  return 0;
-}
-static void ku_http_reactor_hash_remove(KuHttpReactor* r,uint64_t token) {
-  size_t start=ku_http_reactor_hash_start(r,token);
-  for(size_t i=0;i<r->hash_capacity;i++) {
-    KuHttpRegistrationHash* item=&r->hash[(start+i)&(r->hash_capacity-1u)];
-    if(!item->token) return;
-    if(item->token==token) {
-      /* Back-shift the finite probe cluster. Repeated request turnover must
-       * not fill the table with tombstones and turn stale lookup into O(cap). */
-      size_t mask=r->hash_capacity-1u,hole=(start+i)&mask,at=(hole+1u)&mask;
-      for(size_t moved=0;moved<r->hash_capacity && r->hash[at].token;moved++,at=(at+1u)&mask) {
-        size_t home=ku_http_reactor_hash_start(r,r->hash[at].token);
-        if(((at-home)&mask)>=((hole-home)&mask)) {r->hash[hole]=r->hash[at];hole=at;}
-      }
-      r->hash[hole]=(KuHttpRegistrationHash){0,0};return;
-    }
-  }
-  r->fault=1;
+  size_t index=(size_t)(token&(r->token_stride-1u));
+  if(index>=r->capacity) return SIZE_MAX;
+  const KuHttpRegistration* entry=&r->registrations[index];
+  return entry->registered && entry->token==token?index:SIZE_MAX;
 }
 /* Owner-local fd index. At most one logical registration owns a numeric fd:
  * a successful NEW replaces a retired external resource before old events are
@@ -3726,7 +3924,10 @@ static void ku_http_reactor_hash_remove(KuHttpReactor* r,uint64_t token) {
  * tombstones. Full storage/charge is reserved at startup. The logical prefix
  * grows before kernel ADD without any new allocation or failure timing. */
 static size_t ku_http_reactor_fd_start(const KuHttpReactor* r,KuHttpSocket fd) {
-  return ku_http_reactor_hash_start(r,(uint64_t)(uintptr_t)fd)&(r->fd_capacity-1u);
+  uint64_t key=(uint64_t)(uintptr_t)fd;
+  key^=key>>30; key*=UINT64_C(0xbf58476d1ce4e5b9);
+  key^=key>>27; key*=UINT64_C(0x94d049bb133111eb); key^=key>>31;
+  return (size_t)key&(r->fd_capacity-1u);
 }
 static size_t ku_http_reactor_fd_bucket(KuHttpReactor* r,KuHttpSocket fd) {
   size_t start=ku_http_reactor_fd_start(r,fd);
@@ -3760,7 +3961,7 @@ static void ku_http_reactor_fd_remove(KuHttpReactor* r,size_t index) {
  * identity, and retained high-water storage/charge is reported unchanged. */
 static int ku_http_reactor_fd_prepare(KuHttpReactor* r) {
   if(r->fd_count<r->fd_capacity/2u)return 1;
-  if(r->fd_capacity>=r->hash_capacity) {r->fault=1;return 0;}
+  if(r->fd_capacity>=r->fd_limit) {r->fault=1;return 0;}
   size_t grown=r->fd_capacity*2u;
   memset(r->fd_entries,0,grown*sizeof(*r->fd_entries));r->fd_capacity=grown;
   size_t count=0;
@@ -3785,7 +3986,16 @@ static int ku_http_reactor_fd_oracle(KuHttpReactor* r,KuHttpSocket fd,size_t exp
   return found==expected;
 }
 #endif
-static int ku_http_reactor_kernel(KuHttpReactor* r,KuHttpRegistration* entry,
+static int ku_http_reactor_open(void) {
+#if defined(__linux__)
+  return epoll_create1(EPOLL_CLOEXEC);
+#else
+  int descriptor=kqueue();
+  if(descriptor>=0 && fcntl(descriptor,F_SETFD,FD_CLOEXEC)<0) {close(descriptor);return -1;}
+  return descriptor;
+#endif
+}
+static int ku_http_reactor_kernel(int descriptor,const KuHttpRegistration* entry,
     KuHttpSocket fd,short events,uint64_t token,int remove) {
   /* Task-net owns its sockets and can close one during pump/interests, before
    * the owner reconciles the previous snapshot. That removes its old kernel
@@ -3799,11 +4009,11 @@ static int ku_http_reactor_kernel(KuHttpReactor* r,KuHttpRegistration* entry,
   event.data.u64=token;
   int operation=remove?EPOLL_CTL_DEL:entry->registered?EPOLL_CTL_MOD:EPOLL_CTL_ADD;
   int status;
-  do { status=epoll_ctl(r->descriptor,operation,fd,remove?NULL:&event); }
+  do { status=epoll_ctl(descriptor,operation,fd,remove?NULL:&event); }
   while(status<0 && errno==EINTR);
   int error=errno;
   return !status || (remove && (error==ENOENT
-      || (error==EBADF && r->descriptor>=0 && fcntl(r->descriptor,F_GETFD)>=0)));
+      || (error==EBADF && descriptor>=0 && fcntl(descriptor,F_GETFD)>=0)));
 #else
   /* READ is removed while a live handler pauses it. Its real 25ms SO_ERROR
    * deadline remains in the owner maintenance loop; FIN is not cancellation. */
@@ -3816,16 +4026,23 @@ static int ku_http_reactor_kernel(KuHttpReactor* r,KuHttpRegistration* entry,
      * Clear any unwanted old filter too; a kqueue ADD replaces one filter,
      * unlike epoll ADD which rejects an existing live-fd registration. */
     if(had==want && (entry->registered || remove || want)) continue;
+#if defined(__APPLE__)
+    struct kevent64_s change;
+    EV_SET64(&change,(uint64_t)fd,filters[i],want?(EV_ADD|EV_ENABLE):EV_DELETE,0,0,token,0,0);
+    int status;
+    do { status=kevent64(descriptor,&change,1,NULL,0,0,NULL); }
+#else
     struct kevent change;
     EV_SET(&change,(uintptr_t)fd,filters[i],want?(EV_ADD|EV_ENABLE):EV_DELETE,0,0,
         (void*)(uintptr_t)token);
     int status;
-    do { status=kevent(r->descriptor,&change,1,NULL,0,NULL); }
+    do { status=kevent(descriptor,&change,1,NULL,0,NULL); }
+#endif
     while(status<0 && errno==EINTR);
     if(status<0) {
       int error=errno;
       if(!want && error==ENOENT) continue;
-      if(remove && error==EBADF && r->descriptor>=0 && fcntl(r->descriptor,F_GETFD)>=0) continue;
+      if(remove && error==EBADF && descriptor>=0 && fcntl(descriptor,F_GETFD)>=0) continue;
       return 0;
     }
   }
@@ -3836,13 +4053,12 @@ static void ku_http_reactor_delete(KuHttpReactor* r,size_t index) {
   if(index>=r->capacity) {r->fault=1;return;}
   KuHttpRegistration* entry=&r->registrations[index];
   if(!entry->registered) return;
-  if(!ku_http_reactor_kernel(r,entry,entry->fd,0,entry->token,1)) r->fault=1;
-  ku_http_reactor_hash_remove(r,entry->token);
+  if(!ku_http_reactor_kernel(r->descriptor,entry,entry->fd,0,entry->token,1)) r->fault=1;
   ku_http_reactor_fd_remove(r,index);
 #if defined(KU_HTTP_REACTOR_FD_ORACLE)
   KuHttpSocket removed_fd=entry->fd;
 #endif
-  *entry=(KuHttpRegistration){0};
+  *entry=(KuHttpRegistration){.token=entry->token};
 #if defined(KU_HTTP_REACTOR_FD_ORACLE)
   if(!ku_http_reactor_fd_oracle(r,removed_fd,SIZE_MAX))r->fault=1;
 #endif
@@ -3856,8 +4072,7 @@ static void ku_http_reactor_retire_fd_aliases(KuHttpReactor* r,size_t current,Ku
   if(i==current || i>=r->capacity || !r->registrations[i].registered
       || r->registrations[i].fd!=fd) {r->fault=1;return;}
   KuHttpRegistration* old=&r->registrations[i];
-  ku_http_reactor_hash_remove(r,old->token);
-  *old=(KuHttpRegistration){0};
+  *old=(KuHttpRegistration){.token=old->token};
 
 }
 static void ku_http_reactor_interest(KuHttpReactor* r,size_t index,
@@ -3866,24 +4081,30 @@ static void ku_http_reactor_interest(KuHttpReactor* r,size_t index,
   KuHttpRegistration* entry=&r->registrations[index];
   if(fd==KU_HTTP_INVALID_SOCKET) {ku_http_reactor_delete(r,index);return;}
   if(entry->registered && entry->fd==fd && entry->generation==generation) {
-    if(entry->events!=events && !ku_http_reactor_kernel(r,entry,fd,events,entry->token,0)) r->fault=1;
+    if(entry->events!=events && !ku_http_reactor_kernel(r->descriptor,entry,fd,events,entry->token,0)) r->fault=1;
     entry->events=events;entry->poll_index=poll_index;return;
   }
   ku_http_reactor_delete(r,index);
-  if(r->next_token>=UINT64_MAX-1u) {r->fault=1;return;}
-  uint64_t token=++r->next_token;
-  if(!ku_http_reactor_hash_add(r,token,index)) {r->fault=1;return;}
+  if(r->fault) return;
+  /* Keep exhausted interests in the ordinary FD lifecycle until the owner
+   * renews the descriptor. The all-ones tag is never valid for dispatch. */
+  uint64_t token=UINT64_MAX;
+  if(entry->token>=UINT64_MAX-r->token_stride) r->renew=1;
+  else token=r->token_stride+(entry->token?entry->token:(uint64_t)index);
   /* Preflight before changing the kernel. This owner cannot concurrently
    * mutate the index, so a successful NEW can publish without a fallible insert. */
-  if(!ku_http_reactor_fd_prepare(r)) {ku_http_reactor_hash_remove(r,token);return;}
+  if(!ku_http_reactor_fd_prepare(r)) return;
   size_t bucket=ku_http_reactor_fd_bucket(r,fd);
-  if(bucket==SIZE_MAX) {ku_http_reactor_hash_remove(r,token);r->fault=1;return;}
+  if(bucket==SIZE_MAX) {r->fault=1;return;}
 #if defined(KU_HTTP_REACTOR_FD_ORACLE)
   size_t expected=r->fd_entries[bucket]?(size_t)r->fd_entries[bucket]-1u:SIZE_MAX;
-  if(!ku_http_reactor_fd_oracle(r,fd,expected)) {ku_http_reactor_hash_remove(r,token);r->fault=1;return;}
+  if(!ku_http_reactor_fd_oracle(r,fd,expected)) {r->fault=1;return;}
 #endif
-  if(!ku_http_reactor_kernel(r,entry,fd,events,token,0)) {
-    ku_http_reactor_hash_remove(r,token);r->fault=1;return;
+  /* kevent can install one filter before a second filter fails. Consume the
+   * token before entering the kernel so partial failure cannot recycle it. */
+  entry->token=token;
+  if(!ku_http_reactor_kernel(r->descriptor,entry,fd,events,token,0)) {
+    r->fault=1;return;
   }
   int new_fd=!r->fd_entries[bucket];
   ku_http_reactor_retire_fd_aliases(r,index,fd,bucket);
@@ -3997,20 +4218,56 @@ static unsigned long long ku_http_reactor_idle_deadline(const KuHttpReactor* r) 
   return r->idle_count?ku_http_reactor_connection_idle_deadline(&r->active->connections[r->idle_heap[0]]):UINT64_MAX;
 }
 static int ku_http_reactor_event_valid(const KuHttpReactor* r,const KuHttpReadyEvent* event) {
-  if(event->entry>=r->capacity) return 0;
+  if(event->epoch!=r->epoch || event->entry>=r->capacity) return 0;
   const KuHttpRegistration* entry=&r->registrations[event->entry];
   return entry->registered && entry->token==event->token && entry->generation==event->generation && entry->fd==event->fd;
 }
+static int ku_http_reactor_renew(KuHttpReactor* r) {
+  if(r->epoch==UINT32_MAX) {errno=EOVERFLOW;return 0;}
+  int descriptor=ku_http_reactor_open();
+  if(descriptor<0) return 0;
+  const KuHttpRegistration fresh={0};
+  for(size_t i=0;i<r->capacity;i++) {
+    const KuHttpRegistration* entry=&r->registrations[i];
+    if(entry->registered && !ku_http_reactor_kernel(descriptor,&fresh,entry->fd,entry->events,r->token_stride+i,0)) {
+      int error=errno;
+      close(descriptor);errno=error;return 0;
+    }
+  }
+  close(r->descriptor);
+  r->descriptor=descriptor;r->epoch++;r->renew=0;
+  for(size_t i=0;i<r->capacity;i++) {
+    KuHttpRegistration* entry=&r->registrations[i];
+    entry->token=entry->registered?r->token_stride+i:0u;
+  }
+  return 1;
+}
 static int ku_http_reactor_wait(KuHttpReactor* r,KuHttpPollFd* items,int timeout_ms) {
   r->ready_count=0;if(r->fault) {errno=EIO;return -1;}
+  /* The owner has consumed the old batch and reconciled all borrowed Task
+   * sockets before entering here. Both backends are level-triggered, so the
+   * replacement reports current readiness on the same live descriptors. */
+  int renewed=r->renew;
+  if(renewed) {
+    if(!ku_http_reactor_renew(r)) {r->fault=1;return -1;}
+    /* Rearming can spend time from the owner's deadline calculation. */
+    timeout_ms=0;
+  }
 #if defined(__linux__)
   int selected=epoll_wait(r->descriptor,r->events,(int)KU_HTTP_READY_BATCH,timeout_ms);
 #else
   struct timespec duration={0,0};
   if(timeout_ms>=0) {duration.tv_sec=timeout_ms/1000;duration.tv_nsec=(timeout_ms%1000)*1000000L;}
+#if defined(__APPLE__)
+  /* An immediate poll must not enter Darwin's timed-wait path. */
+  int selected=kevent64(r->descriptor,NULL,0,r->events,(int)KU_HTTP_READY_BATCH,
+      timeout_ms==0?KEVENT_FLAG_IMMEDIATE:0,timeout_ms<0?NULL:&duration);
+#else
   int selected=kevent(r->descriptor,NULL,0,r->events,(int)KU_HTTP_READY_BATCH,timeout_ms<0?NULL:&duration);
 #endif
-  if(selected<=0) return selected;
+#endif
+  /* After renewal, do not certify an idle slice from an old deadline. */
+  if(selected<=0) return renewed && !selected?1:selected;
   int valid=0;
   for(int i=0;i<selected;i++) {
 #if defined(__linux__)
@@ -4018,14 +4275,18 @@ static int ku_http_reactor_wait(KuHttpReactor* r,KuHttpPollFd* items,int timeout
     short events=(short)(((flags&EPOLLIN)?KU_HTTP_POLL_READ:0)|((flags&EPOLLOUT)?KU_HTTP_POLL_WRITE:0)
         |((flags&EPOLLERR)?POLLERR:0)|((flags&(EPOLLHUP|EPOLLRDHUP))?POLLHUP:0));
 #else
+#if defined(__APPLE__)
+    uint64_t token=r->events[i].udata;
+#else
     uint64_t token=(uint64_t)(uintptr_t)r->events[i].udata;
+#endif
     short events=(short)((r->events[i].filter==EVFILT_READ?KU_HTTP_POLL_READ:KU_HTTP_POLL_WRITE)
         |((r->events[i].flags&EV_ERROR)?POLLERR:0)|((r->events[i].flags&EV_EOF)?POLLHUP:0));
 #endif
     size_t index=ku_http_reactor_lookup(r,token);if(index==SIZE_MAX) continue;
-    KuHttpRegistration* entry=&r->registrations[index];if(!entry->registered || entry->token!=token) continue;
+    KuHttpRegistration* entry=&r->registrations[index];
     if(index<(size_t)r->slots) {
-      r->ready[r->ready_count++]=(KuHttpReadyEvent){index,token,entry->generation,entry->fd,events};
+      r->ready[r->ready_count++]=(KuHttpReadyEvent){(uint32_t)index,r->epoch,token,entry->generation,entry->fd,events};
     } else if(entry->poll_index>=0) items[entry->poll_index].revents|=events;
     valid++;
   }
@@ -4035,8 +4296,8 @@ static int ku_http_reactor_wait(KuHttpReactor* r,KuHttpPollFd* items,int timeout
 }
 static void ku_http_reactor_destroy(KuHttpReactor* r) {
   if(r->descriptor>=0) close(r->descriptor);
-  free(r->registrations);free(r->hash);free(r->fd_entries);free(r->work);free(r->idle_heap);
-  r->descriptor=-1;r->registrations=NULL;r->hash=NULL;r->fd_entries=NULL;r->work=NULL;r->idle_heap=NULL;
+  free(r->registrations);free(r->fd_entries);free(r->work);free(r->idle_heap);
+  r->descriptor=-1;r->registrations=NULL;r->fd_entries=NULL;r->work=NULL;r->idle_heap=NULL;
 }
 static int ku_http_reactor_init_pending(KuHttpReactor* r,KuHttpActiveSet* active,size_t net,size_t pending) {
   memset(r,0,sizeof(*r));r->descriptor=-1;r->slots=active->capacity;r->active=active;
@@ -4046,19 +4307,14 @@ static int ku_http_reactor_init_pending(KuHttpReactor* r,KuHttpActiveSet* active
       || net>UINT32_MAX-3u-(size_t)r->slots
       || pending>UINT32_MAX-3u-(size_t)r->slots-net)return 0;
   r->pending_base=(size_t)r->slots+3u+net;
-  r->capacity=r->pending_base+pending;r->hash_capacity=ku_http_reactor_hash_capacity(r->capacity);
-  r->fd_capacity=r->hash_capacity<32u?r->hash_capacity:32u;
+  r->capacity=r->pending_base+pending;r->fd_limit=ku_http_reactor_fd_limit(r->capacity);
+  r->token_stride=(uint64_t)(r->fd_limit/2u);
+  r->fd_capacity=r->fd_limit<32u?r->fd_limit:32u;
   r->registrations=(KuHttpRegistration*)calloc(r->capacity,sizeof(*r->registrations));
-  r->hash=(KuHttpRegistrationHash*)calloc(r->hash_capacity,sizeof(*r->hash));
-  r->fd_entries=(uint32_t*)calloc(r->hash_capacity,sizeof(*r->fd_entries));
+  r->fd_entries=(uint32_t*)calloc(r->fd_limit,sizeof(*r->fd_entries));
   r->work=(int*)calloc((size_t)r->slots,sizeof(int));r->idle_heap=(int*)calloc((size_t)r->slots,sizeof(int));
-#if defined(__linux__)
-  r->descriptor=epoll_create1(EPOLL_CLOEXEC);
-#else
-  r->descriptor=kqueue();
-  if(r->descriptor>=0 && fcntl(r->descriptor,F_SETFD,FD_CLOEXEC)<0) {close(r->descriptor);r->descriptor=-1;}
-#endif
-  if(r->descriptor<0 || !r->registrations || !r->hash || !r->fd_entries || (r->slots && (!r->work || !r->idle_heap))) {
+  r->descriptor=ku_http_reactor_open();
+  if(r->descriptor<0 || !r->registrations || !r->fd_entries || (r->slots && (!r->work || !r->idle_heap))) {
     ku_http_reactor_destroy(r);return 0;
   }
   active->reactor=r;return 1;
@@ -4179,6 +4435,7 @@ static const char* ku_http_loop_run(KuHttpLoopOwner* owner) {
     if(!ku_http_worker_spawn(&ctx)) {worker_start_failed=1;break;}
   int listening = 1;
   int failure_handled = 0;
+  int atomic_nonblock = 1;
   int peer_accept_errors = 0;
   int resource_accept_errors = 0;
   unsigned long long accept_retry_deadline = 0;
@@ -4732,7 +4989,7 @@ static const char* ku_http_loop_run(KuHttpLoopOwner* owner) {
        * hold the lifecycle/admission mutex across that syscall. The listener
        * itself survives until all owner threads have joined. */
       ku_http_mutex_unlock(&group->lock);
-      KuHttpSocket cli = accept(srv, NULL, NULL);
+      KuHttpSocket cli = ku_http_accept_data(srv, &atomic_nonblock);
       int accept_error = cli == KU_HTTP_INVALID_SOCKET ? ku_http_socket_last_error() : 0;
       ku_http_mutex_lock(&group->lock);
       /* Drain/failure may have linearized while accept was outside the lock.
@@ -4752,7 +5009,14 @@ static const char* ku_http_loop_run(KuHttpLoopOwner* owner) {
           if(group->loops[next].slots) {group->accept_turn=next;break;}
         }
         KuHttpWake* next_wake = group->loops[group->accept_turn].wake;
+        /* The accepting thread is already executing this turn and will rebuild
+         * its interests before its next epoll wait. Only another owner needs a
+         * wake byte to observe the handoff. Leave unrelated pending bytes alone. */
+#if defined(__linux__)
+        if (next_wake && next_wake != &wake) ku_http_wake_notify(next_wake);
+#else
         if (next_wake) ku_http_wake_notify(next_wake);
+#endif
         if (group->max_requests && group->accepted >= group->max_requests) {
           group->draining = 1; group->drain_deadline = ku_http_deadline_ms(group->drain_ms);
         }
@@ -4777,7 +5041,7 @@ static const char* ku_http_loop_run(KuHttpLoopOwner* owner) {
       }
       peer_accept_errors = resource_accept_errors = 0;
       accept_retry_deadline = 0;
-      if (ku_http_socket_suppress_sigpipe(cli) != 0 || !ku_http_socket_nonblocking(cli)) {
+      if (ku_http_socket_suppress_sigpipe(cli) != 0 || (!atomic_nonblock && !ku_http_socket_nonblocking(cli))) {
         ku_http_socket_close(cli);
         listen_failure = "accepted socket configuration failed";
         break;
@@ -5011,7 +5275,7 @@ static KuResult_null ku_http_listen(KuHttpServer* server, KuString address) {
     if (group.count > server->max_pending_requests) group.count = (int)server->max_pending_requests;
     if (group.count > blocking) group.count = blocking;
   }
-  if (group.count<1 || blocking<1 || group.count > server->max_active_requests || group.count > server->max_pending_requests || blocking < group.count) {
+  if (group.count<1 || group.count>KU_HTTP_MAX_LOOPS || blocking<1 || group.count > server->max_active_requests || group.count > server->max_pending_requests || blocking < group.count) {
     ku_http_socket_close(srv); ku_http_net_cleanup();
     return ku_http_listen_err(server, "event loops must fit active/pending limits and blocking_threads must cover every loop");
   }
@@ -5028,6 +5292,22 @@ static KuResult_null ku_http_listen(KuHttpServer* server, KuString address) {
     ku_http_wake_close(&group.wake); ku_http_mutex_destroy(&group.lock);
     ku_http_socket_close(srv); ku_http_net_cleanup(); return ku_http_listen_err(server, "buffer budget initialization failed");
   }
+  /* Publish stable, zeroed owner storage before starting any Tasks or loops.
+     One owner stays on this frame. Multiple owners share an exact-size array
+     held until all owner threads and Task callbacks have retired. */
+  KuHttpLoopOwner inline_owner;
+  KuHttpLoopOwner* allocated_owners = NULL;
+  if (group.count == 1) {
+    inline_owner = (KuHttpLoopOwner){0};
+    group.loops = &inline_owner;
+  } else {
+    allocated_owners = (KuHttpLoopOwner*)calloc((size_t)group.count, sizeof(*allocated_owners));
+    if (!allocated_owners) {
+      ku_http_mutex_destroy(&budget.lock); ku_http_wake_close(&group.wake); ku_http_mutex_destroy(&group.lock);
+      ku_http_socket_close(srv); ku_http_net_cleanup(); return ku_http_listen_err(server, "event loop owner allocation failed");
+    }
+    group.loops = allocated_owners;
+  }
   server->buffer_budget = &budget;
   ku_http_atomic_store(&ku_http_active_conns, 0);
   ku_http_live_group = &group;
@@ -5039,7 +5319,8 @@ static KuResult_null ku_http_listen(KuHttpServer* server, KuString address) {
   if (!group.tasks) {
     ku_http_live_group=NULL; ku_http_mutex_destroy(&budget.lock); server->buffer_budget=NULL;
     ku_http_wake_close(&group.wake); ku_http_mutex_destroy(&group.lock);
-    ku_http_socket_close(srv); ku_http_net_cleanup(); return ku_http_listen_err(server,"HTTP Task runtime startup failed; verify KU_TASK_MAX_BYTES against configured request capacity");
+    ku_http_socket_close(srv); ku_http_net_cleanup(); free(allocated_owners);
+    return ku_http_listen_err(server,"HTTP Task runtime startup failed; verify KU_TASK_MAX_BYTES against configured request capacity");
   }
 #endif
   const int native_only_routes = server->has_native_task_route && !server->has_sync_route;
@@ -5196,6 +5477,7 @@ static KuResult_null ku_http_listen(KuHttpServer* server, KuString address) {
   ku_http_mutex_destroy(&budget.lock); server->buffer_budget = NULL;
   ku_http_wake_close(&group.wake); ku_http_mutex_destroy(&group.lock);
   ku_http_net_cleanup();
+  free(allocated_owners);
   if (group.failure) return ku_http_listen_err(server, group.failure);
   ku_http_server_free(server);
   return (KuResult_null){ true, 0, (KuError){0} };

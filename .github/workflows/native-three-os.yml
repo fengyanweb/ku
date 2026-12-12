@@ -2,6 +2,7 @@ name: Native three-OS gate
 
 on:
   push:
+    branches-ignore: ['codex/ku-021-interop-final']
     tags-ignore: ['**']
   pull_request:
   workflow_dispatch:

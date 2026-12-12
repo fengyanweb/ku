@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     error::{KuError, KuResult},
     interop::{self, RELATIVE_RUNTIME_ROOT},
-    package::{DependencyResolveMode, LEGAL_FILES},
+    package::{DependencyResolveMode, PackageContext, PackageImportScope, LEGAL_FILES},
 };
 
 use super::{acquire_build_file_lock_until, BuildLockMode, BUILD_LOCK_TIMEOUT};
@@ -32,24 +32,42 @@ pub(super) struct Delivery<'a> {
 }
 
 pub(super) fn prepare(
-    import_root: &Path,
-    package_cache: &Path,
+    scope: &PackageImportScope,
+    project: &PackageContext,
     mode: DependencyResolveMode,
     delivery: Option<&Delivery<'_>>,
 ) -> KuResult<String> {
-    prepare_with_python(import_root, package_cache, mode, delivery, None)
+    prepare_with_python(scope, project, mode, delivery, None)
 }
 
 pub(super) fn prepare_with_python(
-    import_root: &Path,
-    package_cache: &Path,
+    scope: &PackageImportScope,
+    project: &PackageContext,
     mode: DependencyResolveMode,
     delivery: Option<&Delivery<'_>>,
     explicit_python: Option<&Path>,
 ) -> KuResult<String> {
+    let import_root = &scope.import_root;
+    let package_cache = &project.cache_dir;
     let descriptor = import_root.join("ku.interop");
     let manifest = read_small(&descriptor)?;
     let kind = manifest.lines().next().unwrap_or_default().trim();
+    let new_provider = match kind {
+        "kind = \"rust\"" => Some("rust"),
+        "kind = \"go\"" => Some("go"),
+        "kind = \"javascript\"" => Some("javascript"),
+        _ => None,
+    };
+    if new_provider.is_some()
+        && import_root != &project.import_root
+        && !project.resolved_file_dependencies.iter().any(|dependency| {
+            dependency.name == scope.package_name && dependency.source.starts_with("path:")
+        })
+    {
+        return Err(KuError::message(
+            "Rust, Go and JavaScript interop require a project-local package; add the reviewed source with ku i ./path",
+        ));
+    }
     if delivery.is_some_and(|output| !output.matches_host) {
         return Err(KuError::message(
             "interop bridge target is not the build host; restore and build on the destination ABI",
@@ -71,9 +89,13 @@ pub(super) fn prepare_with_python(
     let compiler = match kind {
         "kind = \"native\"" => interop::c_ffi::compiler_identity(import_root)?,
         "kind = \"python\"" => interop::python::compiler_identity(import_root, python)?,
+        "kind = \"rust\"" | "kind = \"go\"" => {
+            interop::rust_go::compiler_identity(import_root, new_provider.unwrap())?
+        }
+        "kind = \"javascript\"" => interop::javascript::compiler_identity(import_root)?,
         _ => {
             return Err(KuError::message(
-                "ku.interop must declare kind = \"native\" or kind = \"python\"",
+                "ku.interop kind must be native, python, rust, go or javascript",
             ))
         }
     };
@@ -93,7 +115,7 @@ pub(super) fn prepare_with_python(
             std::env::consts::OS,
             std::env::consts::ARCH,
             env!("KU_BUILD_TARGET"),
-            interop::implementation_digest(),
+            interop::implementation_digest(kind),
             compiler,
             fingerprint,
             legal_digest.finalize(),
@@ -126,6 +148,15 @@ pub(super) fn prepare_with_python(
                     package_cache,
                     python,
                 )?,
+                "kind = \"rust\"" | "kind = \"go\"" => interop::rust_go::prepare_bridge(
+                    import_root,
+                    &stage.0,
+                    new_provider.unwrap(),
+                    copy_tree,
+                )?,
+                "kind = \"javascript\"" => {
+                    interop::javascript::prepare_bridge(import_root, &stage.0, copy_tree)?
+                }
                 _ => unreachable!("descriptor kind validated before cache access"),
             };
             let name = plugin

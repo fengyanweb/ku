@@ -242,6 +242,26 @@ fn spawn_native_server_settings_with_observation(
     max_requests: Option<usize>,
     settings: &[(&str, &str)],
 ) -> Option<NativeHttpServer> {
+    spawn_native_server_profile(
+        name,
+        source,
+        address,
+        observed_timeout,
+        max_requests,
+        settings,
+        false,
+    )
+}
+
+fn spawn_native_server_profile(
+    name: &str,
+    source: &str,
+    address: &str,
+    observed_timeout: Option<Duration>,
+    max_requests: Option<usize>,
+    settings: &[(&str, &str)],
+    release: bool,
+) -> Option<NativeHttpServer> {
     let dir = unique_temp_dir(name);
     let entry = "server.ku";
     fs::write(dir.join(entry), source.replace("__ADDRESS__", address)).expect("write ku source");
@@ -264,6 +284,10 @@ fn spawn_native_server_settings_with_observation(
     command
         .current_dir(&dir)
         .args(["build", "--native", entry, "-o", &out]);
+    if release {
+        command.arg("--release");
+    }
+
     let build = run_bounded(&mut command, BUILD_TIMEOUT, BUILD_OUTPUT_LIMITS)
         .unwrap_or_else(|error| panic!("native HTTP server build was not bounded: {error}"));
     let combined = format!(
@@ -3111,6 +3135,67 @@ fn native_cooperative_handler_timeout_returns_504_and_server_stays_up() {
     assert_status(&after_map, "HTTP/1.1 200 OK");
 }
 
+#[test]
+fn native_calendar_errors_retire_request_and_allow_next_request() {
+    if env::var_os("KU_NATIVE_CALENDAR_PACK").is_none() {
+        eprintln!("calendar HTTP execution requires the matching private calendar pack");
+        return;
+    }
+    let _guard = HTTP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let source = r#"
+import {http,time} from "std"
+fn Invalid(): HttpResponse! {
+    layout="owned-"+"%Q"
+    invalid=time.format(time.from_millis(0),layout,"utc")?
+    return ok(http.text("unreachable"))
+}
+fn Fatal(): HttpResponse {
+    owner=["owned"+" payload"]
+    invalid=time.parts(time.from_unix(9223372036854775))
+    return http.text("unreachable")
+}
+fn Valid(): HttpResponse! {
+    date=time.date(time.from_millis(0),"utc")?
+    body=time.format(time.from_millis(-1),"yyyy-MM-dd HH:mm:ss.SSS","utc")?
+    if (date.year != 1970) fail "wrong date"
+    return ok(http.text(body))
+}
+fn main():null! {
+    app=http.server({max_connections:4,max_active_requests:1,max_pending_requests:2})
+    app.get("/invalid",Invalid) app.get("/fatal",Fatal) app.get("/valid",Valid)
+    app.listen("__ADDRESS__")?
+    return ok(null)
+}
+"#;
+    let address = unused_local_address();
+    let Some(mut server) = spawn_finite_native_server("calendar-recovery", source, &address, 4)
+    else {
+        return;
+    };
+    let watchdog = server.arm_kill_watchdog(RUN_TIMEOUT);
+    for (path, status) in [
+        ("/invalid", "HTTP/1.1 500 Internal Server Error"),
+        ("/valid", "HTTP/1.1 200 OK"),
+        ("/fatal", "HTTP/1.1 500 Internal Server Error"),
+        ("/valid", "HTTP/1.1 200 OK"),
+    ] {
+        let response = http_response(
+            &address,
+            &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            Duration::from_secs(3),
+        );
+        assert_status(&response, status);
+        if path == "/valid" {
+            assert!(response.ends_with("1969-12-31 23:59:59.999"), "{response}");
+        } else {
+            assert!(!response.contains("unreachable"));
+        }
+    }
+    assert!(watchdog
+        .wait_for_natural_exit(Duration::from_secs(5))
+        .success());
+}
+
 // A timed-out handler enters `finally`, but cleanup code is still user code and
 // can itself fail to terminate. The native runtime must bound that cleanup so a
 // single request cannot pin the only active-request permit forever.
@@ -5491,7 +5576,7 @@ static void fixture_note_submit(void) {
 }
 /* The actual generated accept call stays on its real owner OS thread. The
  * call boundary is gated; accept still returns a real connected descriptor. */
-static KuHttpSocket fixture_accept(KuHttpLoopGroup* group,KuHttpLoopOwner* owner,KuHttpSocket listener) {
+static KuHttpSocket fixture_accept(KuHttpLoopGroup* group,KuHttpLoopOwner* owner,KuHttpSocket listener,int* atomic_nonblock) {
   pthread_mutex_lock(&fixture_lock);
   int first=++fixture_calls==1;
   fixture_inflight++;if(fixture_inflight>fixture_peak)fixture_peak=fixture_inflight;
@@ -5502,8 +5587,14 @@ static KuHttpSocket fixture_accept(KuHttpLoopGroup* group,KuHttpLoopOwner* owner
       pthread_mutex_lock(&fixture_lock);fixture_gate_failed=1;pthread_mutex_unlock(&fixture_lock);
     }
   }
-  KuHttpSocket result=accept(listener,NULL,NULL);
+  KuHttpSocket result=ku_http_accept_data(listener,atomic_nonblock);
   int saved_errno=errno;
+  /* Test actual accepted flags, before the portable configuration path. */
+  if(result!=KU_HTTP_INVALID_SOCKET) {
+    int open_flags=fcntl(result,F_GETFL),fd_flags=fcntl(result,F_GETFD);
+    if(open_flags<0 || fd_flags<0 || (fd_flags&FD_CLOEXEC)
+        || (*atomic_nonblock && !(open_flags&O_NONBLOCK))) abort();
+  }
   pthread_mutex_lock(&fixture_lock);
   fixture_inflight--;if(result!=KU_HTTP_INVALID_SOCKET)fixture_returned_fd=result;
   pthread_mutex_unlock(&fixture_lock);
@@ -5518,6 +5609,16 @@ static void fixture_note_exit(KuHttpLoopOwner* owner) {
   pthread_mutex_unlock(&fixture_lock);
 }
 "#;
+    #[cfg(target_os = "linux")]
+    {
+        let edge = "KuHttpSocket fd=accept4(listener,NULL,NULL,SOCK_NONBLOCK);";
+        assert_eq!(generated.matches(edge).count(), 1);
+        generated = generated.replacen(
+            edge,
+            "KuHttpSocket fd=getenv(\"KU_FIXTURE_NO_ACCEPT4\")?(errno=ENOSYS,-1):accept4(listener,NULL,NULL,SOCK_NONBLOCK);",
+            1,
+        );
+    }
     let loop_edge = "static const char* ku_http_loop_run(KuHttpLoopOwner* owner) {";
     assert_eq!(generated.matches(loop_edge).count(), 1);
     generated = generated.replacen(
@@ -5542,11 +5643,11 @@ static void fixture_note_exit(KuHttpLoopOwner* owner) {
         &format!("static void fixture_note_submit(void);\n{submit_edge}\n  fixture_note_submit();"),
         1,
     );
-    let accept_edge = "KuHttpSocket cli = accept(srv, NULL, NULL);";
+    let accept_edge = "KuHttpSocket cli = ku_http_accept_data(srv, &atomic_nonblock);";
     assert_eq!(generated.matches(accept_edge).count(), 1);
     generated = generated.replacen(
         accept_edge,
-        "KuHttpSocket cli = fixture_accept(group,owner,srv);",
+        "KuHttpSocket cli = fixture_accept(group,owner,srv,&atomic_nonblock);",
         1,
     );
     let exit_edge = "owner->ready = 0; owner->exited = 1;";
@@ -5666,13 +5767,16 @@ int main(int argc,char** argv) {
         return;
     };
     fs::remove_file(path).unwrap();
-    for mode in ["normal", "drain"] {
-        let output = run_bounded(
-            Command::new(&executable).arg(mode),
-            RUN_TIMEOUT,
-            RUN_OUTPUT_LIMITS,
-        )
-        .unwrap();
+    for mode in ["normal", "drain", "fallback"] {
+        if mode == "fallback" && !cfg!(target_os = "linux") {
+            continue;
+        }
+        let mut command = Command::new(&executable);
+        command.arg(mode).env_remove("KU_FIXTURE_NO_ACCEPT4");
+        if mode == "fallback" {
+            command.env("KU_FIXTURE_NO_ACCEPT4", "1");
+        }
+        let output = run_bounded(&mut command, RUN_TIMEOUT, RUN_OUTPUT_LIMITS).unwrap();
         assert!(output.status.success(), "{mode}: {output:?}");
         assert_eq!(output.stdout, b"http-accept-fd-wait-lock-turn-drain-ok\n");
         assert!(output.stderr.is_empty(), "{mode}: {output:?}");
@@ -6543,7 +6647,8 @@ static void fixture_late_wait(KuHttpLoopOwner* owner,int* wait,int* urgent,int* 
   *wait=wait_ms;*urgent=task_io_structural_urgent;*bootstrap=task_io_probe_can_bootstrap;
 }
 int main(void) {
-  KuHttpLoopGroup group={0},other={0}; KuHttpWake wakes[2];
+  KuHttpLoopOwner owners[2]={0};
+  KuHttpLoopGroup group={.loops=owners},other={0}; KuHttpWake wakes[2];
   CHECK(!pthread_mutex_init(&group.lock,NULL));CHECK(ku_http_wake_init(&group.wake));
   CHECK(ku_test_event_init(&fixture_notify_entered));CHECK(ku_test_event_init(&fixture_notify_release));
   group.created=2;
@@ -8347,9 +8452,157 @@ static void fixture_free(void* value) {
 }
 #define calloc fixture_calloc
 #define free fixture_free
+static int fixture_rearm_failure_fd=-1,fixture_rearm_failure_descriptor=-1;
+#if defined(__linux__)
+static int fixture_epoll_ctl(int descriptor,int operation,int fd,struct epoll_event* event) {
+  if(operation==EPOLL_CTL_ADD && fd==fixture_rearm_failure_fd) {
+    fixture_rearm_failure_descriptor=descriptor;errno=EIO;return -1;
+  }
+  return epoll_ctl(descriptor,operation,fd,event);
+}
+#define epoll_ctl fixture_epoll_ctl
+#else
+static int fixture_fail_kqueue_write;
+#if defined(__APPLE__)
+static unsigned int fixture_wait_flags;
+static int fixture_wait_null_timeout,fixture_bad_kqueue_changes;
+static struct timespec fixture_wait_timeout;
+static int fixture_kevent64(int descriptor,const struct kevent64_s* changes,int change_count,
+    struct kevent64_s* events,int event_count,unsigned int flags,const struct timespec* timeout) {
+  if(change_count) {
+    if(flags || timeout || event_count || change_count!=1 || changes[0].ext[0] || changes[0].ext[1])
+      fixture_bad_kqueue_changes=1;
+  } else {
+    fixture_wait_flags=flags;fixture_wait_null_timeout=timeout==NULL;
+    fixture_wait_timeout=timeout?*timeout:(struct timespec){0,0};
+  }
+  if(change_count==1 && changes[0].filter==EVFILT_WRITE && (changes[0].flags&EV_ADD)
+      && (fixture_fail_kqueue_write || (int)changes[0].ident==fixture_rearm_failure_fd)) {
+    if(!fixture_fail_kqueue_write) fixture_rearm_failure_descriptor=descriptor;
+    errno=EIO;return -1;
+  }
+  return kevent64(descriptor,changes,change_count,events,event_count,flags,timeout);
+}
+#define kevent64(...) fixture_kevent64(__VA_ARGS__)
+#else
+static int fixture_kevent(int descriptor,const struct kevent* changes,int change_count,
+    struct kevent* events,int event_count,const struct timespec* timeout) {
+  if(change_count==1 && changes[0].filter==EVFILT_WRITE && (changes[0].flags&EV_ADD)
+      && (fixture_fail_kqueue_write || (int)changes[0].ident==fixture_rearm_failure_fd)) {
+    if(!fixture_fail_kqueue_write) fixture_rearm_failure_descriptor=descriptor;
+    errno=EIO;return -1;
+  }
+  return kevent(descriptor,changes,change_count,events,event_count,timeout);
+}
+#define kevent(...) fixture_kevent(__VA_ARGS__)
+#endif
+#endif
 "#;
     let checks = r#"
 #define CHECK(c) do {if(!(c)){fprintf(stderr,"persistent owner line %d: %s\n",__LINE__,#c);return 1;}}while(0)
+static int fixture_darwin_immediate_poll(void) {
+#if defined(__APPLE__)
+  KuHttpConnection connections[1]={{0}};KuHttpActiveSet active={connections,1,NULL};KuHttpReactor r;
+  CHECK(ku_http_reactor_init(&r,&active,0u));
+  CHECK(sizeof(r.events[0])==sizeof(struct kevent64_s) && sizeof(r.events[0])==48u);
+  CHECK(ku_http_reactor_storage_bytes(1u,0u)==sizeof(r)+r.capacity*sizeof(KuHttpRegistration)
+      +r.fd_limit*sizeof(uint32_t)+2u*sizeof(int));
+  int pair[2];CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
+  r.registrations[0].token=UINT64_C(0x8000000000000000);
+  ku_http_reactor_interest(&r,0u,pair[0],KU_HTTP_POLL_READ,UINT64_C(0xfedcba9876543210),-1);
+  uint64_t token=r.registrations[0].token;
+  CHECK(!r.fault && token>UINT32_MAX && !fixture_bad_kqueue_changes);
+  CHECK(ku_http_reactor_wait(&r,NULL,0)==0);
+  CHECK(fixture_wait_flags==KEVENT_FLAG_IMMEDIATE && !fixture_wait_null_timeout
+      && !fixture_wait_timeout.tv_sec && !fixture_wait_timeout.tv_nsec);
+  struct timespec before,after;CHECK(!clock_gettime(CLOCK_MONOTONIC,&before));
+  CHECK(ku_http_reactor_wait(&r,NULL,5)==0);
+  CHECK(!clock_gettime(CLOCK_MONOTONIC,&after));
+  CHECK(!fixture_wait_flags && !fixture_wait_null_timeout
+      && !fixture_wait_timeout.tv_sec && fixture_wait_timeout.tv_nsec==5000000L);
+  CHECK((after.tv_sec-before.tv_sec)*INT64_C(1000000000)+after.tv_nsec-before.tv_nsec>=1000000);
+  CHECK(write(pair[1],"i",1)==1 && ku_http_reactor_wait(&r,NULL,-1)>0);
+  CHECK(!fixture_wait_flags && fixture_wait_null_timeout && r.ready_count==1u);
+  CHECK(r.ready[0].token==token && r.ready[0].generation==UINT64_C(0xfedcba9876543210)
+      && r.ready[0].fd==pair[0] && (r.ready[0].events&KU_HTTP_POLL_READ)
+      && ku_http_reactor_event_valid(&r,&r.ready[0]));
+  char byte;CHECK(read(pair[0],&byte,1)==1 && byte=='i');
+  ku_http_reactor_interest(&r,0u,pair[0],KU_HTTP_POLL_READ|KU_HTTP_POLL_WRITE,
+      UINT64_C(0xfedcba9876543210),-1);
+  CHECK(!r.fault && ku_http_reactor_wait(&r,NULL,0)>0 && fixture_wait_flags==KEVENT_FLAG_IMMEDIATE);
+  int writable=0;
+  for(size_t i=0;i<r.ready_count;i++) {
+    CHECK(r.ready[i].token==token && ku_http_reactor_event_valid(&r,&r.ready[i]));
+    writable|=(r.ready[i].events&KU_HTTP_POLL_WRITE)!=0;
+  }
+  CHECK(writable);
+  ku_http_reactor_interest(&r,0u,pair[0],KU_HTTP_POLL_READ,UINT64_C(0xfedcba9876543210),-1);
+  CHECK(!r.fault && ku_http_reactor_wait(&r,NULL,0)==0);
+  CHECK(!close(pair[1]) && ku_http_reactor_wait(&r,NULL,0)>0);
+  CHECK(r.ready_count==1u && r.ready[0].token==token
+      && (r.ready[0].events&KU_HTTP_POLL_READ) && (r.ready[0].events&POLLHUP));
+  ku_http_reactor_delete(&r,0u);
+  CHECK(!r.fault && !r.registrations[0].registered && !fixture_bad_kqueue_changes);
+  CHECK(!close(pair[0]));ku_http_reactor_destroy(&r);
+#endif
+  return 0;
+}
+static int fixture_token_limit_and_failed_install(void) {
+  KuHttpConnection connections[5]={{0}};KuHttpActiveSet active={connections,5,NULL};KuHttpReactor r;
+  CHECK(ku_http_reactor_init(&r,&active,0u));
+  CHECK(r.capacity==8u && r.token_stride==8u);
+  int pair[2];CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
+#if defined(__APPLE__)
+  fixture_fail_kqueue_write=1;
+  ku_http_reactor_interest(&r,0u,pair[0],KU_HTTP_POLL_READ|KU_HTTP_POLL_WRITE,1u,-1);
+  fixture_fail_kqueue_write=0;
+  uint64_t failed=r.registrations[0].token;
+  CHECK(r.fault && failed && ku_http_reactor_lookup(&r,failed)==SIZE_MAX);
+  /* READ was installed before WRITE failed and must not reuse its token. */
+  r.fault=0;
+#endif
+  ku_http_reactor_interest(&r,0u,pair[0],KU_HTTP_POLL_READ,1u,-1);
+  uint64_t token=r.registrations[0].token;
+  CHECK(!r.fault && ku_http_reactor_lookup(&r,token)==0u);
+#if defined(__APPLE__)
+  CHECK(token!=failed && ku_http_reactor_lookup(&r,failed)==SIZE_MAX);
+#endif
+  CHECK(ku_http_reactor_lookup(&r,token+r.token_stride)==SIZE_MAX);
+  ku_http_reactor_delete(&r,0u);
+  r.registrations[7].token=UINT64_MAX-r.token_stride;
+  ku_http_reactor_interest(&r,7u,pair[0],KU_HTTP_POLL_READ,2u,-1);
+  CHECK(!r.fault && r.renew && r.registrations[7].registered);
+  CHECK(r.registrations[7].token==UINT64_MAX);
+  CHECK(ku_http_reactor_lookup(&r,0u)==SIZE_MAX && ku_http_reactor_lookup(&r,UINT64_MAX)==SIZE_MAX);
+  CHECK(ku_http_reactor_wait(&r,NULL,1000)==1 && !r.renew && !r.fault && r.epoch==1u);
+  CHECK(ku_http_reactor_wait(&r,NULL,0)==0);
+  CHECK(ku_http_reactor_lookup(&r,r.token_stride+7u)==7u);
+  CHECK(!close(pair[0]) && !close(pair[1]));ku_http_reactor_destroy(&r);
+  CHECK(!fixture_live_allocs && !fixture_live_bytes);return 0;
+}
+static int fixture_renew_failure_keeps_old_descriptor(void) {
+  KuHttpConnection connections[2]={{0}};KuHttpActiveSet active={connections,2,NULL};KuHttpReactor r;
+  CHECK(ku_http_reactor_init(&r,&active,0u));
+  int first[2],second[2];CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,first));
+  CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,second));
+  ku_http_reactor_interest(&r,0u,first[0],KU_HTTP_POLL_READ,1u,-1);
+  uint64_t first_token=r.registrations[0].token;
+  r.registrations[1].token=(UINT64_MAX&~(r.token_stride-1u))+1u;
+  ku_http_reactor_interest(&r,1u,second[0],KU_HTTP_POLL_READ|KU_HTTP_POLL_WRITE,2u,-1);
+  CHECK(!r.fault && r.renew && r.registrations[1].token==UINT64_MAX);
+  int descriptor=r.descriptor;
+  fixture_rearm_failure_fd=second[0];errno=0;
+  CHECK(ku_http_reactor_wait(&r,NULL,0)==-1 && errno==EIO);
+  fixture_rearm_failure_fd=-1;
+  CHECK(r.fault && r.renew && r.epoch==0u && r.descriptor==descriptor && !r.ready_count);
+  CHECK(fixture_rearm_failure_descriptor>=0 && fixture_rearm_failure_descriptor!=descriptor);
+  CHECK(fcntl(fixture_rearm_failure_descriptor,F_GETFD)==-1 && errno==EBADF);
+  CHECK(fcntl(descriptor,F_GETFD)>=0 && ku_http_reactor_lookup(&r,first_token)==0u);
+  ku_http_reactor_delete(&r,1u);ku_http_reactor_delete(&r,0u);
+  CHECK(!close(first[0]) && !close(first[1]) && !close(second[0]) && !close(second[1]));
+  ku_http_reactor_destroy(&r);
+  CHECK(!fixture_live_allocs && !fixture_live_bytes);return 0;
+}
 static int fixture_fd_index_clusters(void) {
   KuHttpConnection connections[8]={{0}};KuHttpActiveSet active={connections,8,NULL};KuHttpReactor r;
   CHECK(ku_http_reactor_init(&r,&active,0u));
@@ -8374,18 +8627,18 @@ static int fixture_fd_index_clusters(void) {
         CHECK(at!=SIZE_MAX && r.fd_entries[at]==other+1u);
       }
     }
-    for(size_t i=0;i<r.hash_capacity;i++)CHECK(!r.fd_entries[i]);
+    for(size_t i=0;i<r.fd_limit;i++)CHECK(!r.fd_entries[i]);
   }
   /* A full/corrupt index must fail closed after a bounded probe, not spin. */
   r.registrations[0]=(KuHttpRegistration){keys[0],1u,0,0,1,-1,0};
-  for(size_t i=0;i<r.hash_capacity;i++)r.fd_entries[i]=1u;
+  for(size_t i=0;i<r.fd_limit;i++)r.fd_entries[i]=1u;
   CHECK(ku_http_reactor_fd_bucket(&r,keys[1])==SIZE_MAX && r.fault);
   ku_http_reactor_destroy(&r);CHECK(!fixture_live_allocs && !fixture_live_bytes);
   /* Low activity touches only the charged table prefix. Growth is a bounded
      in-place rebuild, without extra malloc or a lower maximum registration cap. */
   KuHttpConnection larger[64]={{0}};KuHttpActiveSet more={larger,64,NULL};
   CHECK(ku_http_reactor_init(&r,&more,0u));
-  size_t calls=fixture_alloc_calls,full=r.hash_capacity;
+  size_t calls=fixture_alloc_calls,full=r.fd_limit;
   CHECK(r.fd_capacity==32u && full>32u && !r.fd_count);
   for(size_t i=0;i<40u;i++) {
     CHECK(ku_http_reactor_fd_prepare(&r));
@@ -8400,23 +8653,23 @@ static int fixture_fd_index_clusters(void) {
   }
   CHECK(r.fd_capacity==128u && fixture_alloc_calls==calls && r.fd_count==40u);
   for(size_t i=0;i<40u;i++) {ku_http_reactor_fd_remove(&r,i);r.registrations[i]=(KuHttpRegistration){0};}
-  CHECK(!r.fault && !r.fd_count && r.fd_capacity==128u && r.hash_capacity==full);
+  CHECK(!r.fault && !r.fd_count && r.fd_capacity==128u && r.fd_limit==full);
   for(size_t i=0;i<full;i++)CHECK(!r.fd_entries[i]);
   ku_http_reactor_destroy(&r);CHECK(!fixture_live_allocs && !fixture_live_bytes);
   puts("http-persistent-fd-index-collision-backshift-ok");return 0;
 }
 static int fixture_fd_index_init_failures(void) {
-  for(size_t fail=1u;fail<=5u;fail++) {
+  for(size_t fail=1u;fail<=4u;fail++) {
     KuHttpConnection connections[1]={{0}};KuHttpActiveSet active={connections,1,NULL};KuHttpReactor r;
     fixture_alloc_calls=0;fixture_fail_alloc=fail;
     CHECK(!ku_http_reactor_init(&r,&active,1u));
-    CHECK(r.descriptor==-1 && !r.registrations && !r.hash && !r.fd_entries && !r.work && !r.idle_heap);
+    CHECK(r.descriptor==-1 && !r.registrations && !r.fd_entries && !r.work && !r.idle_heap);
     CHECK(!active.reactor && !fixture_live_allocs && !fixture_live_bytes);
   }
   fixture_fail_alloc=0;fixture_alloc_calls=0;
   KuHttpConnection connections[1]={{0}};KuHttpActiveSet active={connections,1,NULL};KuHttpReactor r;
   CHECK(ku_http_reactor_init_pending(&r,&active,1u,2u));
-  CHECK(fixture_alloc_calls==5u);
+  CHECK(fixture_alloc_calls==4u);
   CHECK(fixture_live_bytes==ku_http_reactor_pending_storage_bytes(1u,1u,2u)-sizeof(r));
   ku_http_reactor_destroy(&r);CHECK(!fixture_live_allocs && !fixture_live_bytes);
   CHECK(!ku_http_reactor_init(&r,&active,(size_t)UINT32_MAX));
@@ -8619,26 +8872,72 @@ int main(int argc,char** argv) {
     CHECK(reactor.ready[i].generation==UINT64_MAX-10u);found=1;
   }
   CHECK(found && read(recycled,&byte,1)==1 && byte=='b');
-  /* Exercise finite open-address back-shift deletion across repeated churn.
-   * It must preserve every other live full-width token and leave no tombstones. */
+  /* Retire and reuse the same slot while other registrations remain live. */
+  uint64_t retired=0u;
   for(uint64_t round=0;round<1024u;round++) {
-    for(uint64_t i=0;i<4u;i++) CHECK(ku_http_reactor_hash_add(&reactor,UINT64_C(1000000)+round*4u+i,6u));
-    for(uint64_t i=0;i<4u;i++) {
-      uint64_t token=UINT64_C(1000000)+round*4u+i;
-      CHECK(ku_http_reactor_lookup(&reactor,token)==6u);ku_http_reactor_hash_remove(&reactor,token);
-      CHECK(ku_http_reactor_lookup(&reactor,token)==SIZE_MAX);
-      CHECK(ku_http_reactor_lookup(&reactor,reactor.registrations[0].token)==0u);
-      CHECK(ku_http_reactor_lookup(&reactor,reactor.registrations[1].token)==1u);
-    }
+    ku_http_reactor_interest(&reactor,6u,first[1],KU_HTTP_POLL_READ,round,-1);
+    uint64_t token=reactor.registrations[6].token;
+    CHECK(!reactor.fault && ku_http_reactor_lookup(&reactor,token)==6u);
+    CHECK(ku_http_reactor_lookup(&reactor,retired)==SIZE_MAX);
+    ku_http_reactor_delete(&reactor,6u);retired=token;
+    CHECK(ku_http_reactor_lookup(&reactor,retired)==SIZE_MAX);
+    CHECK(ku_http_reactor_lookup(&reactor,reactor.registrations[0].token)==0u);
+    CHECK(ku_http_reactor_lookup(&reactor,reactor.registrations[1].token)==1u);
   }
-  CHECK(!reactor.fault);
-  reactor.next_token=UINT64_MAX-1u;
+  CHECK(!reactor.fault && ku_http_reactor_lookup(&reactor,reactor.token_stride+reactor.capacity)==SIZE_MAX);
+  CHECK(ku_http_reactor_lookup(&reactor,UINT64_MAX)==SIZE_MAX);
+  /* Preserve a cached event whose tag, FD and connection generation will
+   * all have identical values after the old kernel queue is closed. */
+  CHECK(write(second[1],"c",1)==1 && ku_http_reactor_wait(&reactor,items,1000)>0);
+  KuHttpReadyEvent previous_epoch={0};found=0;
+  for(size_t i=0;i<reactor.ready_count;i++)if(reactor.ready[i].entry==1u) {
+    previous_epoch=reactor.ready[i];found=1;
+  }
+  CHECK(found && ku_http_reactor_event_valid(&reactor,&previous_epoch));
+  uint64_t last=(UINT64_MAX&~(reactor.token_stride-1u))+5u;
+  reactor.registrations[5].token=last-reactor.token_stride;
   ku_http_reactor_interest(&reactor,5u,first[1],KU_HTTP_POLL_READ,0,-1);
-  CHECK(reactor.fault && !reactor.registrations[5].registered);
+  CHECK(!reactor.fault && ku_http_reactor_lookup(&reactor,last)==5u);
+  ku_http_reactor_delete(&reactor,5u);
+  ku_http_reactor_interest(&reactor,5u,first[1],KU_HTTP_POLL_READ,0,-1);
+  CHECK(!reactor.fault && reactor.renew && reactor.registrations[5].registered);
+  CHECK(reactor.registrations[5].token==UINT64_MAX && ku_http_reactor_lookup(&reactor,last)==SIZE_MAX);
+  ku_http_reactor_interest(&reactor,2u,replacement[1],KU_HTTP_POLL_READ,2u,-1);
+  CHECK(!reactor.fault && reactor.registrations[2].registered);
+  /* Borrowed network FDs can retire after renewal was requested. Reconcile
+   * the recycled numeric FD before entering wait, just like Task-net. */
+  int borrowed[2],successor[2];
+  CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,borrowed) && !socketpair(AF_UNIX,SOCK_STREAM,0,successor));
+  ku_http_reactor_interest(&reactor,6u,borrowed[0],KU_HTTP_POLL_READ,3u,0);
+  CHECK(!reactor.fault && !close(borrowed[0]) && dup2(successor[0],borrowed[0])==borrowed[0]);
+  CHECK(!close(successor[0]));
+  ku_http_reactor_delete(&reactor,6u);
+  reactor.registrations[6].token=(UINT64_MAX&~(reactor.token_stride-1u))+6u;
+  ku_http_reactor_interest(&reactor,6u,borrowed[0],KU_HTTP_POLL_READ,4u,0);
+  CHECK(!reactor.fault && reactor.registrations[6].token==UINT64_MAX);
+  CHECK(write(successor[1],"d",1)==1);items[0].revents=0;
+  CHECK(ku_http_reactor_wait(&reactor,items,1000)>0);
+  CHECK(!reactor.renew && reactor.epoch==1u && !reactor.fault);
+  CHECK(ku_http_reactor_lookup(&reactor,reactor.token_stride+5u)==5u);
+  CHECK(ku_http_reactor_lookup(&reactor,reactor.token_stride+2u)==2u);
+  CHECK(ku_http_reactor_lookup(&reactor,reactor.token_stride+6u)==6u);
+  CHECK((items[0].revents&KU_HTTP_POLL_READ) && read(borrowed[0],&byte,1)==1 && byte=='d');
+  ku_http_reactor_delete(&reactor,6u);
+  CHECK(!close(borrowed[0]) && !close(borrowed[1]) && !close(successor[1]));
+  CHECK(reactor.registrations[1].token==previous_epoch.token);
+  CHECK(!ku_http_reactor_event_valid(&reactor,&previous_epoch));
+  found=0;
+  for(size_t i=0;i<reactor.ready_count;i++)if(reactor.ready[i].entry==1u) {
+    CHECK(ku_http_reactor_event_valid(&reactor,&reactor.ready[i]));found=1;
+  }
+  CHECK(found && read(second[0],&byte,1)==1 && byte=='c');
   for(int i=0;i<4;i++) {ku_http_reactor_forget(&connections[i]);ku_http_reactor_retire(&connections[i]);}
   CHECK(!reactor.idle_count && !reactor.work_count);
   CHECK(!close(recycled) && !close(first[1]) && !close(second[0]) && !close(second[1]) && !close(replacement[1]));
   ku_http_reactor_destroy(&reactor);
+  CHECK(!fixture_token_limit_and_failed_install());
+  CHECK(!fixture_renew_failure_keeps_old_descriptor());
+  CHECK(!fixture_darwin_immediate_poll());
   puts("http-persistent-owner-generation-idle-ok");return 0;
 }
 "#;
@@ -9891,7 +10190,8 @@ static void fixture_transport_pair(KuHttpSocket* accepted,KuHttpSocket* peer) {
 static void fixture_elastic_transport(KuHttpServer* server) {
   KuHttpBufferBudget budget={0};budget.limit=1048576;CHECK(ku_http_mutex_init(&budget.lock));
   server->buffer_budget=&budget;
-  KuHttpLoopGroup group={0};group.server=server;group.count=group.created=1;CHECK(ku_http_mutex_init(&group.lock));
+  KuHttpLoopOwner storage={0};KuHttpLoopGroup group={.loops=&storage};
+  group.server=server;group.count=group.created=1;CHECK(ku_http_mutex_init(&group.lock));
   KuHttpWake wake={0};CHECK(ku_http_wake_init(&wake));
   KuHttpQueue queue={0};CHECK(ku_http_queue_init(&queue,4,&wake));
   KuHttpWorkerThread handles[1];
@@ -9960,7 +10260,8 @@ int main(void) {
   /* Zero physical slots/workers are legal for a non-accepting owner. Force
    * every affected zero-size reserve to return NULL, as libc may legally do. */
   for(int fixed=0;fixed<2;fixed++) {
-    KuHttpLoopGroup group={0};group.server=server;group.listener=KU_HTTP_INVALID_SOCKET;
+    KuHttpLoopOwner storage={0};KuHttpLoopGroup group={.loops=&storage};
+    group.server=server;group.listener=KU_HTTP_INVALID_SOCKET;
     group.count=group.created=1;group.started=group.draining=1;
     CHECK(ku_http_mutex_init(&group.lock));CHECK(ku_http_wake_init(&group.wake));
     group.loops[0].group=&group;group.loops[0].pending=4;group.loops[0].request_limit=4;
@@ -10064,4 +10365,385 @@ int main(void) {
         String::from_utf8_lossy(&output.stdout).replace('\r', ""),
         "http-elastic-workers-full-capacity-and-retirement-ok\n"
     );
+}
+
+#[test]
+fn native_http_response_headers_are_authoritative_validated_and_sent_once() {
+    let _guard = HTTP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let address = unused_local_address();
+    let source = r#"
+import http from "std.http"
+fn Changed():HttpResponse {
+ r=http.text("owned 中文🙂")
+ r.headers["x-ku"]="yes"
+ r.headers["content-length"]="999"
+ return r
+}
+fn Replaced():HttpResponse {r=http.html("body");r.headers={"x-only":"yes"};return r}
+fn Bad():HttpResponse {r=http.text("bad");r.headers["x-bad"]="bad\r\nInjected: yes";return r}
+fn Duplicate():HttpResponse {r=http.text("bad");r.headers["X-Ku"]="a";r.headers["x-ku"]="b";return r}
+fn main():null! {
+ app=http.server({max_buffer_bytes:1048576})
+ app.get("/changed",Changed)
+ app.get("/replaced",Replaced)
+ app.get("/bad",Bad)
+ app.get("/duplicate",Duplicate)
+ app.get("/legacy",fn(){return http.text("legacy")})
+ app.listen("__ADDRESS__")?
+ return ok(null)
+}
+"#;
+    let Some(mut server) =
+        spawn_finite_native_server("custom-response-headers", source, &address, 5)
+    else {
+        return;
+    };
+    let watchdog = server.arm_kill_watchdog(RUN_TIMEOUT);
+    for path in ["changed", "replaced", "bad", "duplicate", "legacy"] {
+        let response = http_response(
+            &address,
+            &format!("GET /{path} HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n"),
+            Duration::from_secs(3),
+        );
+        match path {
+            "changed" => {
+                assert_status(&response, "HTTP/1.1 200 OK");
+                assert!(response.contains("x-ku: yes\r\n"), "{response}");
+                assert!(!response.contains("999"));
+                assert_eq!(
+                    response
+                        .to_ascii_lowercase()
+                        .matches("content-length:")
+                        .count(),
+                    1
+                );
+                assert!(response.ends_with("owned 中文🙂"));
+            }
+            "replaced" => {
+                assert_status(&response, "HTTP/1.1 200 OK");
+                assert!(response.contains("x-only: yes\r\n"));
+                assert!(!response.to_ascii_lowercase().contains("content-type:"));
+            }
+            "bad" | "duplicate" => assert_status(&response, "HTTP/1.1 500 Internal Server Error"),
+            _ => {
+                assert_status(&response, "HTTP/1.1 200 OK");
+                assert!(response.contains("content-type: text/plain; charset=utf-8\r\n"));
+                assert!(response.ends_with("legacy"));
+            }
+        }
+    }
+    assert!(watchdog.wait_for_natural_exit(RUN_TIMEOUT).success());
+}
+
+#[test]
+fn native_http_inferred_object_handlers_preserve_callable_abi_and_owned_results() {
+    let _guard = HTTP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let address = unused_local_address();
+    let source = r#"
+import {http,time} from "std"
+fn Custom(){return {status:201,headers:{"x-mode":"plain"},body:"plain"}}
+fn Echo(req:HttpRequest){return {status:202,headers:{"x-mode":"request"},body:req.path+":"+req.body}}
+fn Maybe(req:HttpRequest){
+ if(req.path=="/failed") return err("controlled "+req.path)
+ return ok({status:203,headers:{"x-mode":"result"},body:req.body})
+}
+fn EmptyResult(){return ok({status:204,headers:{},body:""})}
+fn Slow(){r={status:200,headers:{},body:"too late"};time.sleep(100);return r}
+fn main():null! {
+ plain=Custom()
+ if(plain["body"]?!="plain") fail "ordinary callable must remain an object"
+ app=http.server({handler_timeout_ms:20,max_buffer_bytes:1048576})
+ if(true){
+  prefix="env"+"-"
+  app.get("/closure",fn(){return {status:200,headers:{"x-mode":"captured"},body:prefix+"owned"}})
+ }
+ app.get("/plain",Custom)
+ app.post("/echo",Echo)
+ app.post("/result",Maybe)
+ app.post("/failed",Maybe)
+ app.get("/empty",EmptyResult)
+ app.get("/slow",Slow)
+ app.listen("__ADDRESS__")?
+ return ok(null)
+}
+"#;
+    let Some(mut server) = spawn_native_server_profile(
+        "inferred-object-handler-abi",
+        source,
+        &address,
+        None,
+        Some(8),
+        &[],
+        true,
+    ) else {
+        return;
+    };
+    let generated = fs::read_to_string(server.c_source()).unwrap();
+    assert!(
+        generated.contains("KuObject* Custom(void)"),
+        "general inference or callable ABI was changed"
+    );
+    assert!(generated.contains("__ku_http_response_from_object_result("));
+    let watchdog = server.arm_kill_watchdog(RUN_TIMEOUT);
+    for _ in 0..2 {
+        let response = http_response(
+            &address,
+            "GET /closure HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n",
+            Duration::from_secs(3),
+        );
+        assert_status(&response, "HTTP/1.1 200 OK");
+        assert!(response.contains("x-mode: captured\r\n"), "{response}");
+        assert!(
+            response.ends_with("env-owned"),
+            "lost read-only captured environment: {response}"
+        );
+    }
+    for (method, path, body, status, expected) in [
+        ("GET", "/plain", "", 201, "plain"),
+        ("POST", "/echo", "hello 中文🙂", 202, "/echo:hello 中文🙂"),
+        ("POST", "/result", "result 中文🙂", 203, "result 中文🙂"),
+        ("POST", "/failed", "", 500, "Internal Server Error"),
+        ("GET", "/empty", "", 204, ""),
+        ("GET", "/slow", "", 504, "Gateway Timeout"),
+    ] {
+        let response=http_response(&address,&format!("{method} {path} HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()),Duration::from_secs(3));
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{path}: {response}"
+        );
+        assert!(response.ends_with(expected), "{path}: {response}");
+        if status == 204 {
+            assert!(response.ends_with("\r\n\r\n"));
+        }
+    }
+    assert!(watchdog.wait_for_natural_exit(RUN_TIMEOUT).success());
+}
+
+#[test]
+fn native_http_view_routes_dynamic_results_and_invalid_shape_recover() {
+    let _guard = HTTP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let address = unused_local_address();
+    let source = r#"
+import {http,time} from "std"
+fn Borrowed(&req:HttpRequest):HttpResponse {
+ r=http.text(req.path+":"+req.body)
+ r.headers["x-view"]=req.headers.host.clone()
+ return r
+}
+fn Dynamic(&req:HttpRequest) {
+ box={value:{status:202,headers:{"x-path":req.path.clone(),"ignored":7},body:req.body.clone()}}
+ return box["value"]
+}
+fn Invalid(&req:HttpRequest) {
+ box={value:{status:200,headers:{"x-bad":req.path.clone()},body:17}}
+ return box["value"]
+}
+fn Failed(&req:HttpRequest):HttpResponse! {return err("controlled "+req.path)}
+fn Slow(&req:HttpRequest):HttpResponse {time.sleep(100);return http.text(req.path.clone())}
+fn main():null! {
+ app=http.server({handler_timeout_ms:20,max_buffer_bytes:1048576})
+ app.post("/view",Borrowed)
+ app.post("/dynamic",Dynamic)
+ app.get("/invalid",Invalid)
+ app.get("/failed",Failed)
+ app.get("/slow",Slow)
+ if(true){prefix="captured-";app.get("/closure",fn(&req:HttpRequest){return http.text(prefix+req.path)})}
+ app.get("/ok",fn(){return http.text("still-alive")})
+ app.listen("__ADDRESS__")?
+ return ok(null)
+}
+"#;
+    let Some(mut server) = spawn_native_server_profile(
+        "view-dynamic-response",
+        source,
+        &address,
+        None,
+        Some(8),
+        &[],
+        true,
+    ) else {
+        return;
+    };
+    let generated = fs::read_to_string(server.c_source()).unwrap();
+    assert!(generated.contains("(KuHttpViewInvoke){.response="));
+    assert!(generated.contains("(KuHttpViewInvoke){.value_result="));
+    // A View callback is never cast to the request-by-value ABI.
+    assert!(!generated.contains("(void*)(Reply__thunk)"));
+    let watchdog = server.arm_kill_watchdog(RUN_TIMEOUT);
+    for (method, path, body, status, expected) in [
+        ("POST", "/view", "中文🙂", 200, "/view:中文🙂"),
+        ("POST", "/dynamic", "dynamic 中文🙂", 202, "dynamic 中文🙂"),
+        ("GET", "/invalid", "", 500, "Internal Server Error"),
+        ("GET", "/ok", "", 200, "still-alive"),
+        ("GET", "/failed", "", 500, "Internal Server Error"),
+        ("GET", "/slow", "", 504, "Gateway Timeout"),
+        ("GET", "/closure", "", 200, "captured-/closure"),
+        ("GET", "/ok", "", 200, "still-alive"),
+    ] {
+        let response=http_response(&address,&format!("{method} {path} HTTP/1.1\r\nHost: view-local\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()),Duration::from_secs(3));
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{path}: {response}"
+        );
+        assert!(response.ends_with(expected), "{path}: {response}");
+        if path == "/view" {
+            assert!(response.contains("x-view: view-local\r\n"), "{response}");
+        }
+        if path == "/dynamic" {
+            assert!(response.contains("x-path: /dynamic\r\n"), "{response}");
+            assert!(!response.contains("ignored:"), "{response}");
+        }
+    }
+    assert!(watchdog.wait_for_natural_exit(RUN_TIMEOUT).success());
+}
+
+#[test]
+fn native_http_task_dynamic_headers_survive_await_and_transfer_once() {
+    let _guard = HTTP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let address = unused_local_address();
+    let source = r#"
+import {http,time} from "std"
+async fn Reply(req:HttpRequest):HttpResponse! {
+ r=http.text(req.body.clone())
+ r.headers["x-ku-route"]=req.path.clone()
+ r.headers["x-ku-route"]=req.path+"-replaced"
+ body=r.body.clone()
+ status=r.status
+ marker=r.headers["x-ku-route"]
+ if(status!=200 || marker!=req.path+"-replaced" || body!=req.body) fail "response fields"
+ time.sleep(1)?
+ if(req.path=="/bad") r.headers["x-bad"]="bad\r\nInjected: yes"
+ return ok(r)
+}
+fn main():null! {
+ app=http.server({max_buffer_bytes:1048576})
+ app.post("/reply",Reply)
+ app.post("/bad",Reply)
+ app.listen("__ADDRESS__")?
+ return ok(null)
+}
+"#;
+    let Some(mut server) =
+        spawn_finite_native_server("task-response-dynamic-headers", source, &address, 3)
+    else {
+        return;
+    };
+    let watchdog = server.arm_kill_watchdog(RUN_TIMEOUT);
+    for (path, body, status) in [
+        ("/reply", "first 中文🙂", 200),
+        ("/bad", "invalid", 500),
+        ("/reply", "after-error", 200),
+    ] {
+        let response=http_response(&address,&format!("POST {path} HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()),Duration::from_secs(3));
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        if status == 200 {
+            assert!(
+                response.contains("x-ku-route: /reply-replaced\r\n"),
+                "{response}"
+            );
+            assert!(response.ends_with(body), "{response}");
+        }
+    }
+    assert!(watchdog.wait_for_natural_exit(RUN_TIMEOUT).success());
+}
+
+#[test]
+fn native_http_word_framing_preserves_scalar_errors_limits_and_fragments() {
+    let runtime = include_str!("../src/backend/c_http_runtime.c").replace("\r\n", "\n");
+    let marker = "static int ku_http_header_framing(";
+    let scanner = format!(
+        "{marker}{}",
+        runtime
+            .split_once(marker)
+            .unwrap()
+            .1
+            .split_once("static void ku_http_connection_read_header(")
+            .unwrap()
+            .0
+    );
+    let checks = r#"static int reference(const char* header,size_t scan_from,size_t needed,long long max_header,size_t* end) {
+ for(size_t i=scan_from;i<needed;i++) {
+  char c=header[i];
+  if((long long)(i+1)>max_header)return 431;
+  if(c=='\n' && (!i || header[i-1]!='\r'))return 400;
+  if(i && header[i-1]=='\r' && c!='\n')return 400;
+  if(i>=3 && header[i-3]=='\r' && header[i-2]=='\n' && header[i-1]=='\r' && c=='\n') {*end=i+1;return 0;}
+ }
+ return 0;
+}
+static unsigned long checks;
+static void check(const char* p,size_t from,size_t n,long long max) {
+ size_t a=0,b=0;
+ int x=reference(p,from,n,max,&a),y=ku_http_header_framing(p,from,n,max,&b);
+ checks++;
+ if(x!=y||a!=b) {fprintf(stderr,"mismatch from=%zu n=%zu max=%lld status=%d/%d end=%zu/%zu\n",from,n,max,x,y,a,b);abort();}
+}
+int main(void) {
+ char buf[160];memset(buf,'a',sizeof(buf));
+ // Exact-size and unaligned buffers exercise the bounded word reads under ASan.
+ for(size_t align=0;align<8;align++)for(size_t n=0;n<=40;n++) {
+  char* allocation=(char*)malloc(n+align ? n+align : 1u);
+  if(!allocation)abort();
+  char* p=allocation+align;memset(p,'a',n);
+  for(size_t from=0;from<=n;from++) {
+   check(p,from,n,-1);check(p,from,n,0);check(p,from,n,16);check(p,from,n,40);
+  }
+  free(allocation);
+ }
+ // Every possible byte at every offset, plus every fragment/limit boundary.
+ for(size_t off=0;off<32;off++)for(unsigned c=0;c<256;c++) {
+  memset(buf,'a',sizeof(buf));buf[off]=(char)c;
+  for(size_t from=0;from<=32;from++)for(size_t max=0;max<=34;max++)check(buf,from,40,max);
+ }
+ // Exhaustive short CR/LF/control/high-byte arrangements, embedded in long runs.
+ const unsigned char chars[]={ 'a','\r','\n',0,0x80,0xff };
+ unsigned long combinations=1;
+ for(size_t width=0;width<=7;width++) {
+  for(unsigned long i=0;i<combinations;i++) {
+   memset(buf,'a',sizeof(buf));unsigned long bits=i;
+   for(size_t k=0;k<width;k++){buf[13+k]=(char)chars[bits%sizeof(chars)];bits/=sizeof(chars);}
+   for(size_t from=11;from<=21;from++) {
+    check(buf,from,32,32);check(buf,from,32,16);check(buf,from,32,20);
+   }
+  }
+  combinations*=sizeof(chars);
+ }
+ // Every split/delimiter offset, including following body and pipelined bytes.
+ for(size_t offset=0;offset<40;offset++) {
+  memset(buf,'a',sizeof(buf));memcpy(buf+offset,"\r\n\r\nBODY\r\n\n",11);
+  for(size_t end=0;end<80;end++)for(size_t from=0;from<=end;from++)for(size_t max=0;max<46;max++)check(buf,from,end,max);
+ }
+ printf("header-framing-word-scan-equivalence-ok %lu\n",checks);return 0;
+}
+"#;
+    let source = format!(
+        "#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n{scanner}{checks}"
+    );
+    let directory = native_c_harness::TempDir::new("http-word-framing");
+    let path = directory.path().join("framing.c");
+    fs::write(&path, source).unwrap();
+    let Some(executable) = native_c_harness::compile_harness(directory.path(), &path, "framing")
+    else {
+        assert!(
+            env::var_os("GITHUB_ACTIONS").is_none(),
+            "CI requires a native C compiler"
+        );
+        return;
+    };
+    fs::remove_file(path).unwrap();
+    let output = run_bounded(
+        &mut Command::new(executable),
+        RUN_TIMEOUT,
+        RUN_OUTPUT_LIMITS,
+    )
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("header-framing-word-scan-equivalence-ok"),
+        "{output:?}"
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
 }

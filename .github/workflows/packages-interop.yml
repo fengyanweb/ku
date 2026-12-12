@@ -13,7 +13,8 @@ on:
       - '.github/scripts/runtime-bundle.py'
       - '.github/workflows/packages-interop.yml'
   push:
-    branches: [main]
+    branches: [main, codex/ku-021-interop-final]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -54,18 +55,44 @@ jobs:
         with:
           python-version: '3.12'
           architecture: ${{ matrix.os == 'macos-15' && 'arm64' || 'x64' }}
-      - name: Select the Windows GNU C and C++ drivers
-        if: matrix.rust-host == 'x86_64-pc-windows-gnu'
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.2'
+          cache: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.18.0'
+      - name: Select the Windows cgo and native package drivers
+        if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          TARGET: ${{ matrix.rust-host }}
         run: |
           $cc = (Get-Command gcc.exe -ErrorAction Stop).Source
-          $cxx = (Get-Command g++.exe -ErrorAction Stop).Source
           if ((& $cc -dumpmachine) -notmatch '^x86_64-w64-mingw32') {
             throw "Expected x64 MinGW GCC at $cc"
           }
-          "KU_CC=$cc" >> $env:GITHUB_ENV
-          "KU_INTEROP_CC=$cc" >> $env:GITHUB_ENV
-          "KU_INTEROP_CXX=$cxx" >> $env:GITHUB_ENV
+          "KU_INTEROP_GO_CC=$cc" >> $env:GITHUB_ENV
+          (Split-Path -Parent $cc) >> $env:GITHUB_PATH
+          if ($env:TARGET -eq 'x86_64-pc-windows-gnu') {
+            $cxx = (Get-Command g++.exe -ErrorAction Stop).Source
+            "KU_CC=$cc" >> $env:GITHUB_ENV
+            "KU_INTEROP_CC=$cc" >> $env:GITHUB_ENV
+            "KU_INTEROP_CXX=$cxx" >> $env:GITHUB_ENV
+          } else {
+            $clang = (Get-Command clang.exe -ErrorAction Stop).Source
+            if ((& $clang -dumpmachine) -notmatch '^x86_64.*windows-msvc') {
+              throw "Expected x64 MSVC clang at $clang"
+            }
+            "KU_INTEROP_CC=$clang" >> $env:GITHUB_ENV
+          }
+      - name: Check the Windows Node companion transport
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $node = (Get-Command node -ErrorAction Stop).Source
+          python -B tests/acceptance/javascript_windows_smoke.py --node $node
+          if ($LASTEXITCODE) { throw 'Windows Node companion transport check failed' }
       - name: Build and install the matching CLI and SDK from source
         id: install
         shell: pwsh
@@ -77,18 +104,27 @@ jobs:
           $toolchain = "$rust-$env:TARGET"
           rustup toolchain install $toolchain --profile minimal --no-self-update
           if ($LASTEXITCODE) { throw 'Required compiler installation failed' }
+          $env:RUSTUP_TOOLCHAIN = $toolchain
+          "RUSTUP_TOOLCHAIN=$toolchain" >> $env:GITHUB_ENV
           $sdk = Join-Path $env:RUNNER_TEMP 'ku-sdk'
           python -B scripts/install-runtime-from-source.py --prefix $sdk --rust-host $env:TARGET
           if ($LASTEXITCODE) { throw 'Source CLI and SDK installation failed' }
           $leaf = if ($IsWindows) { 'ku.exe' } else { 'ku' }
           "INSTALLED_KU=$(Join-Path $sdk $leaf)" >> $env:GITHUB_ENV
+      - name: Run actual Rust, Go and JavaScript consumers in all three engines
+        shell: pwsh
+        run: |
+          $node = (Get-Command node -ErrorAction Stop).Source
+          $go = (Get-Command go -ErrorAction Stop).Source
+          $env:KU_INTEROP_GO = $go
+          python -B tests/acceptance/foreign_interop.py --ku $env:INSTALLED_KU --node $node --target '${{ matrix.rust-host }}' --commit $env:GITHUB_SHA
+          if ($LASTEXITCODE) { throw 'Installed Rust, Go or JavaScript package consumption failed' }
       - name: Consume a public Git package and previously unknown C SDK
         shell: pwsh
         run: |
           python -B tests/acceptance/packages_interop.py --ku $env:INSTALLED_KU --public-git
           if ($LASTEXITCODE) { throw 'Installed package smoke test failed' }
       - name: Run actual C and C++ consumers in all three engines
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -121,13 +157,12 @@ jobs:
             if ($LASTEXITCODE -or (Compare-Object $wanted $got -SyncWindow 0)) { throw "Moved native provider output differed for $entry" }
           }
       - name: Run actual Python and wheel consumers in all three engines
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
         run: |
           python -B tests/acceptance/python_interop.py --ku $env:INSTALLED_KU --wheels
           if ($LASTEXITCODE) { throw 'Python package consumption failed' }
       - name: Run a bundled Python wheel app without its author interpreter
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.rust-host == 'aarch64-apple-darwin' }}
+        if: matrix.rust-host == 'aarch64-apple-darwin'
         shell: pwsh
         run: |
           python -B tests/acceptance/python_interop.py --ku $env:INSTALLED_KU --standalone-macos
