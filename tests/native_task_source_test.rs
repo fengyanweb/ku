@@ -2685,11 +2685,16 @@ async fn main(): null! { return ok(null) }
         TaskTerminator::Exit { value: err_result }
     );
     let success = &question.states[ok.0];
-    assert!(matches!(success.terminator, TaskTerminator::Exit { .. }));
+    let TaskTerminator::Exit { value: exit_value } = success.terminator else {
+        panic!("successful payload must retain its normal Result exit");
+    };
+    // The successful payload is already the local's sole owner. Wrapping it
+    // consumes that owner directly; a second empty initializer header is gone.
     assert!(success
         .operations
         .iter()
-        .any(|operation| matches!(operation, TaskOp::Move { src, .. } if *src == ok_value)));
+        .any(|operation| matches!(operation, TaskOp::WrapOk { dst, src }
+            if *dst == exit_value && *src == ok_value)));
 
     for (name, right_on_true) in [("ShortAnd", true), ("ShortOr", false)] {
         let function = native
