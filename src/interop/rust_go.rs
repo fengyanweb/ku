@@ -221,12 +221,14 @@ impl Scratch {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).map_err(error)?;
         let path = parent.join(format!(".foreign-{:032x}", u128::from_be_bytes(nonce)));
-        let mut builder = fs::DirBuilder::new();
+        let builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
             builder.mode(0o700);
-        }
+            builder
+        };
         builder.create(&path).map_err(error)?;
         Ok(Self(path))
     }

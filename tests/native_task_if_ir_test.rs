@@ -255,16 +255,30 @@ fn native_task_copy_assignment_raw_type_owned_task_and_declaration_gates_remain(
         assert!(operations[..replacement]
             .iter()
             .any(|op| matches!(op,TaskOp::Read {slot} if *slot==target)));
+        // The anonymous initializer now becomes the named owner directly;
+        // there is no separate empty header from an initial Move.
+        assert_eq!(
+            operations[..replacement]
+                .iter()
+                .filter(|op| matches!(op,
+                    TaskOp::Init { dst, .. }
+                    | TaskOp::ArrayMake { dst, .. }
+                    | TaskOp::WrapOk { dst, .. } if *dst == target))
+                .count(),
+            1,
+            "{ty}: initialize the named owner once before its self-read"
+        );
         assert_eq!(
             operations
                 .iter()
                 .filter(|op| matches!(op,TaskOp::Move {dst,..} if *dst==target))
                 .count(),
-            2
+            1,
+            "{ty}: only replacement transfers into the existing named owner"
         );
         task::verify_and_plan(&native.tasks, TaskLimits::default()).unwrap();
         // The lowering makes replacement explicit; raw IR must still refuse
-        // a second Owned Move if its preceding drop is removed.
+        // an Owned replacement if its preceding drop is removed.
         let mut invalid = native.tasks.clone();
         invalid.functions[native.entry.0].states[function.entry.0]
             .operations
@@ -388,9 +402,21 @@ async fn main(): null! {
         .collect();
     assert_eq!(
         body_owned.len(),
-        4,
-        "literal/Result temporaries and both bindings"
+        2,
+        "each anonymous initializer is its binding's sole owner header"
     );
+    assert_ne!(body_owned[0], body_owned[1]);
+    for expected in [IrType::Str, IrType::Result(Box::new(IrType::Int))] {
+        assert_eq!(
+            body_owned
+                .iter()
+                .filter(|slot| matches!(&main.slots[slot.0].ty,
+                    TaskSlotType::Value { ty, borrowed: false } if *ty == expected))
+                .count(),
+            1,
+            "one independently cleaned owner for {expected:?}"
+        );
+    }
     let (ready, scope_cleanup) = match body.terminator {
         TaskTerminator::ScopeDrain { ready, cleanup, .. } => (ready, cleanup),
         ref other => panic!("body must request scope drain, got {other:?}"),
@@ -482,6 +508,22 @@ async fn main(): null! {
     let plan = task::verify_and_plan(&native.tasks, TaskLimits::default()).unwrap();
     let frame = &plan.functions[native.entry.0];
     assert_eq!(frame.scope_exits.operations.len(), 2);
+    let literal_owner = |literal: &str| {
+        main.states
+            .iter()
+            .flat_map(|state| &state.operations)
+            .find_map(|op| match op {
+                TaskOp::Init {
+                    dst,
+                    value: task::TaskConstant::Str(value),
+                } if value == literal => Some(*dst),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let inner_owner = literal_owner("inner");
+    let retained_owner = literal_owner("outer");
+    assert_ne!(inner_owner, retained_owner);
     for exit in &frame.scope_exits.operations {
         assert_eq!(exit.retain, Some(task::TaskScopeId(0)));
         let mut state = match main.states[exit.begin.0].terminator {
@@ -489,17 +531,21 @@ async fn main(): null! {
             ref other => panic!("dedicated Begin must jump: {other:?}"),
         };
         let mut drained = Vec::new();
-        let mut drops = 0;
+        let mut drops = Vec::new();
         for _ in 0..main.states.len() {
             assert_eq!(frame.scope_exits.state_operations[state.0], Some(exit.exit));
             if state == exit.end {
                 break;
             }
-            drops += main.states[state.0]
-                .operations
-                .iter()
-                .filter(|op| matches!(op, TaskOp::DropIfInit { .. }))
-                .count();
+            drops.extend(
+                main.states[state.0]
+                    .operations
+                    .iter()
+                    .filter_map(|op| match op {
+                        TaskOp::DropIfInit { slot } => Some(*slot),
+                        _ => None,
+                    }),
+            );
             state = match main.states[state.0].terminator {
                 TaskTerminator::ScopeDrain { scope, ready, .. } => {
                     drained.push(scope);
@@ -513,7 +559,10 @@ async fn main(): null! {
         assert_eq!(drained.len(), 2, "if arm and innermost for body");
         assert_eq!(drained[1], task::TaskScopeId(1));
         assert!(drained.iter().all(|scope| Some(*scope) != exit.retain));
-        assert_eq!(drops, 2, "inner literal and its local are dropped");
+        // The literal and named local share one owner header. Both loop
+        // exits drop it exactly once, without touching the retained outer.
+        assert_eq!(drops, vec![inner_owner]);
+        assert!(!drops.contains(&retained_owner));
         let target = match main.states[exit.end.0].terminator {
             TaskTerminator::Jump { target } => target,
             ref other => panic!("End must jump: {other:?}"),
@@ -928,7 +977,18 @@ async fn main(): null! {
             _ => None,
         })
         .collect();
-    assert_eq!(outer_values.len(), 2);
+    // The initializer is already the named owner, not an extra moved-from
+    // header. It must survive both the arm's normal drain and later use.
+    assert_eq!(outer_values.len(), 1);
+    assert_eq!(
+        main.states
+            .iter()
+            .flat_map(|state| &state.operations)
+            .filter(|op| matches!(op, TaskOp::Print { value, .. } if *value == outer_values[0]))
+            .count(),
+        2,
+        "the same outer owner is read inside and after the arm"
+    );
     let all_owned: Vec<_> = main
         .slots
         .iter()
@@ -1463,11 +1523,17 @@ async fn main(): null! {
     for source in [
         "async fn F(): int! { return ok(1) } async fn main(): null! { selected = F selected = F return ok(null) }",
         "async fn Leaf(): int! { return ok(1) } async fn F(op: async fn(): int!): int! { return (await op()) } async fn main(): null! { selected = F result = await selected(Leaf) return ok(null) }",
-        "async fn main(): null! { captured = 1 selected = (): int => captured return ok(null) }",
+        "async fn main(): null! { captured = 1 selected = (n: int): int => captured + n println(selected(2)) return ok(null) }",
     ] {
         let error = task_lower::lower_program(&checked(source)).expect_err("outside the bounded callable group");
         assert!(error.to_string().contains("native async subset"), "{error}");
     }
+    let lexical = checked("async fn main(): null! { captured = 1 selected = (): int => captured println(selected()) return ok(null) }");
+    let lexical = task_lower::lower_program(&lexical).expect("pure Task lexical capture");
+    let lexical_plan = task::verify_and_plan(&lexical.tasks, Default::default()).unwrap();
+    assert!(lexical_plan.functions[lexical.entry.0]
+        .indirect_calls
+        .is_empty());
     let moved = parsed("async fn F(): int! { return ok(1) } async fn main(): null! { selected = F moved = selected value = selected() return ok(null) }");
     assert!(
         Checker::new().check(&moved).is_err(),
