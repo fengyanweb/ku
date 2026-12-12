@@ -850,7 +850,7 @@ jobs:
 
       - name: Build Ku CLI
         id: build_ku
-        run: cargo build --locked --release --bin ku
+        run: cargo build --locked --release --lib --bin ku
 
       - name: Verify resident deployment budget and rollback contracts
         shell: bash

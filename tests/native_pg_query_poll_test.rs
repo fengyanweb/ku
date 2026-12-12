@@ -3832,10 +3832,15 @@ int main(void) {
 const ASYNC_TURN_SUITE: &str = r#"
 /* A deterministic pinned-executor substitute. It observes the exact old growth
  * yield, after allocation but before any result byte/cell has been published. */
-typedef struct AsyncFreshObserver { KuPgAsyncOp* operation;uint64_t generation;size_t calls;int cancel,expire; } AsyncFreshObserver;
+typedef struct AsyncFreshObserver {
+  KuPgAsyncOp* operation;uint64_t generation;size_t calls,send_calls,reset_calls;int cancel,expire;
+} AsyncFreshObserver;
 static int async_fresh_observe(void* raw,uint64_t generation) {
   AsyncFreshObserver* observer=(AsyncFreshObserver*)raw;KuPgAsyncOp* op=observer->operation;
-  if(generation!=observer->generation || !op->query.value || op->row_phase!=3
+  if(generation!=observer->generation)abort();
+  if(op->phase==KU_PG_ASYNC_SEND) {observer->send_calls++;return 0;}
+  if(op->phase==KU_PG_ASYNC_RESET_SEND) {observer->reset_calls++;return 0;}
+  if(!op->query.value || op->row_phase!=3
       || op->query.value->rows || op->query.value->bytes_len)abort();
   observer->calls++;if(observer->expire)clock_ms=op->deadline;return observer->cancel;
 }
@@ -3887,6 +3892,7 @@ int main(void) {
   size_t standalone_steps=async_turn_steps;async_turn_steps=0;
   AsyncFreshObserver observer={0};op=async_create(pool,&budget);async_use_fresh_observer(op,&observer);
   CHECK(async_measured_finish(op) && op->output.ok && observer.calls==1u
+      && observer.send_calls==1u && observer.reset_calls==1u
       && async_turn_steps<=standalone_steps && op->output.value->rows==257
       && op->output.value->bytes_len==257u*3u*4u);
   size_t observed=observer.calls;async_drop_output(op,&budget,1);CHECK(observer.calls==observed && !budget.bytes);
@@ -3895,6 +3901,7 @@ int main(void) {
     op=async_create(pool,&budget);async_use_fresh_observer(op,&observer);
     sends_before=user_sends;resets_before=reset_sends;
     CHECK(async_measured_finish(op) && !op->output.ok && observer.calls==1u
+        && observer.send_calls==1u && !observer.reset_calls
         && error_is(op->output,"execution_unknown") && user_sends==sends_before+1
         && reset_sends==resets_before && !pool->conns[0] && !pool->active);
     observed=observer.calls;async_drop_output(op,&budget,0);

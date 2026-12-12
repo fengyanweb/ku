@@ -1596,15 +1596,21 @@ mod collection_tests {
 
     #[test]
     fn environment_scope_metadata_does_not_inflate_value_layout() {
+        let browser_origin = if cfg!(feature = "browser") {
+            std::mem::size_of::<Option<String>>()
+        } else {
+            0
+        };
         assert_eq!(
             std::mem::size_of::<Env>(),
-            std::mem::size_of::<Vec<Scope>>(),
-            "Env must retain a single vector-sized representation"
+            std::mem::size_of::<Vec<Scope>>() + browser_origin,
+            "Env may store only the scope vector and the browser-only import origin"
         );
         assert!(
-            std::mem::size_of::<Value>() <= 128,
-            "environment metadata inflated every Value to {} bytes",
-            std::mem::size_of::<Value>()
+            std::mem::size_of::<Value>() <= 128 + browser_origin,
+            "environment metadata inflated every Value to {} bytes with {} browser-only bytes",
+            std::mem::size_of::<Value>(),
+            browser_origin
         );
     }
 
