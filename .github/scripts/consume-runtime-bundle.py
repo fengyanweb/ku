@@ -504,7 +504,8 @@ def run(args, report):
             remove_executable(executable)
 
         def build_run(name, arguments, destination, verbose_profile=None, entry="hello.ku", wanted=None):
-            selection = [] if '--backend' in arguments else ['--backend', 'runner']
+            # Legacy --native must immediately follow build and selects C itself.
+            selection = [] if '--backend' in arguments or '--native' in arguments else ['--backend', 'runner']
             result = success(name, ['build', *selection, *arguments, '-o', destination, entry])
             if verbose_profile is not None:
                 text = output(result)

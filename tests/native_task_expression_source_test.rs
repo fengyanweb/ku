@@ -559,7 +559,6 @@ fn native_task_copy_expression_type_and_skipped_rhs_budget_gates_remain_strict()
         "true + false",
         "1 == true",
         "true < false",
-        "null == null",
         "\"a\" + 1",
         "ok(1) == ok(1)",
         "Child() == Child()",
@@ -577,12 +576,22 @@ fn native_task_copy_expression_type_and_skipped_rhs_budget_gates_remain_strict()
             "{expression}: {error}"
         );
     }
-    // String equality is already a supported read-only operation. Keep its
-    // positive source contract separate from genuinely invalid operand types.
-    for expression in ["\"a\" == \"b\"", "true || (\"a\" == \"a\")"] {
+    // String and null equality already have explicit supported branches.
+    for expression in ["\"a\" == \"b\"", "true || (\"a\" == \"a\")", "null == null"] {
         let source = format!("async fn main():null! {{ value={expression} return ok(null) }}");
-        task_lower::lower_program(&parsed(&source)).expect("supported string comparison");
+        task_lower::lower_program(&parsed(&source)).expect("supported string or null comparison");
     }
+    // Directly constructed expressions bypass source depth checks. Exercise the
+    // lowerer's own limits on the same bounded stack as the CLI worker.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(assert_task_expression_budget_gates)
+        .expect("start the Task lowering test worker")
+        .join()
+        .expect("Task lowering budget assertions pass");
+}
+
+fn assert_task_expression_budget_gates() {
     // Parser/checker retain their separate, tighter depth limits. Construct a
     // typed AST only here to reach the lowerer's independent slot/depth gates;
     // this is not a claim that deeply nested source syntax has been opened.

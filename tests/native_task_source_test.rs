@@ -528,7 +528,12 @@ int main(void) {
 }
 
 #[test]
-fn native_task_modular_pairs_preserve_original_iterations_fees_and_guard_fallbacks() {
+fn native_task_modular_composition_preserves_original_iterations_fees_and_guard_fallbacks() {
+    verify_modular_composition(5, 97);
+    verify_modular_composition(254, 193);
+}
+
+fn verify_modular_composition(factor: i64, modulus: i64) {
     fn helper(source: &str, id: usize) -> &str {
         let start = source
             .find(&format!(
@@ -538,9 +543,9 @@ fn native_task_modular_pairs_preserve_original_iterations_fees_and_guard_fallbac
         let end = start + source[start..].find("\n}\n").unwrap() + 3;
         &source[start..end]
     }
-    let marker = "/* pair-composed affine remainder; logical iterations are unchanged */";
-    let mut generated = native(
-        r#"
+    let pair_marker = "/* pair-composed affine remainder; logical iterations are unchanged */";
+    let quad_marker = "/* four-composed affine remainder; logical iterations are unchanged */";
+    let program = r#"
 async fn Affine(limit:int,seed:int):int! {
     value=seed; index=0
     while(index<limit) { value=(value*5+index*2+seed*3+7)%97; index=index+1 }
@@ -551,11 +556,22 @@ async fn Prefix(limit:int,seed:int):int! {
     while(index<bound) { value=(value*5+index*2+seed*3+7)%97; index=index+1 }
     return ok(value)
 }
+async fn PairOnly(limit:int,seed:int):int! {
+    value=seed; index=0
+    while(index<limit) { value=(value*257+index*2+seed*3+7)%197; index=index+1 }
+    return ok(value)
+}
 async fn main():null! { return ok(null) }
-"#,
-    );
-    assert!(helper(&generated, 0).contains(marker));
-    assert!(helper(&generated, 1).contains(marker));
+"#;
+    let mut generated = native(&program.replacen(
+        "(value*5+index*2+seed*3+7)%97",
+        &format!("(value*{factor}+index*2+seed*3+7)%{modulus}"),
+        1,
+    ));
+    for id in [0, 1, 2] {
+        assert!(helper(&generated, id).contains(pair_marker));
+        assert_eq!(helper(&generated, id).contains(quad_marker), id != 2);
+    }
     for source in [
         "async fn Extra(limit:int,seed:int):int! { value=seed; index=0; extra=0; while(index<limit) { extra=extra+index; value=(value*5+index+seed+7)%97; index=index+1 } return ok(value+extra) } async fn main():null! { return ok(null) }",
         "async fn Wide(limit:int,seed:int):int! { value=seed; index=0; while(index<limit) { value=(value*1000000000+index+seed+7)%97; index=index+1 } return ok(value) } async fn main():null! { return ok(null) }",
@@ -564,8 +580,25 @@ async fn main():null! { return ok(null) }
     ] {
         let declined = native(source);
         assert!(helper(&declined, 0).contains("canonical private trip"));
-        assert!(!helper(&declined, 0).contains(marker));
+        assert!(!helper(&declined, 0).contains(pair_marker));
+        assert!(!helper(&declined, 0).contains(quad_marker));
     }
+    let mixed = native(
+        r#"
+import { time } from "std"
+async fn Mixed(limit:int,seed:int):int! {
+    value=seed; index=0
+    while(index<limit) {
+        value=(value*5+index*2+seed*3+7)%97
+        time.sleep(1)?
+        index=index+1
+    }
+    return ok(value)
+}
+async fn main():null! { return ok(null) }
+"#,
+    );
+    assert!(!mixed.contains(pair_marker) && !mixed.contains(quad_marker));
     let outlined = helper(&generated, 0);
     let name = outlined
         .split_once("(size_t max_iterations")
@@ -575,9 +608,10 @@ async fn main():null! { return ok(null) }
         .last()
         .unwrap()
         .to_owned();
+    let remainder = format!("% UINT64_C({modulus})");
     let recurrence = outlined
         .lines()
-        .find(|line| line.contains("% UINT64_C(97)"))
+        .find(|line| line.contains(&remainder))
         .unwrap()
         .split_once('=')
         .unwrap()
@@ -586,7 +620,7 @@ async fn main():null! { return ok(null) }
         .to_owned();
     let index = outlined
         .lines()
-        .find(|line| line.ends_with("+INT64_C(2);"))
+        .find(|line| line.ends_with("+INT64_C(4);"))
         .unwrap()
         .split_once('=')
         .unwrap()
@@ -634,20 +668,26 @@ async fn main():null! { return ok(null) }
     let index_field = format!("s_{}", index.strip_prefix("cached_").unwrap());
     generated = generated.replacen(
         "/* outlined Task loops for frame 0 */",
-        "static size_t fixture_pairs,fixture_states,fixture_operations,fixture_credits;\nstatic int fixture_disable_pairs;\n/* outlined Task loops for frame 0 */",
+        "static size_t fixture_quads,fixture_pairs,fixture_states,fixture_operations,fixture_credits;\nstatic int fixture_disable_pairs;\n/* outlined Task loops for frame 0 */",
         1,
     );
-    // These probes count actual pair-loop executions and real driver reports;
-    // no labels or fictitious intermediate register states are introduced.
+    // Count actual four- and two-iteration runs and driver reports without
+    // introducing fictitious intermediate register states.
+    assert_eq!(
+        generated.matches("size_t __ku_pair_iterations=(").count(),
+        3
+    );
     generated = generated.replace(
         "size_t __ku_pair_iterations=(",
         "size_t __ku_pair_iterations=fixture_disable_pairs ? 0u : (",
     );
-    generated = generated.replace(
-        "for (;result.iterations<__ku_pair_iterations;result.iterations+=2u) {",
-        "for (;result.iterations<__ku_pair_iterations;result.iterations+=2u) { fixture_pairs++;",
-    );
-    for id in [0, 1] {
+    let quad_loop = "for (;result.iterations<__ku_quad_iterations;result.iterations+=4u) {";
+    assert_eq!(generated.matches(quad_loop).count(), 2);
+    generated = generated.replace(quad_loop, &format!("{quad_loop} fixture_quads++;"));
+    let pair_loop = "for (;result.iterations<__ku_pair_iterations;result.iterations+=2u) {";
+    assert_eq!(generated.matches(pair_loop).count(), 3);
+    generated = generated.replace(pair_loop, &format!("{pair_loop} fixture_pairs++;"));
+    for id in [0, 1, 2] {
         let resume = format!("static uint32_t ku_task_{id}_resume(void* raw) {{");
         generated = generated.replacen(
             &resume,
@@ -665,40 +705,47 @@ async fn main():null! { return ok(null) }
         1,
     );
     source.push_str(&format!(
-        "\n#define FIXTURE_HELPER {name}\n#define FIXTURE_HELPER_OUTPUT {name}_output\n#define FIXTURE_ARGUMENTS {call_arguments}\n#define FIXTURE_VALUE {value_field}\n#define FIXTURE_INDEX {index_field}\n"
+        "\n#define FIXTURE_HELPER {name}\n#define FIXTURE_HELPER_OUTPUT {name}_output\n#define FIXTURE_ARGUMENTS {call_arguments}\n#define FIXTURE_VALUE {value_field}\n#define FIXTURE_INDEX {index_field}\n#define FIXTURE_FACTOR {factor}\n#define FIXTURE_MODULUS {modulus}\n"
     ));
     source.push_str(r#"
 #define CHECK(c) do { if(!(c)) { fprintf(stderr,"modular pair line %d: %s\n",__LINE__,#c); return 1; } } while(0)
-static int64_t oracle(int64_t value,int64_t index,int64_t limit,int64_t seed,size_t count) {
-  for(size_t i=0;i<count && index<limit;i++,index++) value=(value*5+index*2+seed*3+7)%97;
+static int64_t oracle(int64_t value,int64_t index,int64_t limit,int64_t seed,size_t count,
+    int64_t factor,int64_t modulus) {
+  for(size_t i=0;i<count && index<limit;i++,index++) value=(value*factor+index*2+seed*3+7)%modulus;
   return value;
 }
 static int fixture_helper_case(size_t cap,int64_t value,int64_t index,int64_t limit,int64_t seed) {
   uint64_t span=limit>index ? (uint64_t)limit-(uint64_t)index : 0;
   size_t iterations=span<(uint64_t)cap ? (size_t)span : cap;
-  int64_t expected=oracle(value,index,limit,seed,iterations);
+  int64_t expected=oracle(value,index,limit,seed,iterations,FIXTURE_FACTOR,FIXTURE_MODULUS);
   for(int disabled=0;disabled<2;disabled++) {
-    fixture_disable_pairs=disabled;fixture_pairs=0;
+    fixture_disable_pairs=disabled;fixture_quads=fixture_pairs=0;
     FIXTURE_HELPER_OUTPUT result=FIXTURE_HELPER(cap,FIXTURE_ARGUMENTS);
     CHECK(result.iterations==iterations && result.false_header==(span<(uint64_t)cap));
     CHECK(result.FIXTURE_VALUE==expected && result.FIXTURE_INDEX==index+(int64_t)iterations);
     int eligible=value>=0 && value<=INT32_MAX && index>=0 && index<=INT32_MAX
       && limit>=0 && limit<=INT32_MAX && seed>=0 && seed<=INT32_MAX;
-    CHECK(fixture_pairs==(!disabled && eligible ? iterations/2u : 0u));
+    CHECK(fixture_quads==(!disabled && eligible ? iterations/4u : 0u));
+    CHECK(fixture_pairs==(!disabled && eligible ? (iterations%4u)/2u : 0u));
   }
   return 0;
 }
 typedef struct { int64_t value;size_t states,operations,credits; } Observation;
 static void fixture_wake(void* raw,size_t owner) { (void)raw;(void)owner; }
-static int fixture_task(int private_mode,int prefix,int64_t limit,int64_t seed,int disabled,int cancel,Observation* observed) {
+static int fixture_task(int private_mode,int family,int64_t limit,int64_t seed,int disabled,int cancel,Observation* observed) {
   KuTaskDriverV1 driver={0};KuTaskDriverSlotV1 slots[1]={0};size_t ring[1]={0};KuTaskValueV1 task={0};
-  size_t task_bytes=sizeof(KuTaskInstance_0)>sizeof(KuTaskInstance_1)?sizeof(KuTaskInstance_0):sizeof(KuTaskInstance_1);
+  const size_t task_sizes[]={sizeof(KuTaskInstance_0),sizeof(KuTaskInstance_1),sizeof(KuTaskInstance_2)};
+  const int64_t factors[]={FIXTURE_FACTOR,5,257},moduli[]={FIXTURE_MODULUS,97,197};
+  int prefix=family==1;
+  size_t task_bytes=task_sizes[family];
   size_t fixed=ku_task_driver_fixed_storage_bytes(1u);uint64_t next=UINT64_MAX;
   CHECK(ku_task_driver_init_external(&driver,sizeof(driver),KU_TASK_DRIVER_ABI_VERSION,
     slots,1u,ring,1u,fixed+task_bytes,1u,3000u,NULL,fixture_wake)==KU_TASK_DRIVER_OK);
-  fixture_disable_pairs=disabled;fixture_pairs=fixture_states=fixture_operations=fixture_credits=0;
-  CHECK((prefix ? ku_task_1_start_value(&driver,&limit,&seed,&task)
-    :ku_task_0_start_value(&driver,&limit,&seed,&task))==KU_TASK_DRIVER_OK);
+  fixture_disable_pairs=disabled;fixture_quads=fixture_pairs=fixture_states=fixture_operations=fixture_credits=0;
+  uint32_t (*starts[])(KuTaskDriverV1*,int64_t*,int64_t*,KuTaskValueV1*)={
+    ku_task_0_start_value,ku_task_1_start_value,ku_task_2_start_value
+  };
+  CHECK(starts[family](&driver,&limit,&seed,&task)==KU_TASK_DRIVER_OK);
   KuTaskDriverSliceResultV1 sliced={0};
   for(size_t turn=0;turn<2000u && ku_task_control_status(&task.owner.lease)==KU_TASK_CONTROL_PENDING;turn++) {
     CHECK((private_mode ? ku_task_driver_compute_slice(&driver,0u,1u,1000u,3000u,NULL,NULL,&sliced)
@@ -718,11 +765,17 @@ static int fixture_task(int private_mode,int prefix,int64_t limit,int64_t seed,i
     int64_t start=prefix ? seed+INT64_C(2147483648) : seed;
     int64_t first=prefix ? INT64_C(2147483648) : 0;
     int64_t bound=prefix ? limit+INT64_C(2147483652) : limit;
-    CHECK(observed->value==oracle(start,first,bound,seed,10000u));
+    CHECK(observed->value==oracle(start,first,bound,seed,10000u,factors[family],moduli[family]));
     ku_task_outcome_drop(&outcome);
   }
-  if(!private_mode || disabled || prefix || seed<0 || seed>INT32_MAX || limit<0) CHECK(!fixture_pairs);
-  else if(limit>=2) CHECK(fixture_pairs>0);
+  if(!private_mode || disabled || prefix || seed<0 || seed>INT32_MAX || limit<0) {
+    CHECK(!fixture_quads && !fixture_pairs);
+  } else if(family==2) {
+    CHECK(!fixture_quads);
+    if(limit>=2) CHECK(fixture_pairs>0);
+  } else if(limit>=4) {
+    CHECK(fixture_quads>0);
+  }
   CHECK(ku_task_value_drop(&task,3000u)==KU_TASK_DRIVER_OK);
   CHECK(ku_task_driver_request_close(&driver,3000u)==KU_TASK_DRIVER_OK);
   for(size_t turn=0;turn<16u && driver.workers_exited!=1u;turn++)
@@ -738,6 +791,14 @@ int main(void) {
      zero trips and separate R/index/bound/invariant guard failures. */
   for(size_t cap=0;cap<=17u;cap++) for(int64_t limit=0;limit<=19;limit++)
     CHECK(!fixture_helper_case(cap,3,0,limit,2));
+  uint64_t random=UINT64_C(0xde6775eff541b1c9);
+  for(size_t sample=0;sample<128u;sample++) {
+    random=random*UINT64_C(6364136223846793005)+1u;
+    int64_t value=(int64_t)((random>>32)&INT32_MAX);
+    int64_t index=INT32_MAX-64-(int64_t)(random&31u);
+    int64_t seed=(int64_t)((random>>3)&INT32_MAX);
+    CHECK(!fixture_helper_case(1u+(size_t)(random&63u),value,index,index+63,seed));
+  }
   const int64_t outside=INT64_C(2147483648);
   CHECK(!fixture_helper_case(3u,outside,0,9,2));
   CHECK(!fixture_helper_case(3u,3,0,outside,2));
@@ -749,13 +810,20 @@ int main(void) {
   CHECK(!fixture_helper_case(3u,3,0,9,-3));
   for(int private_mode=0;private_mode<2;private_mode++) {
     const int64_t seeds[]={-3,0,2,INT64_C(2147483648)};
-    const int64_t limits[]={-1,0,1,3,9};
+    const int64_t limits[]={-1,0,1,2,3,4,5,9};
     for(size_t s=0;s<sizeof(seeds)/sizeof(seeds[0]);s++) for(size_t l=0;l<sizeof(limits)/sizeof(limits[0]);l++) {
       Observation paired={0},original={0};
       CHECK(!fixture_task(private_mode,0,limits[l],seeds[s],0,0,&paired));
       CHECK(!fixture_task(private_mode,0,limits[l],seeds[s],1,0,&original));
       CHECK(paired.value==original.value && paired.states==original.states
         && paired.operations==original.operations && paired.credits==original.credits);
+    }
+    for(int family=0;family<=2;family+=2) {
+      Observation composed={0},original={0};
+      CHECK(!fixture_task(private_mode,family,37,INT32_MAX,0,0,&composed));
+      CHECK(!fixture_task(private_mode,family,37,INT32_MAX,1,0,&original));
+      CHECK(composed.value==original.value && composed.states==original.states
+        && composed.operations==original.operations && composed.credits==original.credits);
     }
     for(int prefix=0;prefix<2;prefix++) {
       Observation paired={0},original={0};int cancel=!prefix;
@@ -2617,11 +2685,16 @@ async fn main(): null! { return ok(null) }
         TaskTerminator::Exit { value: err_result }
     );
     let success = &question.states[ok.0];
-    assert!(matches!(success.terminator, TaskTerminator::Exit { .. }));
+    let TaskTerminator::Exit { value: exit_value } = success.terminator else {
+        panic!("successful payload must retain its normal Result exit");
+    };
+    // The successful payload is already the local's sole owner. Wrapping it
+    // consumes that owner directly; a second empty initializer header is gone.
     assert!(success
         .operations
         .iter()
-        .any(|operation| matches!(operation, TaskOp::Move { src, .. } if *src == ok_value)));
+        .any(|operation| matches!(operation, TaskOp::WrapOk { dst, src }
+            if *dst == exit_value && *src == ok_value)));
 
     for (name, right_on_true) in [("ShortAnd", true), ("ShortOr", false)] {
         let function = native

@@ -2085,10 +2085,9 @@ fn owned_primitive_exact_arena_descriptors_and_legal_whole_tree_rejections_keep_
         );
     }
 
-    // array.first has an existing Unknown checker result. An empty array
-    // yields a real Null, which the old evaluator preserves despite float
-    // declaration metadata. Compare that direct old call to the complete
-    // checked ordinary source path, without inventing coercion or replay.
+    // An empty array yields a real Null. The untyped identity in the source
+    // exposes it as Unknown while keeping array.first's nullable contract.
+    // Both evaluators must preserve the value without coercing it to float.
     let declaration = "fn Entry(text: str, value: float): float! { marker = 1\nreturn ok(value) }";
     let source_functions = functions(declaration);
     let mut old = production_interpreter(declaration);
@@ -2106,7 +2105,7 @@ fn owned_primitive_exact_arena_descriptors_and_legal_whole_tree_rejections_keep_
         .unwrap()
         .into_call_value(Span::default(), "function")
         .unwrap();
-    let complete = format!("{declaration}\nfn RequireNull(value): null! {{ if (value == null) {{ return ok(null) }}\nreturn err(\"Unknown primitive was changed\") }}\nfn main(): null! {{ items = []\nunknown = array.first(items)\nactual = Entry(\"{PAYLOAD}\", unknown)?\nRequireNull(actual)?\nreturn ok(null) }}");
+    let complete = format!("{declaration}\nfn RequireNull(value): null! {{ if (value == null) {{ return ok(null) }}\nreturn err(\"Unknown primitive was changed\") }}\nfn Erase(value) {{ return value }}\nfn main(): null! {{ items = []\nunknown = Erase(array.first(items))\nactual = Entry(\"{PAYLOAD}\", unknown)?\nRequireNull(actual)?\nreturn ok(null) }}");
     let program = Parser::new(Lexer::new(&complete).tokenize().unwrap())
         .parse_program()
         .unwrap();
@@ -2139,7 +2138,7 @@ fn owned_primitive_exact_arena_descriptors_and_legal_whole_tree_rejections_keep_
             "{ answer: 7 }",
         ),
     ] {
-        let complete = format!("{declaration}\nfn main(): null! {{ items = []\nitems = array.push(items, {syntax})\nunknown = array.first(items)\nactual = Entry(\"{PAYLOAD}\", unknown)?\nreturn ok(null) }}");
+        let complete = format!("{declaration}\nfn Erase(value) {{ return value }}\nfn main(): null! {{ items = []\nitems = array.push(items, {syntax})\nunknown = Erase(array.first(items))\nactual = Entry(\"{PAYLOAD}\", unknown)?\nreturn ok(null) }}");
         let program = Parser::new(Lexer::new(&complete).tokenize().unwrap())
             .parse_program()
             .unwrap();
@@ -3900,14 +3899,14 @@ fn selected_scalar_local_operation_clone_native_poison_first_cause_tls_and_unkno
         local_metadata(&result, &[buffer]).unwrap().owner.leaf,
         PrimitiveLeaf::Null
     );
-    let complete_null = format!("{source}\nfn RequireNull(value): null! {{ if (value == null) {{ return ok(null) }}\nreturn err(\"Unknown local changed\") }}\nfn main(): null! {{ items = []\nunknown = array.first(items)\nactual = Entry(\"{PAYLOAD}\", unknown)?\nRequireNull(actual)?\nreturn ok(null) }}");
+    let complete_null = format!("{source}\nfn RequireNull(value): null! {{ if (value == null) {{ return ok(null) }}\nreturn err(\"Unknown local changed\") }}\nfn Erase(value) {{ return value }}\nfn main(): null! {{ items = []\nunknown = Erase(array.first(items))\nactual = Entry(\"{PAYLOAD}\", unknown)?\nRequireNull(actual)?\nreturn ok(null) }}");
     let program = Parser::new(Lexer::new(&complete_null).tokenize().unwrap())
         .parse_program()
         .unwrap();
     crate::checker::Checker::new().check(&program).unwrap();
     crate::cli::run_source("selected-local-unknown-null.ku", &complete_null).unwrap();
     for syntax in ["[1, 2]", "{answer: 7}"] {
-        let complete = format!("{source}\nfn main(): null! {{ items = []\nitems = array.push(items, {syntax})\nunknown = array.first(items)\nactual = Entry(\"{PAYLOAD}\", unknown)?\nreturn ok(null) }}");
+        let complete = format!("{source}\nfn Erase(value) {{ return value }}\nfn main(): null! {{ items = []\nitems = array.push(items, {syntax})\nunknown = Erase(array.first(items))\nactual = Entry(\"{PAYLOAD}\", unknown)?\nreturn ok(null) }}");
         let program = Parser::new(Lexer::new(&complete).tokenize().unwrap())
             .parse_program()
             .unwrap();

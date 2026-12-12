@@ -181,7 +181,7 @@ pub const COMMANDS: &[CommandContract] = &[
         name: "package install",
         usage: "ku package install [source] [--dev] [--python PATH] [--module NAME]\n  ku package install [--locked|--offline] [--prod]\n  ku i [source] [options]",
         description: "Add a direct project dependency or restore the existing lock.",
-        notes: "Sources include a package name from the configured signed registry, ./vendor/library, an HTTPS Git URL with optional #TAG or #FULL_COMMIT[:SUBDIR], ./module.py, or pypi:DISTRIBUTION. For a Python distribution use --module when its import name must be supplied, and --python to select a compatible interpreter. --dev adds a development dependency. --prod restores production dependencies from the same lock. --locked requires the existing lock; --offline also prohibits network access. Without a source, restore preserves valid pins. Use package resolve to refresh.",
+        notes: "Sources include a package name from the configured signed registry, ./vendor/library, an HTTPS Git URL with optional #TAG or #FULL_COMMIT[:SUBDIR], ./module.py, or pypi:DISTRIBUTION. Rust, Go and JavaScript interop use project-local Ku packages with an explicit src/ku.interop descriptor. For a Python distribution use --module when its import name must be supplied, and --python to select a compatible interpreter. --dev adds a development dependency. --prod restores production dependencies from the same lock. --locked requires the existing lock; --offline also prohibits network access. Without a source, restore preserves valid pins. Use package resolve to refresh.",
         value_options: &["--python", "--module"],
         flags: &["--dev", "--prod", "--locked", "--offline"],
         maximum_paths: 1,
@@ -211,10 +211,10 @@ pub const COMMANDS: &[CommandContract] = &[
         value_options: &[], flags: DEPENDENCY_FLAGS, maximum_paths: 1,
     },
     CommandContract {
-        name: "doctor", usage: "ku doctor [--json] [--backend runner|c]\n  ku doctor --install-runner-toolchain",
+        name: "doctor", usage: "ku doctor [--json] [--backend runner|c]\n  ku doctor --build-identity\n  ku doctor --install-runner-toolchain",
         description: "Diagnose the current Ku installation and available build tools.",
-        notes: "Default diagnostics are read-only; optional unrequested backends may warn. --backend runner or --backend c requires that backend to be ready. --json emits a stable JSON object only. --install-runner-toolchain explicitly installs this bundle's required Rust toolchain without changing global defaults or project overrides. KU_RUNNER_RUSTC is an explicit absolute compiler path: it has priority and a mismatched compiler is rejected rather than ignored. Help never probes or installs tools and cannot be combined with --json.",
-        value_options: &["--backend"], flags: &["--json", "--install-runner-toolchain"], maximum_paths: 0,
+        notes: "Default diagnostics are read-only; optional unrequested backends may warn. --backend runner or --backend c requires that backend to be ready. --json emits a stable JSON object only. --build-identity reports the CLI's compiled-in identity as JSON without loading a runtime bundle or probing build tools. --install-runner-toolchain explicitly installs this bundle's required Rust toolchain without changing global defaults or project overrides. KU_RUNNER_RUSTC is an explicit absolute compiler path: it has priority and a mismatched compiler is rejected rather than ignored. Help never probes or installs tools and cannot be combined with --json.",
+        value_options: &["--backend"], flags: &["--json", "--build-identity", "--install-runner-toolchain"], maximum_paths: 0,
     },
     CommandContract {
         name: "version", usage: "ku version", description: "Print Ku version.",

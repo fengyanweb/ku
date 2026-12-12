@@ -6,17 +6,43 @@ use crate::{
     span::Span,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod c_ffi;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod gnu_paths;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod javascript;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod python;
+#[cfg(not(target_arch = "wasm32"))]
 mod runtime;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod rust_go;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use runtime::invoke;
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn invoke(
+    _kind: ReturnKind,
+    _library: &str,
+    _operation: &str,
+    _values: &[crate::value::Value],
+    _span: Span,
+) -> KuResult<crate::value::Value> {
+    Ok(crate::stdlib::errors::err(
+        "interop",
+        "unavailable",
+        "interop requires native libraries",
+    ))
+}
 
 pub(crate) const BOUND_PREFIX: &str = "__ku_interop_bound_";
 
 pub(crate) const MAX_ARGUMENTS: usize = 32;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const RELATIVE_RUNTIME_ROOT: &str = "ku-runtime.d/interop";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +72,7 @@ impl ReturnKind {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn intrinsic(self) -> &'static str {
         match self {
             Self::Null => "__ku_interop_null",
@@ -55,6 +82,7 @@ impl ReturnKind {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn tag(self) -> u32 {
         match self {
             Self::Null => 0,
@@ -97,6 +125,7 @@ pub(crate) fn binding_arguments(args: &[Expr], span: Span) -> KuResult<(&str, &s
     Ok((path, operation))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn prepare_install(
     project: &std::path::Path,
     source: Option<&str>,
@@ -145,7 +174,8 @@ pub(crate) fn prepare_install(
     Ok(Some(format!("./{}", relative.replace('\\', "/"))))
 }
 
-pub(crate) fn implementation_digest() -> String {
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn implementation_digest(kind: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     for unit in [
@@ -160,6 +190,15 @@ pub(crate) fn implementation_digest() -> String {
         include_bytes!("python_prepare.py").as_slice(),
         include_bytes!("python_bridge.c").as_slice(),
     ] {
+        hash.update((unit.len() as u64).to_le_bytes());
+        hash.update(unit);
+    }
+    let inputs = match kind {
+        "kind = \"rust\"" | "kind = \"go\"" => rust_go::IMPLEMENTATION_SOURCES,
+        "kind = \"javascript\"" => javascript::IMPLEMENTATION_SOURCES,
+        _ => &[],
+    };
+    for unit in inputs {
         hash.update((unit.len() as u64).to_le_bytes());
         hash.update(unit);
     }

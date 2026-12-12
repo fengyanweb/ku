@@ -88,8 +88,8 @@ pub(super) fn run(args: &[String]) -> KuResult<()> {
             for scope in package::package_import_scopes(resolved, Span::default())? {
                 if scope.interop_version.as_deref() == Some("1") {
                     super::interop_binding::prepare_with_python(
-                        &scope.import_root,
-                        &resolved.cache_dir,
+                        &scope,
+                        resolved,
                         mode,
                         None,
                         options.python.as_deref(),

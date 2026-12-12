@@ -40,10 +40,11 @@ pub fn eval(
             let Value::String(path) = &args[0] else {
                 return Err(expected_type("str", &args[0], span));
             };
-            Ok(Some(result_from_config(read_yaml_file(
-                &resolve_path(base_dir, path),
-                span,
-            ))))
+            let path = resolve_path(base_dir, path);
+            let result = read_limited(&path, span)
+                .and_then(|text| parse_yaml(&text, span))
+                .map_err(|err| error_value("config", "read_failed", &err.message));
+            Ok(Some(result_from_config(result)))
         }
         _ => Ok(None),
     }
@@ -57,12 +58,6 @@ fn read_env_file(path: &Path, explicit: bool, span: Span) -> KuResult<Value> {
         Ok(text) => parse_env(&text, span),
         Err(err) => Err(err),
     }
-}
-
-fn read_yaml_file(path: &Path, span: Span) -> Result<Value, Value> {
-    read_limited(path, span)
-        .and_then(|text| parse_yaml(&text, span))
-        .map_err(|err| error_value("config", "read_failed", &err.message))
 }
 
 fn read_limited(path: &Path, span: Span) -> KuResult<String> {

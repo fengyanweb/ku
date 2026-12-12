@@ -68,7 +68,7 @@ fn move_to_slot_63(function: &mut TaskFunction, from: SlotId) {
                         map(task);
                     }
                 }
-                TaskOp::ArrayMake { dst, elements } => {
+                TaskOp::ArrayMake { dst, elements } | TaskOp::RecordMake { dst, elements } => {
                     map(dst);
                     for element in elements {
                         map(element);
@@ -92,6 +92,8 @@ fn move_to_slot_63(function: &mut TaskFunction, from: SlotId) {
                 | TaskOp::StringClone { dst, src }
                 | TaskOp::PrimitiveString { dst, src }
                 | TaskOp::Move { dst, src }
+                | TaskOp::RecordField { dst, src, .. }
+                | TaskOp::EnumStringMove { dst, src, .. }
                 | TaskOp::WrapOk { dst, src }
                 | TaskOp::WrapError { dst, src }
                 | TaskOp::MakeError { dst, message: src }
@@ -114,11 +116,24 @@ fn move_to_slot_63(function: &mut TaskFunction, from: SlotId) {
                     map(left);
                     map(right);
                 }
+                TaskOp::StringContainsStep {
+                    dst,
+                    haystack,
+                    needle,
+                    offset,
+                    matched,
+                } => {
+                    map(dst);
+                    map(haystack);
+                    map(needle);
+                    map(offset);
+                    map(matched);
+                }
                 TaskOp::Read { slot }
                 | TaskOp::CheckForLimit { slot }
                 | TaskOp::Drop { slot }
                 | TaskOp::DropIfInit { slot } => map(slot),
-                TaskOp::Start { dst, arguments, .. } => {
+                TaskOp::Start { dst, arguments, .. } | TaskOp::SyncCall { dst, arguments, .. } => {
                     map(dst);
                     for argument in arguments {
                         map(argument);
@@ -136,6 +151,23 @@ fn move_to_slot_63(function: &mut TaskFunction, from: SlotId) {
                     }
                 }
                 TaskOp::Print { value, .. } => map(value),
+                TaskOp::Collection {
+                    dst, source, other, ..
+                } => {
+                    map(dst);
+                    for input in [source, other].into_iter().flatten() {
+                        map(input);
+                    }
+                }
+                TaskOp::HttpHeaderSet {
+                    response,
+                    key,
+                    value,
+                } => {
+                    map(response);
+                    map(key);
+                    map(value);
+                }
                 TaskOp::HttpMapGet {
                     dst, request, key, ..
                 } => {
@@ -253,6 +285,61 @@ fn move_to_slot_63(function: &mut TaskFunction, from: SlotId) {
             | TaskTerminator::ScopeDrain { .. }
             | TaskTerminator::Terminate => {}
         }
+    }
+}
+
+#[test]
+fn sparse_slot63_renumbers_owned_enum_and_string_search_operands() {
+    let source = r#"
+enum Message { Empty, Text(value: str) }
+async fn Inspect(text: str, needle: str): bool! {
+    message = Message.Text(text)
+    label = match message { Message.Empty => "" Message.Text(value) => value }
+    return ok(label.contains(needle))
+}
+async fn main(): null! { return ok(null) }
+"#;
+    let ast = Parser::new(Lexer::new(source).lex().unwrap())
+        .parse_program()
+        .unwrap();
+    Checker::new().check(&ast).unwrap();
+    let mut native = task_lower::lower_program(&ast).unwrap();
+    let mut operations = native.tasks.functions[0]
+        .states
+        .iter()
+        .flat_map(|state| &state.operations);
+    let enum_slots = operations
+        .clone()
+        .find_map(|operation| {
+            if let TaskOp::EnumStringMove { dst, src, .. } = operation {
+                Some([*dst, *src])
+            } else {
+                None
+            }
+        })
+        .expect("owned enum transfer");
+    let search_slots = operations
+        .find_map(|operation| {
+            if let TaskOp::StringContainsStep {
+                dst,
+                haystack,
+                needle,
+                offset,
+                matched,
+            } = operation
+            {
+                Some([*dst, *haystack, *needle, *offset, *matched])
+            } else {
+                None
+            }
+        })
+        .expect("resumable string search");
+    let original = native.tasks.functions[0].clone();
+    for slot in enum_slots.into_iter().chain(search_slots) {
+        native.tasks.functions[0] = original.clone();
+        move_to_slot_63(&mut native.tasks.functions[0], slot);
+        c::generate_native_task_c_source(&native, &Default::default())
+            .unwrap_or_else(|error| panic!("slot {slot:?} remapped to 63: {error}"));
     }
 }
 

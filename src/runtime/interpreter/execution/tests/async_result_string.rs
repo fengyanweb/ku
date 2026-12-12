@@ -3088,14 +3088,14 @@ fn claimed_async_primitive_roles_unknown_actuals_and_queued_running_produced_ret
     let (proof, _, result) =
         err_source_receipt(source, vec![text, unknown], vec![buffer], Plan::normal(1));
     assert_primitive_source(&result.unwrap(), &proof, ScalarLeaf::Null, 1);
-    let complete_null = format!("{source}\nfn RequireNull(value): null! {{ if (value == null) {{ return ok(null) }}\nreturn err(\"Unknown primitive changed\") }}\nasync fn main(): null! {{ items = []\nunknown = array.first(items)\nactual = (await Entry(\"text\", unknown))?\nRequireNull(actual)?\nreturn ok(null) }}");
+    let complete_null = format!("{source}\nfn RequireNull(value): null! {{ if (value == null) {{ return ok(null) }}\nreturn err(\"Unknown primitive changed\") }}\nfn Erase(value) {{ return value }}\nasync fn main(): null! {{ items = []\nunknown = Erase(array.first(items))\nactual = (await Entry(\"text\", unknown))?\nRequireNull(actual)?\nreturn ok(null) }}");
     let program = Parser::new(Lexer::new(&complete_null).tokenize().unwrap())
         .parse_program()
         .unwrap();
     crate::checker::Checker::new().check(&program).unwrap();
     crate::cli::run_source("async-primitive-unknown-null.ku", &complete_null).unwrap();
     for syntax in ["[1, 2]", "{answer: 7}"] {
-        let complete = format!("{source}\nasync fn main(): null! {{ items = []\nitems = array.push(items, {syntax})\nunknown = array.first(items)\nresult = await Entry(\"text\", unknown)\nreturn ok(null) }}");
+        let complete = format!("{source}\nfn Erase(value) {{ return value }}\nasync fn main(): null! {{ items = []\nitems = array.push(items, {syntax})\nunknown = Erase(array.first(items))\nresult = await Entry(\"text\", unknown)\nreturn ok(null) }}");
         let program = Parser::new(Lexer::new(&complete).tokenize().unwrap())
             .parse_program()
             .unwrap();
@@ -3524,7 +3524,7 @@ fn claimed_async_scalar_local_unknown_null_and_whole_tree_fallback_keep_original
     );
     assert_eq!(proof.locals.as_ref().unwrap().distinct_clones, 4);
     assert_eq!(proof.locals.as_ref().unwrap().last_candidate, Some(actual));
-    let complete = format!("{source}\nfn RequireNull(value): null! {{ if (value == null) {{ return ok(null) }}\nreturn err(\"Unknown local changed\") }}\nasync fn main(): null! {{ items = []\nunknown = array.first(items)\nactual = (await Entry(\"text\", unknown))?\nRequireNull(actual)?\nreturn ok(null) }}");
+    let complete = format!("{source}\nfn RequireNull(value): null! {{ if (value == null) {{ return ok(null) }}\nreturn err(\"Unknown local changed\") }}\nfn Erase(value) {{ return value }}\nasync fn main(): null! {{ items = []\nunknown = Erase(array.first(items))\nactual = (await Entry(\"text\", unknown))?\nRequireNull(actual)?\nreturn ok(null) }}");
     let program = Parser::new(Lexer::new(&complete).tokenize().unwrap())
         .parse_program()
         .unwrap();
@@ -3615,7 +3615,7 @@ fn claimed_async_scalar_local_unknown_null_and_whole_tree_fallback_keep_original
         );
         drop(inner);
         close(&runtime);
-        let complete = format!("{source}\nasync fn main(): null! {{ items = []\nitems = array.push(items, {syntax})\nunknown = array.first(items)\nactual = await Entry(\"text\", unknown)\nreturn ok(null) }}");
+        let complete = format!("{source}\nfn Erase(value) {{ return value }}\nasync fn main(): null! {{ items = []\nitems = array.push(items, {syntax})\nunknown = Erase(array.first(items))\nactual = await Entry(\"text\", unknown)\nreturn ok(null) }}");
         let program = Parser::new(Lexer::new(&complete).tokenize().unwrap())
             .parse_program()
             .unwrap();
