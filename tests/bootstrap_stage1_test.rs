@@ -442,7 +442,12 @@ fn ku_string_expression(text: &str) -> String {
     balanced(&chunks)
 }
 
-fn differential_driver(cases: &[(String, String)]) -> String {
+// Bound the *encoded* driver and the oracle independently. Keep the existing
+// interpreter deadline on slower hosts and leave room for CRLF expansion.
+fn next_differential_batch(cases: &[(String, String)]) -> (usize, String, String) {
+    const MAX_DRIVER_BYTES: usize = 1_000_000;
+    const BATCH_OUTPUT_BYTES: usize = 1024 * 1024;
+    const END: &str = "    return ok(null)\n}\n";
     let mut driver = String::from(
         r#"import { Scan, Canonical, EscapeCanonical } from "./lexer.ku"
 
@@ -460,15 +465,31 @@ fn RunCase(label: str, source: str): null! {
 fn main(): null! {
 "#,
     );
-    for (label, source) in cases {
-        driver.push_str(&format!(
+    let mut expected = String::new();
+    let mut count = 0;
+    for case in cases {
+        let (label, source) = case;
+        let call = format!(
             "    RunCase({}, {})?\n",
             quote_ku(label),
             ku_string_expression(source)
-        ));
+        );
+        let output = oracle(std::slice::from_ref(case));
+        if driver.len() + call.len() + END.len() > MAX_DRIVER_BYTES
+            || expected.len() + output.len() > BATCH_OUTPUT_BYTES
+        {
+            assert!(
+                count > 0,
+                "individual case {label} exceeds the batch budget"
+            );
+            break;
+        }
+        driver.push_str(&call);
+        expected.push_str(&output);
+        count += 1;
     }
-    driver.push_str("    return ok(null)\n}\n");
-    driver
+    driver.push_str(END);
+    (count, driver, expected)
 }
 
 fn boundary_expected() -> String {
@@ -789,12 +810,6 @@ fn bootstrap_stage1_ku_lexer_is_canonical_and_source_free() {
     }
 
     let cases = differential_cases();
-    let expected = oracle(&cases);
-    fs::write(
-        source_dir.join("differential.ku"),
-        differential_driver(&cases),
-    )
-    .expect("write generated differential driver");
     fs::write(source_dir.join("boundary.ku"), boundary_driver())
         .expect("write generated bootstrap boundary driver");
     let expected_boundaries = boundary_expected();
@@ -821,25 +836,6 @@ fn bootstrap_stage1_ku_lexer_is_canonical_and_source_free() {
         &oracle(&demo_cases()),
     );
 
-    let started = Instant::now();
-    let interpreted = run_with_timeout(
-        Command::new(&ku)
-            .current_dir(&source_dir)
-            .args(["run", "differential.ku"]),
-        Duration::from_secs(60),
-    );
-    let interpreter_elapsed = started.elapsed();
-    assert_success("differential interpreter", &interpreted);
-    assert_canonical_output(
-        "Ku lexer versus Rust kinds/payloads/spans/diagnostics",
-        &normalized_stdout(&interpreted),
-        &expected,
-    );
-    eprintln!(
-        "bootstrap differential interpreter: {} cases in {interpreter_elapsed:?}",
-        cases.len()
-    );
-
     // These are full scans, not just direct guard calls: 32768 whitespace
     // scalars, decoded strings and 4095 tokens plus EOF (also canonicalized).
     let boundaries = run_with_timeout(
@@ -855,10 +851,120 @@ fn bootstrap_stage1_ku_lexer_is_canonical_and_source_free() {
         &expected_boundaries,
     );
 
+    let relocated_dir = tree.0.join("relocated");
+    fs::create_dir_all(&relocated_dir).expect("create relocated binary directory");
+    let mut batches = Vec::new();
+    let mut remaining = cases.as_slice();
+    while !remaining.is_empty() {
+        let (count, driver, expected) = next_differential_batch(remaining);
+        fs::write(source_dir.join("differential.ku"), driver)
+            .expect("write generated differential driver");
+        let relocated =
+            relocated_dir.join(executable_name(&format!("stage1-lexer-{}", batches.len())));
+        let built = check_batch(&ku, &tree.0, &source_dir, &relocated, count, &expected);
+        batches.push((relocated, count, expected, built));
+        remaining = &remaining[count..];
+    }
+    if batches.iter().all(|batch| !batch.3) {
+        eprintln!("skip native executable gate: no C compiler available");
+        return;
+    }
+    assert!(
+        batches.iter().all(|batch| batch.3),
+        "C compiler availability changed across batches"
+    );
+
+    let boundary_built_name = executable_name("stage1-boundary-built");
+    let boundary_build = run_with_timeout(
+        Command::new(&ku).current_dir(&tree.0).args([
+            "build",
+            "--native",
+            "src/boundary.ku",
+            "-o",
+            &boundary_built_name,
+        ]),
+        Duration::from_secs(90),
+    );
+    assert_success("native boundary executable build", &boundary_build);
+
+    let relocated_boundary = relocated_dir.join(executable_name("stage1-boundaries"));
+    fs::copy(tree.0.join(&boundary_built_name), &relocated_boundary)
+        .expect("copy native boundary executable");
+    fs::remove_dir_all(&source_dir).expect("remove copied Ku sources before native run");
+    assert!(!source_dir.exists(), "copied source directory must be gone");
+    assert!(
+        fs::read_dir(&relocated_dir)
+            .expect("read relocated binary directory")
+            .all(|entry| entry
+                .expect("read relocated binary entry")
+                .path()
+                .extension()
+                .is_none_or(|extension| extension != "ku")),
+        "relocated binary directory must not contain Ku source files"
+    );
+
+    let native_boundaries = run_with_timeout(
+        Command::new(&relocated_boundary).current_dir(&relocated_dir),
+        Duration::from_secs(20),
+    );
+    assert_success("relocated native boundary executable", &native_boundaries);
+    assert_canonical_output(
+        "native resource boundaries",
+        &normalized_stdout(&native_boundaries),
+        &expected_boundaries,
+    );
+
+    for (relocated, count, expected, _) in batches {
+        let started = Instant::now();
+        let native = run_with_timeout(
+            Command::new(&relocated).current_dir(&relocated_dir),
+            Duration::from_secs(20),
+        );
+        let native_elapsed = started.elapsed();
+        assert_success("relocated native lexer executable", &native);
+        assert_canonical_output(
+            "source-free native versus Rust kinds/payloads/spans/diagnostics",
+            &normalized_stdout(&native),
+            &expected,
+        );
+        eprintln!(
+            "bootstrap source-free native differential: {} cases in {native_elapsed:?}",
+            count
+        );
+    }
+}
+
+fn check_batch(
+    ku: &Path,
+    root: &Path,
+    source_dir: &Path,
+    relocated: &Path,
+    count: usize,
+    expected: &str,
+) -> bool {
+    let started = Instant::now();
+    let interpreted = run_with_timeout(
+        Command::new(ku)
+            .current_dir(source_dir)
+            .args(["run", "differential.ku"]),
+        Duration::from_secs(60),
+    );
+    let interpreter_elapsed = started.elapsed();
+    assert_success("differential interpreter", &interpreted);
+    assert_canonical_output(
+        "Ku lexer versus Rust kinds/payloads/spans/diagnostics",
+        &normalized_stdout(&interpreted),
+        expected,
+    );
+    eprintln!(
+        "bootstrap differential interpreter: {} cases in {interpreter_elapsed:?}",
+        count
+    );
+
     // C emission remains a hard gate even on a host without a C compiler.
     let emit = run_with_timeout(
-        Command::new(&ku)
-            .current_dir(&source_dir)
+        Command::new(ku)
+            .current_dir(source_dir)
             .args(["build", "--native", "differential.ku"]),
         Duration::from_secs(30),
     );
@@ -900,7 +1006,7 @@ fn bootstrap_stage1_ku_lexer_is_canonical_and_source_free() {
 
     let built_name = executable_name("stage1-built");
     let build = run_with_timeout(
-        Command::new(&ku).current_dir(&tree.0).args([
+        Command::new(ku).current_dir(root).args([
             "build",
             "--native",
             "src/differential.ku",
@@ -912,70 +1018,11 @@ fn bootstrap_stage1_ku_lexer_is_canonical_and_source_free() {
     if !build.status.success() {
         let diagnostic = combined(&build);
         if diagnostic.contains("C compiler not found") {
-            eprintln!("skip native executable gate: no C compiler available");
-            return;
+            return false;
         }
         panic!("native executable build failed:\n{diagnostic}");
     }
 
-    let boundary_built_name = executable_name("stage1-boundary-built");
-    let boundary_build = run_with_timeout(
-        Command::new(&ku).current_dir(&tree.0).args([
-            "build",
-            "--native",
-            "src/boundary.ku",
-            "-o",
-            &boundary_built_name,
-        ]),
-        Duration::from_secs(90),
-    );
-    assert_success("native boundary executable build", &boundary_build);
-
-    let relocated_dir = tree.0.join("relocated");
-    fs::create_dir_all(&relocated_dir).expect("create relocated binary directory");
-    let relocated = relocated_dir.join(executable_name("stage1-lexer"));
-    let relocated_boundary = relocated_dir.join(executable_name("stage1-boundaries"));
-    fs::copy(tree.0.join(&built_name), &relocated).expect("copy native executable");
-    fs::copy(tree.0.join(&boundary_built_name), &relocated_boundary)
-        .expect("copy native boundary executable");
-    fs::remove_dir_all(&source_dir).expect("remove copied Ku sources before native run");
-    assert!(!source_dir.exists(), "copied source directory must be gone");
-    assert!(
-        fs::read_dir(&relocated_dir)
-            .expect("read relocated binary directory")
-            .all(|entry| entry
-                .expect("read relocated binary entry")
-                .path()
-                .extension()
-                .is_none_or(|extension| extension != "ku")),
-        "relocated binary directory must not contain Ku source files"
-    );
-
-    let native_boundaries = run_with_timeout(
-        Command::new(&relocated_boundary).current_dir(&relocated_dir),
-        Duration::from_secs(20),
-    );
-    assert_success("relocated native boundary executable", &native_boundaries);
-    assert_canonical_output(
-        "native resource boundaries",
-        &normalized_stdout(&native_boundaries),
-        &expected_boundaries,
-    );
-
-    let started = Instant::now();
-    let native = run_with_timeout(
-        Command::new(&relocated).current_dir(&relocated_dir),
-        Duration::from_secs(20),
-    );
-    let native_elapsed = started.elapsed();
-    assert_success("relocated native lexer executable", &native);
-    assert_canonical_output(
-        "source-free native versus Rust kinds/payloads/spans/diagnostics",
-        &normalized_stdout(&native),
-        &expected,
-    );
-    eprintln!(
-        "bootstrap source-free native differential: {} cases in {native_elapsed:?}",
-        cases.len()
-    );
+    fs::copy(root.join(&built_name), relocated).expect("copy native executable");
+    true
 }

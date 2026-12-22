@@ -254,6 +254,7 @@ fn copy_bootstrap_sources(directory: &std::path::Path) {
             "stage3",
             &[
                 "body_support.ku",
+                "diagnostics.ku",
                 "support.ku",
                 "signature.ku",
                 "imports.ku",

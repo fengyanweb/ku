@@ -3010,6 +3010,7 @@ fn ExpectEnumWindowError(tokens: [Token], expected_detail: str): null! {
     }
     for name in [
         "body_support.ku",
+        "diagnostics.ku",
         "enums.ku",
         "functions.ku",
         "imports.ku",
@@ -3039,7 +3040,7 @@ fn ExpectEnumWindowError(tokens: [Token], expected_detail: str): null! {
         ("grammar.ku", "MainGrammar"),
         ("source-budgets.ku", "MainSourceBudgets"),
         ("boundaries.ku", "MainBoundaries"),
-        ("diagnostics.ku", "MainDiagnostics"),
+        ("diagnostics-suite.ku", "MainDiagnostics"),
     ] {
         let batch = stage3.join(file);
         fs::write(&batch, format!("import {{ {function} }} from \"./suite.ku\"\nfn main(): null! {{ {function}()? return ok(null) }}\n")).expect("write bounded semantic batch");
