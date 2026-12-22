@@ -1,0 +1,45 @@
+---
+title: Install and download
+description: 'Choose an archive for your platform, verify the download and build a program with its matching SDK.'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
+sources: ['Cargo.toml', 'docs/v0.0.22.md', 'docs/cli-runtime-bundle.md']
+---
+
+import Downloads from '../../../../components/Downloads.astro';
+import { project } from '../../../../data/site';
+
+<Downloads lang="en" />
+
+## Platform requirements
+
+- **Windows** supports x64 systems. The default package uses the Universal CRT and `VCRUNTIME140.dll`. If the latter is missing, install the [Visual C++ v14 x64 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist#latest-supported-redistributable-version). Native builds require the C++ tools in Visual Studio Build Tools and the Windows SDK.
+- **macOS** supports Apple M-series chips. The package is not notarized by Apple. macOS may show a security prompt on first use.
+- **Linux** supports x64 GNU/Linux. Use tar with XZ support to extract the archive. Building a JavaScript adapter requires glibc 2.34 or later and Node.js 20+ for the same architecture.
+
+## Extract the CLI and SDK
+
+Extract the entire archive into a new directory, keeping the SDK in place. Use `tar -xf filename.tar.xz` on macOS and Linux or **Extract All** in Windows Explorer. In the directory containing `ku` or `ku.exe`, check the version.
+
+- Windows PowerShell — run `.\ku.exe -v`.
+- macOS and Linux — run `./ku -v`.
+
+You should see <code>ku {project.releasedVersion}</code>. Add this directory to your user `PATH` to use `ku` from other projects.
+
+## Build and run
+
+Create `hello.ku` using the [quick start](/en/docs/getting-started/), then run these commands in its directory.
+
+```sh
+ku run hello.ku
+ku build --release hello.ku -o hello
+ku build --release --backend runner hello.ku -o hello-runner
+```
+
+The default backend compiles via C and needs a target C compiler and linker. On Windows use `-o hello.exe` and `-o hello-runner.exe`. The explicit Runner build requires Rust 1.99.1 matching the installed SDK. Use `ku doctor --backend runner --json` to check this installation. Running Ku source directly requires no Rust compiler. Programs using PostgreSQL need compatible libpq and its dependencies.
+
+## Editor and existing projects
+
+Install the [VS Code extension](/en/docs/tools/vscode/) separately. Set `ku.executablePath` to this CLI to pin the extension to this installation. Rebuild your projects with the new SDK. When distributing an application that uses [foreign libraries](/en/docs/guide/foreign-libraries/), copy its adjacent `ku-runtime.d` alongside the executable.
+
+Keep the [0.0.21 installation](/en/v0.0.21/docs/install/) in a separate directory. To switch back, select its CLI path and rebuild using its SDK.

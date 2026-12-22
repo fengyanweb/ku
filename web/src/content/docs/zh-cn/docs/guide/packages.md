@@ -1,8 +1,8 @@
 ---
 title: '包与模块'
 description: '组织源码、导入标准库与管理依赖。'
-kuVersion: '0.0.20'
-verifiedAt: '2026-10-23'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources: ['docs/package.md', 'src/package.rs']
 sidebar:
   order: 3
@@ -10,9 +10,9 @@ sidebar:
 
 标准库随 Ku 分发；自己的模块和第三方包通过 import 使用。当前没有官方托管的公共包目录，仓库内的 registry 是可自行部署的参考服务。
 
-## 源码构建版的安装命令
+## 安装依赖
 
-主线源码构建版使用 `ku i`（等同 `ku package install`），支持签名 registry、项目相对路径、HTTPS Git 及已声明的跨语言包。生产依赖用 `ku i --locked --prod` 还原，离线还原用 `ku i --offline`。0.0.20 稳定安装包未内置此命令。见[源码安装与公开 Git 示例](https://github.com/fengyanweb/ku/blob/main/docs/package.md)。
+使用 `ku i ./vendor/my_lib` 添加项目本地依赖。使用 `ku i --locked --prod` 按锁文件还原生产依赖，`ku i --offline` 从已校验的本地文件还原。外部库适配器见[外库接入指南](/zh-cn/docs/guide/foreign-libraries/)。
 
 ## 项目结构
 
@@ -68,4 +68,4 @@ fn main() {
 
 registry 依赖需要明确的 HTTPS 地址与固定的 Ed25519 公钥。`ku package resolve` 更新求解与 lock；`--locked` 按已有 lock 解析，`--offline` 只使用本地缓存。`ku package pack` 生成包，`publish` / `yank` 会向配置的 registry 写入，需要相应凭据。
 
-完整字段、版本范围与自托管接入见仓库[Package 参考](https://github.com/fengyanweb/ku/blob/v0.0.20/docs/package.md)。
+完整字段、版本范围与自托管接入见仓库[Package 参考](https://github.com/fengyanweb/ku/blob/v0.0.22/docs/package.md)。

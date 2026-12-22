@@ -23,14 +23,10 @@
   "project": "Despre proiect și licență",
   "support": "Matrice de suport",
   "reportIssue": "Raportează o problemă",
-  "experimental": "Experimental. Nu pentru producție.",
-  "sourceAvailable": "Sursa poate fi consultată",
   "development": "Versiune",
   "heroTitle": ["Scrie-ți", "ideile în", "Ku."],
   "heroDescription": "Ku este un limbaj de programare cu proprietate explicită și gestionarea erorilor. Începe cu interpretorul sau compilează programele suportate în executabile native prin backendul C.",
-  "start": "Începe să scrii Ku",
   "explore": "Explorează limbajul",
-  "heroNote": "Ku este un limbaj experimental. Consultă căile de execuție acceptate și problemele cunoscute.",
   "interpreter": "Interpretor",
   "viewSource": "Vezi sursa",
   "principle": "Fă vizibile resursele și erorile.",
@@ -39,21 +35,15 @@
   "features": [
     [
       "Cod clar. Erori explicite.",
-      "Declară variabile la prima atribuire, organizează programul prin funcții și date structurate și gestionează eșecurile cu Result și ?.",
-      "Ghidul limbajului",
-      "docs/install"
+      "Declară variabile la prima atribuire, organizează programul prin funcții și date structurate și gestionează eșecurile cu Result și ?."
     ],
     [
       "Fă proprietatea vizibilă.",
-      "Valorile Owned sunt mutate implicit și eliberate determinist la ieșirea din domeniul proprietar. Clonează cu .clone(); împrumutul sincron doar pentru citire depinde de semnătura parametrului.",
-      "Proprietate și împrumut",
-      "docs/guide/language"
+      "Valorile Owned sunt mutate implicit și eliberate determinist la ieșirea din domeniul proprietar. Clonează cu .clone(); împrumutul sincron doar pentru citire depinde de semnătura parametrului."
     ],
     [
       "Alege calea de execuție.",
-      "Rulează prin interpretor, construiește un runner sau compilează programele suportate prin C. Vezi submulțimile și instrumentele în tabelul de suport.",
-      "Explorează instrumentele",
-      "docs/support"
+      "Rulează prin interpretor, construiește un runner sau compilează programele suportate prin C. Vezi submulțimile și instrumentele în tabelul de suport."
     ]
   ],
   "practiceTitle": ["Date familiare.", "Erori explicite."],
@@ -90,7 +80,6 @@
   ],
   "projectTitle": "Începe cu primul program.",
   "projectDescription": "Consultați ghidul limbajului, biblioteca standard și exemplele sau raportați o problemă pe GitHub.",
-  "github": "Explorează pe GitHub",
   "license": "Licență Apache-2.0. Consultați LICENSE și NOTICE.",
   "verified": "Verificat",
   "limitations": "Suport și limite",

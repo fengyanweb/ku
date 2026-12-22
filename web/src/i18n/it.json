@@ -23,14 +23,10 @@
   "project": "Progetto e licenza",
   "support": "Matrice di supporto",
   "reportIssue": "Segnala un problema",
-  "experimental": "Sperimentale. Non per la produzione.",
-  "sourceAvailable": "Sorgenti consultabili",
   "development": "Versione",
   "heroTitle": ["Scrivi", "le tue idee in", "Ku."],
   "heroDescription": "Ku è un linguaggio di programmazione con proprietà esplicita e gestione degli errori. Parti dall’interprete oppure compila i programmi supportati in eseguibili nativi tramite il backend C.",
-  "start": "Inizia a scrivere Ku",
   "explore": "Esplora il linguaggio",
-  "heroNote": "Ku è un linguaggio sperimentale. Consulta i percorsi di esecuzione supportati e i problemi noti.",
   "interpreter": "Interprete",
   "viewSource": "Vedi il sorgente",
   "principle": "Rendi visibili risorse ed errori.",
@@ -39,21 +35,15 @@
   "features": [
     [
       "Codice chiaro. Errori espliciti.",
-      "Dichiara variabili alla prima assegnazione, organizza il programma con funzioni e dati strutturati e gestisci gli errori con Result e ?.",
-      "Guida al linguaggio",
-      "docs/install"
+      "Dichiara variabili alla prima assegnazione, organizza il programma con funzioni e dati strutturati e gestisci gli errori con Result e ?."
     ],
     [
       "Rendi visibile la proprietà.",
-      "I valori Owned vengono spostati per impostazione predefinita e rilasciati deterministicamente alla fine del loro ambito proprietario. Clona con .clone(); il prestito sincrono in sola lettura dipende dalla firma del parametro.",
-      "Proprietà e prestiti",
-      "docs/guide/language"
+      "I valori Owned vengono spostati per impostazione predefinita e rilasciati deterministicamente alla fine del loro ambito proprietario. Clona con .clone(); il prestito sincrono in sola lettura dipende dalla firma del parametro."
     ],
     [
       "Scegli il percorso di esecuzione.",
-      "Esegui con l’interprete, crea un runner o compila i programmi supportati tramite C. Consulta sottoinsiemi e strumenti nella tabella di supporto.",
-      "Esplora gli strumenti",
-      "docs/support"
+      "Esegui con l’interprete, crea un runner o compila i programmi supportati tramite C. Consulta sottoinsiemi e strumenti nella tabella di supporto."
     ]
   ],
   "practiceTitle": ["Dati familiari.", "Errori espliciti."],
@@ -86,7 +76,6 @@
   ],
   "projectTitle": "Parti dal primo programma.",
   "projectDescription": "Consulta la guida del linguaggio, la libreria standard e gli esempi, oppure segnala un problema su GitHub.",
-  "github": "Esplora su GitHub",
   "license": "Licenza Apache-2.0. Consulta LICENSE e NOTICE.",
   "verified": "Verificato",
   "limitations": "Supporto e limiti",

@@ -23,14 +23,10 @@
   "project": "Projet et licence",
   "support": "Matrice de prise en charge",
   "reportIssue": "Signaler un problème",
-  "experimental": "Expérimental. Pas pour la production.",
-  "sourceAvailable": "Sources consultables",
   "development": "Version",
   "heroTitle": ["Exprimez", "vos idées en", "Ku."],
   "heroDescription": "Ku est un langage de programmation à propriété explicite et gestion claire des erreurs. Commencez avec l’interpréteur ou compilez les programmes pris en charge en exécutables natifs via le backend C.",
-  "start": "Commencer à écrire en Ku",
   "explore": "Explorer le langage",
-  "heroNote": "Ku est un langage expérimental. Consultez les modes d’exécution pris en charge et les problèmes connus.",
   "interpreter": "Interpréteur",
   "viewSource": "Voir les sources",
   "principle": "Rendre visibles les ressources et les chemins d’erreur.",
@@ -39,21 +35,15 @@
   "features": [
     [
       "Code clair. Erreurs explicites.",
-      "Déclarez les variables à la première affectation, organisez le programme avec des fonctions et des données structurées et traitez les échecs avec Result et ?.",
-      "Guide du langage",
-      "docs/install"
+      "Déclarez les variables à la première affectation, organisez le programme avec des fonctions et des données structurées et traitez les échecs avec Result et ?."
     ],
     [
       "Rendre la propriété visible.",
-      "Les valeurs Owned sont déplacées par défaut et libérées de façon déterministe à la sortie de leur portée propriétaire. Clonez avec .clone() ; l’emprunt synchrone en lecture seule dépend de la signature du paramètre.",
-      "Propriété et emprunts",
-      "docs/guide/language"
+      "Les valeurs Owned sont déplacées par défaut et libérées de façon déterministe à la sortie de leur portée propriétaire. Clonez avec .clone() ; l’emprunt synchrone en lecture seule dépend de la signature du paramètre."
     ],
     [
       "Choisir son chemin d’exécution.",
-      "Exécutez avec l’interpréteur, construisez un runner ou compilez les programmes pris en charge via C. Consultez les sous-ensembles et outils requis dans le tableau de prise en charge.",
-      "Explorer les outils",
-      "docs/support"
+      "Exécutez avec l’interpréteur, construisez un runner ou compilez les programmes pris en charge via C. Consultez les sous-ensembles et outils requis dans le tableau de prise en charge."
     ]
   ],
   "practiceTitle": ["Données familières.", "Erreurs explicites."],
@@ -90,7 +80,6 @@
   ],
   "projectTitle": "Commencez par votre premier programme.",
   "projectDescription": "Consultez le guide du langage, la bibliothèque standard et les exemples, ou signalez un problème sur GitHub.",
-  "github": "Explorer sur GitHub",
   "license": "Sous licence Apache-2.0. Voir LICENSE et NOTICE.",
   "verified": "Vérifié",
   "limitations": "Prise en charge et limites",

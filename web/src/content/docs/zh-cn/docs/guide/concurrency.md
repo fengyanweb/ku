@@ -1,8 +1,8 @@
 ---
 title: 'Task 与异步调用'
 description: '启动任务、await、错误与生命周期。'
-kuVersion: '0.0.20'
-verifiedAt: '2026-10-28'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources: ['docs/concurrency.md', 'docs/semantics.md']
 sidebar:
   order: 1
@@ -28,7 +28,9 @@ async fn main(): null! {
 }
 ```
 
-预期依次输出 `40` 和 `42`。这个程序也属于 0.0.20 的受限 native Task 子集，可用 `ku build --backend c tasks.ku -o tasks` 构建；Windows 输出名使用 `tasks.exe`。它不是任意标准库都可异步调用的例子。
+预期依次输出 `40` 和 `42`。这个程序也属于 0.0.22 的受限 native Task 子集，可用 `ku build --backend c tasks.ku -o tasks` 构建；Windows 输出名使用 `tasks.exe`。它不是任意标准库都可异步调用的例子。
+
+[异步字符串与浮点返回值示例](/zh-cn/docs/local-tools/)
 
 ## 数据如何转移
 
@@ -36,17 +38,17 @@ Owned 参数传入异步函数时转移所有权，需要保留来源时显式 c
 
 ## 哪些操作可以等待
 
-下表对应 **0.0.20**。默认 runner 使用解释器路径，native Task 是独立的有界 typed 子集。
+下表对应 **0.0.22**。Runner（`--backend runner`） 使用解释器路径，native Task 是独立的有界 typed 子集。
 
-| 操作                       | 解释器 / 默认 runner                    | 受限 native Task                                                                    |
-| -------------------------- | --------------------------------------- | ----------------------------------------------------------------------------------- |
-| async 调用与 await         | 支持一次性 Task                         | 已列出的 primitive、字符串、平面数组、单层 Result 和函数值组合                      |
-| 整数毫秒 `time.sleep(ms)?` | 通过 blocking worker 等待               | driver timer 等待；不占文件后台 worker                                              |
-| 文件与目录                 | 对应解释器操作；不承诺全部操作都可挂起  | `read/try_read/write/try_write/exists/read_dir` 使用固定后台池                      |
-| TCP / TLS client           | 不提供对应 native client                | 局部 `net.client/read/write/close` 使用固定后台池；TLS 需要匹配 pack                |
-| HTTP                       | 独立 HTTP I/O 线程，Ku handler 串行执行 | 支持受限请求/响应类型的具名 async HTTP handler；不提供通用 Task HTTP 客户端         |
-| 数据库                     | 不支持连库                              | 支持具名 async HTTP handler 内的特定 PG query 挂起；不提供通用 Redis/MySQL 异步接口 |
-| JSON / 动态值              | 通用 JSON 编码与解码                    | 仅支持编码含标量值的对象字面量；不支持通用 JSON 解码、任意动态堆组合或 Task 容器    |
+| 操作                       | 解释器 / Runner（`--backend runner`）   | 受限 native Task                                                                 |
+| -------------------------- | --------------------------------------- | -------------------------------------------------------------------------------- |
+| async 调用与 await         | 支持一次性 Task                         | 支持浮点结果、字符串、嵌套数组、Result 和部分映射回调                            |
+| 整数毫秒 `time.sleep(ms)?` | 通过 blocking worker 等待               | driver timer 等待；不占文件后台 worker                                           |
+| 文件与目录                 | 对应解释器操作；不承诺全部操作都可挂起  | `read/try_read/write/try_write/exists/read_dir` 使用固定后台池                   |
+| TCP / TLS client           | 不提供对应 native client                | 局部 `net.client/read/write/close` 使用固定后台池；TLS 需要匹配 pack             |
+| HTTP                       | 独立 HTTP I/O 线程，Ku handler 串行执行 | 支持受限请求/响应类型的具名 async HTTP handler；不提供通用 Task HTTP 客户端      |
+| 数据库                     | 支持配套 libpq 的 PG 操作               | 支持指定的 PG 异步查询与具名 async HTTP handler；不提供通用 Redis/MySQL 异步接口 |
+| JSON / 动态值              | 通用 JSON 编码与解码                    | 可解码局部值、按字符串键读取、跨等待保存和重新编码                               |
 
 文件、TCP 和 TLS 已进入系统调用或外部库的操作不能被强杀。后台池在操作实际完成并清理迟到结果后才归还资源。native Task 的连接和 bytes 只能由当前帧局部拥有，不能作为 Task 参数、返回值或容器元素。
 
@@ -60,4 +62,4 @@ Owned 参数传入异步函数时转移所有权，需要保留来源时显式 c
 
 取消和超时是控制终止，不是普通 Result，不能由 catch 作为业务错误捕获。取消清理期间不能新建 Task、await，或提交新的 timer、网络等待和 blocking job。已经开始的系统调用不能靠 Task 取消证明其副作用已撤销。
 
-`ku supervise` 管理整个程序 worker，与 Task 句柄不同，见[支持与进程限制](/zh-cn/docs/support/)。详细操作范围见 [并发说明](https://github.com/fengyanweb/ku/blob/v0.0.20/docs/concurrency.md)。
+`ku supervise` 管理整个程序 worker，与 Task 句柄不同，见[支持与进程限制](/zh-cn/docs/support/)。详细操作范围见 [并发说明](https://github.com/fengyanweb/ku/blob/v0.0.22/docs/concurrency.md)。

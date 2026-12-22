@@ -1,0 +1,46 @@
+---
+title: 安装与下载
+description: '选择与平台和工具链匹配的安装包，校验下载文件并使用随包 SDK 构建程序。'
+kuVersion: '0.0.21'
+verifiedAt: '2026-12-10'
+sources: ['Cargo.toml', 'docs/v0.0.21.md', 'docs/cli-runtime-bundle.md']
+slug: zh-cn/v0.0.21/docs/install
+---
+
+import Downloads from '../../../../../components/Downloads.astro';
+
+
+<Downloads archived021 lang="zh-cn" />
+
+## 平台运行条件
+
+- **Windows** 适用于 x64 系统。默认包使用 UCRT 和 `VCRUNTIME140.dll`，缺少后者时请安装 [Visual C++ v14 x64 运行库](https://learn.microsoft.com/zh-cn/cpp/windows/latest-supported-vc-redist#latest-supported-redistributable-version)。构建原生应用需安装 Visual Studio Build Tools 的 C++ 工具和 Windows SDK。
+- **macOS** 适用于 Apple M 系列芯片。
+- **Linux** 适用于 x64 GNU/Linux。CLI 需要 glibc 2.30 或更高版本，已在 Debian 11（glibc 2.31）验证。构建 JavaScript 适配器需要 glibc 2.34 或更高版本，以及同架构的 Node.js 20+。
+
+## 解压 CLI 和 SDK
+
+完整解压到新目录，保留 SDK 的相对位置。进入包含 `ku` 或 `ku.exe` 的目录，按系统检查版本。
+
+- Windows PowerShell 执行 `.\ku.exe -v`。
+- macOS 和 Linux 执行 `./ku -v`。
+
+看到 <code>ku 0.0.21</code> 后，将该目录加入用户 `PATH`，即可在其他项目中使用 `ku`。
+
+## 运行与构建
+
+按[快速开始](/zh-cn/v0.0.21/docs/getting-started/)创建 `hello.ku`，在文件所在目录执行以下命令。
+
+```sh
+ku run hello.ku
+ku build --release hello.ku -o hello
+ku build --release --backend runner hello.ku -o hello-runner
+```
+
+默认后端经过 C 生成原生程序，需要目标平台的 C 编译器与链接器。Windows 输出文件使用 `-o hello.exe` 和 `-o hello-runner.exe`。显式 Runner 构建要求 Rust 编译器与随包 SDK 匹配，可执行 `ku doctor --backend runner --json` 检查。直接运行普通 Ku 源码无需安装 Rust。使用 PostgreSQL 的程序需要兼容的 libpq 及其依赖。
+
+## 编辑器与旧项目
+
+[VS Code 扩展](/zh-cn/v0.0.21/docs/tools/vscode/) 需单独安装。通过 `ku.executablePath` 指向本次安装的 CLI。升级后使用新 SDK 重建项目，分发使用[外库](/zh-cn/v0.0.21/docs/guide/foreign-libraries/)的应用时，将旁边的 `ku-runtime.d` 和可执行文件一起搬移。
+
+将 [0.0.20](/zh-cn/v0.0.20/docs/install/) 保留在独立目录。需要回退时，重新选择旧 CLI 的路径并用其 SDK 重建项目。

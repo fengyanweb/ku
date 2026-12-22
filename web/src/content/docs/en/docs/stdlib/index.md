@@ -1,8 +1,8 @@
 ---
 title: 'Standard library'
 description: 'Find official Ku standard library modules and examples.'
-kuVersion: '0.0.20'
-verifiedAt: '2026-10-23'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources: ['src/stdlib/metadata.rs', 'src/stdlib/mod.rs', 'docs/syntax.md']
 sidebar:
   order: 0
@@ -12,12 +12,13 @@ The standard library ships with Ku. Import modules through `std`; no separate pa
 
 ## Data and collections
 
-| Module            | Purpose                                          |
-| ----------------- | ------------------------------------------------ |
-| [string](string/) | Unicode strings, search, slicing and replacement |
-| [array](array/)   | Array access, composition and mapping            |
-| [object](object/) | String-keyed objects, fields and defaults        |
-| [json](json/)     | JSON encoding, decoding and dynamic values       |
+| Module                                       | Purpose                                                                            |
+| -------------------------------------------- | ---------------------------------------------------------------------------------- |
+| [string](string/)                            | Unicode strings, search, slicing and replacement                                   |
+| [array](array/)                              | Array access, composition and mapping                                              |
+| [object](object/)                            | String-keyed objects, fields and defaults                                          |
+| [json](json/)                                | JSON encoding, decoding and dynamic values                                         |
+| [Math and statistics](/en/docs/local-tools/) | Built-in floating-point functions and a local package for averages and percentiles |
 
 ## Files, time and networking
 
@@ -44,7 +45,7 @@ import json from "std.json"
 import { http, time } from "std"
 ```
 
-Examples import their dependencies explicitly. Databases, `bytes` and `net` currently require native C. See each module and the [support matrix](/en/docs/support/) for backend availability.
+Examples import their dependencies explicitly. See each module and the [support matrix](/en/docs/support/) for backend availability.
 
 A return type `T!` denotes Result. After a call, `?` extracts success or propagates the error; inside `try`, that error can be handled by `catch`. Calls returning ordinary values such as `int` or `str` do not use `?`. See [error handling](/en/docs/guide/errors/#result-operators). An `&` parameter borrows read-only without consuming or implicitly copying its input. Allocating a new output string or array is separate from copying an input.
 

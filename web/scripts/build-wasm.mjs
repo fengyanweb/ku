@@ -40,7 +40,6 @@ const cargo = (args, options = {}) =>
     stdio: 'inherit',
     ...options,
   });
-const adapter = join(repository, 'crates/ku-web/release-adapter.patch');
 const headers = {
   Accept: 'application/vnd.github+json',
   'User-Agent': 'Ku-website-release-build',
@@ -48,8 +47,42 @@ const headers = {
 };
 const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
 if (token) headers.Authorization = `Bearer ${token}`;
+const metadataLimit = 2097152;
+let useGitHubCli = false;
+
+function githubViaCli(path) {
+  let data;
+  try {
+    data = execFileSync(
+      'gh',
+      [
+        'api',
+        '--hostname',
+        'github.com',
+        '-H',
+        `Accept: ${headers.Accept}`,
+        '-H',
+        `X-GitHub-Api-Version: ${headers['X-GitHub-Api-Version']}`,
+        `repos/${tools.repository}/${path}`,
+      ],
+      {
+        encoding: 'utf8',
+        maxBuffer: metadataLimit,
+        timeout: 30000,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, GH_PROMPT_DISABLED: '1' },
+      },
+    );
+  } catch {
+    throw new Error(
+      'GitHub anonymous API quota is exhausted and GitHub CLI verification failed. Sign in with gh auth login --hostname github.com or set GH_TOKEN.',
+    );
+  }
+  return JSON.parse(data);
+}
 
 async function github(path) {
+  if (useGitHubCli) return githubViaCli(path);
   const response = await fetch(
     `https://api.github.com/repos/${tools.repository}/${path}`,
     {
@@ -57,17 +90,44 @@ async function github(path) {
       signal: AbortSignal.timeout(30000),
     },
   );
-  if (!response.ok)
+  if (!response.ok) {
+    if (
+      !token &&
+      (response.status === 403 || response.status === 429) &&
+      response.headers.get('x-ratelimit-remaining') === '0'
+    ) {
+      await response.body?.cancel();
+      useGitHubCli = true;
+      console.error('GitHub anonymous API quota exhausted. Verifying with gh.');
+      return githubViaCli(path);
+    }
     throw new Error(
       `GitHub release verification failed: HTTP ${response.status}.`,
     );
+  }
   const data = await response.text();
-  if (Buffer.byteLength(data) > 2097152)
+  if (Buffer.byteLength(data) > metadataLimit)
     throw new Error('GitHub metadata exceeds the build limit.');
   return JSON.parse(data);
 }
 
 async function verifyRelease() {
+  const candidate = process.env.KU_WEB_CANDIDATE_COMMIT;
+  if (candidate !== undefined) {
+    if (
+      !/^[a-f0-9]{40}$/.test(candidate) ||
+      candidate !== versions.releaseCommit ||
+      versions.releaseTag !== `v${versions.current}`
+    )
+      throw new Error(
+        'Candidate commit or release tag differs from versions.json.',
+      );
+    const local = git(['rev-parse', '--verify', `${candidate}^{commit}`], {
+      encoding: 'utf8',
+    }).trim();
+    if (local !== candidate) throw new Error('Pinned source is unavailable.');
+    return { tag: versions.releaseTag, commit: local, publishedAt: null };
+  }
   // /releases/latest excludes prereleases. Ku's current experimental release
   // must be selected from actual published releases instead.
   const releases = await github('releases?per_page=100');
@@ -148,41 +208,6 @@ async function extractRelease(commit) {
   return version;
 }
 
-function overlayAdapter() {
-  if (!existsSync(adapter))
-    throw new Error('The reviewed browser adapter patch is missing.');
-  const patch = readFileSync(adapter);
-  if (!patch.length) throw new Error('The browser adapter patch is empty.');
-  execFileSync('git', ['apply', '--check', adapter], {
-    cwd: stage,
-    stdio: 'inherit',
-  });
-  execFileSync('git', ['apply', adapter], { cwd: stage, stdio: 'inherit' });
-  for (const path of ['src/browser', 'crates/ku-web']) {
-    const source = join(repository, path);
-    if (!existsSync(source))
-      throw new Error(`Browser adapter source missing: ${path}`);
-    cpSync(source, join(stage, path), {
-      recursive: true,
-      filter: (name) =>
-        !/(?:^|[/\\])(?:target|pkg|\.git)(?:[/\\]|$)/.test(name),
-    });
-  }
-  // The reviewed patch extends the release's existing build identity script.
-  // Never replace that script with the older browser-only root build.
-  const releaseBuild = join(stage, 'build.rs');
-  if (
-    !existsSync(releaseBuild) ||
-    !readFileSync(releaseBuild, 'utf8').includes(
-      'browser_import_support::generate(&root, &out)',
-    )
-  )
-    throw new Error(
-      'The reviewed browser adapter must extend the release build script while preserving its build identity.',
-    );
-  return sha256(patch);
-}
-
 function bindgenBinary(cache) {
   const bin = join(
     cache,
@@ -211,172 +236,151 @@ try {
     console.log(JSON.stringify(release, null, 2));
   } else {
     const version = await extractRelease(release.commit);
-    const overlaySha256 = overlayAdapter();
-    const releaseLock = join(repository, 'crates/ku-web/release-Cargo.lock');
-    if (process.argv.includes('--refresh-lock')) {
-      // Resolve against the original release lock. Cargo extends it for the
-      // browser target rather than replacing all native dependency versions.
-      cargo(
-        [
-          'metadata',
-          '--manifest-path',
-          join(stage, 'Cargo.toml'),
-          '--format-version',
-          '1',
-          '--filter-platform',
-          tools.target,
-        ],
-        {
-          stdio: ['ignore', 'ignore', 'inherit'],
-        },
-      );
-      cpSync(join(stage, 'Cargo.lock'), releaseLock);
-      console.log(`Updated reviewed browser dependency lock: ${releaseLock}`);
-      process.exitCode = 0;
-    } else {
-      if (!existsSync(releaseLock))
-        throw new Error(
-          'Missing browser release lock. Run npm run wasm -- --refresh-lock and review its dependency changes.',
-        );
-      cpSync(releaseLock, join(stage, 'Cargo.lock'));
-      const sourceSha256 = sourceDigest(stage);
-      const buildId = sha256(
-        JSON.stringify({ release, sourceSha256, overlaySha256, tools }),
-      );
-      const cache =
-        process.env.KU_WASM_CACHE || join(homedir(), '.cache/ku-web');
-      mkdirSync(cache, { recursive: true });
-      const bindgen = bindgenBinary(cache);
-      const output = join(stage, 'generated');
-      const target = join(cache, 'target', `rust-${tools.rust}`);
-      const rustflags = [
-        '-C',
-        `link-arg=--max-memory=${tools.maximumMemoryBytes}`,
-        '-C',
-        `link-arg=-zstack-size=${tools.stackBytes}`,
-      ].join(' ');
-      const env = {
-        ...process.env,
-        CARGO_TARGET_DIR: target,
-        RUSTFLAGS: rustflags,
-        KU_WEB_RELEASE_TAG: release.tag,
-        KU_WEB_RELEASE_COMMIT: release.commit,
-        KU_WEB_SOURCE_SHA256: sourceSha256,
-        KU_WEB_OVERLAY_SHA256: overlaySha256,
-        KU_WEB_BUILD_ID: buildId,
-        KU_WEB_SOURCE_DIR: stage,
-        KU_WEB_DIRTY: 'true',
-      };
-      cargo(
-        [
-          'build',
-          '--manifest-path',
-          join(stage, 'Cargo.toml'),
-          '--locked',
-          '--release',
-          '--target',
-          tools.target,
-          '-p',
-          'ku-web',
-        ],
-        { env },
-      );
-      execFileSync(
-        bindgen,
-        [
-          join(target, tools.target, 'release/ku_web.wasm'),
-          '--target',
-          'web',
-          '--out-name',
-          'ku_web',
-          '--out-dir',
-          output,
-        ],
-        {
-          cwd: stage,
-          stdio: 'inherit',
-        },
-      );
-      writeFileSync(join(output, 'package.json'), '{"type":"module"}\n');
-      const wasm = readFileSync(join(output, 'ku_web_bg.wasm'));
-      const memory = memoryLimits(wasm);
-      if (memory.maximumPages * memory.pageBytes !== tools.maximumMemoryBytes)
-        throw new Error(
-          'The compiled WASM memory does not enforce the selected maximum.',
-        );
-      const glue = await import(pathToFileURL(join(output, 'ku_web.js')).href);
-      await glue.default({ module_or_path: wasm });
-      const info = JSON.parse(glue.engine_info());
-      for (const [key, expected] of Object.entries({
-        version,
-        buildId,
-        releaseTag: release.tag,
-        releaseCommit: release.commit,
-      })) {
-        if (info[key] !== expected)
-          throw new Error(
-            `The real engine reports mismatched ${key}: ${info[key]}.`,
-          );
-      }
-      if (info.engine !== 'wasm-interpreter' || info.protocolVersion !== 1)
-        throw new Error('Unsupported interpreter engine/protocol.');
-      const assets = {};
-      for (const [key, name] of [
-        ['wasm', 'ku_web_bg.wasm'],
-        ['glue', 'ku_web.js'],
-      ]) {
-        const bytes = readFileSync(join(output, name));
-        assets[key] = {
-          sha256: sha256(bytes),
-          size: bytes.length,
-          gzipSize: gzipSync(bytes).length,
-          brotliSize: brotliCompressSync(bytes).length,
-        };
-      }
-      const manifest = {
-        protocolVersion: 1,
-        version,
-        buildId,
-        sourceCommit: release.commit,
-        releaseTag: release.tag,
-        releaseCommit: release.commit,
-        dirty: true,
+    // This release owns its browser adapter and lockfile in the pinned tree.
+    const sourceSha256 = sourceDigest(stage);
+    const overlaySha256 = sha256(Buffer.alloc(0));
+    const buildId = sha256(
+      JSON.stringify({
+        tag: release.tag,
+        commit: release.commit,
         sourceSha256,
-        overlaySha256,
-        engine: 'wasm-interpreter',
-        preview: true,
-        released: false,
-        release,
         tools,
-        memory,
-        assets,
-      };
-      writeFileSync(
-        join(output, 'engine-manifest.json'),
-        `${JSON.stringify(manifest, null, 2)}\n`,
+      }),
+    );
+    const cache = process.env.KU_WASM_CACHE || join(homedir(), '.cache/ku-web');
+    mkdirSync(cache, { recursive: true });
+    const bindgen = bindgenBinary(cache);
+    const output = join(stage, 'generated');
+    const target = join(cache, 'target', `rust-${tools.rust}`);
+    const rustflags = [
+      '-C',
+      `link-arg=--max-memory=${tools.maximumMemoryBytes}`,
+      '-C',
+      `link-arg=-zstack-size=${tools.stackBytes}`,
+      // Rust panic locations can include absolute Cargo registry and build paths.
+      `--remap-path-prefix=${homedir()}=/ku-build`,
+    ].join('\x1f');
+    const env = {
+      ...process.env,
+      CARGO_TARGET_DIR: target,
+      CARGO_ENCODED_RUSTFLAGS: rustflags,
+      KU_WEB_RELEASE_TAG: release.tag,
+      KU_WEB_RELEASE_COMMIT: release.commit,
+      KU_WEB_SOURCE_SHA256: sourceSha256,
+      KU_WEB_OVERLAY_SHA256: overlaySha256,
+      KU_WEB_BUILD_ID: buildId,
+      KU_WEB_SOURCE_DIR: stage,
+      KU_WEB_DIRTY: 'true',
+    };
+    cargo(
+      [
+        'build',
+        '--manifest-path',
+        join(stage, 'Cargo.toml'),
+        '--locked',
+        '--release',
+        '--target',
+        tools.target,
+        '-p',
+        'ku-web',
+      ],
+      { env },
+    );
+    execFileSync(
+      bindgen,
+      [
+        join(target, tools.target, 'release/ku_web.wasm'),
+        '--target',
+        'web',
+        '--out-name',
+        'ku_web',
+        '--out-dir',
+        output,
+      ],
+      {
+        cwd: stage,
+        stdio: 'inherit',
+      },
+    );
+    writeFileSync(join(output, 'package.json'), '{"type":"module"}\n');
+    const wasm = readFileSync(join(output, 'ku_web_bg.wasm'));
+    const memory = memoryLimits(wasm);
+    if (memory.maximumPages * memory.pageBytes !== tools.maximumMemoryBytes)
+      throw new Error(
+        'The compiled WASM memory does not enforce the selected maximum.',
       );
-      mkdirSync(dirname(generated), { recursive: true });
-      // Stage on the destination filesystem so rename also works when the OS
-      // temporary directory and checkout are on different volumes.
-      const next = `${generated}.next-${process.pid}`;
-      const previous = `${generated}.previous-${process.pid}`;
-      try {
-        cpSync(output, next, { recursive: true });
-        if (existsSync(generated)) renameSync(generated, previous);
-        try {
-          renameSync(next, generated);
-        } catch (error) {
-          if (existsSync(previous)) renameSync(previous, generated);
-          throw error;
-        }
-      } finally {
-        rmSync(next, { recursive: true, force: true });
-        rmSync(previous, { recursive: true, force: true });
-      }
-      console.log(
-        `Built real Ku ${version} (${release.tag}, ${release.commit}) browser preview.\nBuild ID: ${buildId}\nWASM: ${assets.wasm.size} bytes; gzip ${assets.wasm.gzipSize}; brotli ${assets.wasm.brotliSize}.`,
-      );
+    const glue = await import(pathToFileURL(join(output, 'ku_web.js')).href);
+    await glue.default({ module_or_path: wasm });
+    const info = JSON.parse(glue.engine_info());
+    for (const [key, expected] of Object.entries({
+      version,
+      buildId,
+      releaseTag: release.tag,
+      releaseCommit: release.commit,
+    })) {
+      if (info[key] !== expected)
+        throw new Error(
+          `The real engine reports mismatched ${key}: ${info[key]}.`,
+        );
     }
+    if (info.engine !== 'wasm-interpreter' || info.protocolVersion !== 1)
+      throw new Error('Unsupported interpreter engine/protocol.');
+    const assets = {};
+    for (const [key, name] of [
+      ['wasm', 'ku_web_bg.wasm'],
+      ['glue', 'ku_web.js'],
+    ]) {
+      const bytes = readFileSync(join(output, name));
+      assets[key] = {
+        sha256: sha256(bytes),
+        size: bytes.length,
+        gzipSize: gzipSync(bytes).length,
+        brotliSize: brotliCompressSync(bytes).length,
+      };
+    }
+    const manifest = {
+      protocolVersion: 1,
+      version,
+      buildId,
+      sourceCommit: release.commit,
+      releaseTag: release.tag,
+      releaseCommit: release.commit,
+      dirty: info.dirty,
+      sourceSha256,
+      overlaySha256,
+      engine: 'wasm-interpreter',
+      preview: true,
+      released: false,
+      release,
+      tools,
+      memory,
+      assets,
+    };
+    writeFileSync(
+      join(output, 'engine-manifest.json'),
+      `${JSON.stringify(manifest, null, 2)}\n`,
+    );
+    mkdirSync(dirname(generated), { recursive: true });
+    // Stage on the destination filesystem so rename also works when the OS
+    // temporary directory and checkout are on different volumes.
+    const next = `${generated}.next-${process.pid}`;
+    const previous = `${generated}.previous-${process.pid}`;
+    try {
+      cpSync(output, next, { recursive: true });
+      if (existsSync(generated)) renameSync(generated, previous);
+      try {
+        renameSync(next, generated);
+      } catch (error) {
+        if (existsSync(previous)) renameSync(previous, generated);
+        throw error;
+      }
+    } finally {
+      rmSync(next, { recursive: true, force: true });
+      rmSync(previous, { recursive: true, force: true });
+    }
+    console.log(
+      `Built real Ku ${version} (${release.tag}, ${release.commit}) browser preview.\nBuild ID: ${buildId}\nWASM: ${assets.wasm.size} bytes; gzip ${assets.wasm.gzipSize}; brotli ${assets.wasm.brotliSize}.`,
+    );
   }
 } finally {
   rmSync(stage, { recursive: true, force: true });

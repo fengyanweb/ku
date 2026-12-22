@@ -23,14 +23,10 @@
   "project": "Projekt & Lizenz",
   "support": "Unterstützungsmatrix",
   "reportIssue": "Problem melden",
-  "experimental": "Experimentell. Nicht produktionsreif.",
-  "sourceAvailable": "Quelltext einsehbar",
   "development": "Veröffentlichung",
   "heroTitle": ["Schreib deine", "Ideen in", "Ku."],
   "heroDescription": "Ku ist eine Programmiersprache mit expliziter Ownership und Fehlerbehandlung. Beginnen Sie mit dem Interpreter oder kompilieren Sie unterstützte Programme über das C-Backend zu nativen ausführbaren Dateien.",
-  "start": "Mit Ku beginnen",
   "explore": "Die Sprache entdecken",
-  "heroNote": "Ku ist eine experimentelle Sprache. Beachten Sie die unterstützten Ausführungspfade und bekannten Probleme.",
   "interpreter": "Interpreter",
   "viewSource": "Quelltext ansehen",
   "principle": "Ressourcen zuordnen. Fehler ausdrücklich behandeln.",
@@ -39,21 +35,15 @@
   "features": [
     [
       "Klarer Code. Explizite Fehler.",
-      "Deklarieren Sie Variablen bei der ersten Zuweisung, strukturieren Sie Programme mit Funktionen und Daten und behandeln Sie Fehler mit Result und ?.",
-      "Sprachleitfaden",
-      "docs/install"
+      "Deklarieren Sie Variablen bei der ersten Zuweisung, strukturieren Sie Programme mit Funktionen und Daten und behandeln Sie Fehler mit Result und ?."
     ],
     [
       "Ownership sichtbar machen.",
-      "Owned-Werte werden standardmäßig verschoben und beim Ende ihres besitzenden Gültigkeitsbereichs deterministisch freigegeben. Explizit klonen mit .clone(); synchrone schreibgeschützte Leihen hängen von der Parametersignatur ab.",
-      "Ownership und Ausleihen",
-      "docs/guide/language"
+      "Owned-Werte werden standardmäßig verschoben und beim Ende ihres besitzenden Gültigkeitsbereichs deterministisch freigegeben. Explizit klonen mit .clone(); synchrone schreibgeschützte Leihen hängen von der Parametersignatur ab."
     ],
     [
       "Den passenden Ausführungspfad wählen.",
-      "Direkt interpretieren, einen ausführbaren Runner bauen oder unterstützte Programme über das C-Backend kompilieren. Teilmengen und Werkzeuge stehen in der Unterstützungstabelle.",
-      "Toolchain erkunden",
-      "docs/support"
+      "Direkt interpretieren, einen ausführbaren Runner bauen oder unterstützte Programme über das C-Backend kompilieren. Teilmengen und Werkzeuge stehen in der Unterstützungstabelle."
     ]
   ],
   "practiceTitle": ["Vertraute Daten.", "Explizite Fehler."],
@@ -86,7 +76,6 @@
   ],
   "projectTitle": "Mit dem ersten Programm beginnen.",
   "projectDescription": "Entdecke den Sprachleitfaden, die Standardbibliothek und Beispiele oder melde ein Problem auf GitHub.",
-  "github": "Auf GitHub erkunden",
   "license": "Lizenziert unter Apache-2.0. Siehe LICENSE und NOTICE.",
   "verified": "Geprüft",
   "limitations": "Unterstützung & Grenzen",

@@ -18,7 +18,7 @@ sidebar:
   order: 9
 ---
 
-Ku provides bounded, pooled clients through `std.pg`, `std.redis`, and `std.mysql`. These are **native C APIs**. The interpreter and its default packaged runner do not implement database clients. Constructors return Results; a connected client is move-only and is released at scope exit or by consuming `client.close()`.
+Ku provides bounded, pooled clients through `std.pg`, `std.redis`, and `std.mysql`. The examples below use the native backend. For PostgreSQL, `ku run` and Runner also support `query`, `query_one_typed` and [selected async operations](/en/docs/support/). Constructors return Results; a connected client is move-only and is released at scope exit or by consuming `client.close()`.
 
 ## Build and dependencies
 

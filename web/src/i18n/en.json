@@ -1,6 +1,6 @@
 {
   "siteTitle": "Ku programming language — Explicit ownership, clear errors",
-  "siteDescription": "Ku is an experimental programming language and toolchain with explicit ownership, Result errors, an interpreter, executable runners and native C compilation.",
+  "siteDescription": "Ku is a programming language for command-line tools, asynchronous HTTP services, and PostgreSQL applications. It compiles to native executables by default.",
   "skip": "Skip to content",
   "home": "Ku home",
   "documentation": "Documentation",
@@ -23,14 +23,10 @@
   "project": "About & license",
   "support": "Support matrix",
   "reportIssue": "Report an issue",
-  "experimental": "Experimental. Not for production.",
-  "sourceAvailable": "Source available to view",
   "development": "Release",
   "heroTitle": ["An idea.", "Written in", "Ku."],
-  "heroDescription": "Ku is a programming language with explicit ownership for resource management. Write programs with concise syntax and clear error handling, starting with the interpreter or choosing native C compilation.",
-  "start": "Start writing Ku",
+  "heroDescription": "Ku is a programming language for building real projects. Write command-line tools, asynchronous HTTP services, and PostgreSQL applications, and compile them to native executables by default.",
   "explore": "Explore the language",
-  "heroNote": "Ku is an experimental language. See supported execution paths and known issues.",
   "interpreter": "Interpreter",
   "viewSource": "View source",
   "principle": "Clear ownership. Explicit errors. Choose how to run.",
@@ -39,33 +35,27 @@
   "features": [
     [
       "Compile native programs.",
-      "Use the Ku CLI to build a native executable. Check the supported language subset and dependencies for your target.",
-      "Installation & downloads",
-      "docs/install"
+      "Use the Ku CLI to build a native executable. Check the supported language subset and dependencies for your target."
     ],
     [
       "Write with async/await.",
-      "Express asynchronous tasks with async/await while the runtime handles execution and scheduling within the supported backend scope.",
-      "Language guide",
-      "docs/guide/language"
+      "Express asynchronous tasks with async/await while the runtime handles execution and scheduling within the supported backend scope."
     ],
     [
       "Set resource limits as needed.",
-      "Bound service connections, active requests, waiting queues and buffers. OS limits depend on the platform and deployment.",
-      "Support matrix",
-      "docs/support"
+      "Bound service connections, active requests, waiting queues and buffers. OS limits depend on the platform and deployment."
     ]
   ],
   "practiceTitle": ["Familiar data.", "Explicit errors."],
   "practiceDescription": "Import a module, create data and encode it as JSON. Here, ? passes an encoding error to the caller of main.",
   "jsonReference": "Read the JSON reference",
-  "exampleNote": "Encoding returns Result; ? propagates errors. Input is borrowed read-only. See the JSON reference for backend support.",
+  "exampleNote": "Encoding borrows its input read-only.",
   "copy": "Copy code",
   "copyExample": "Copy complete example",
   "copied": "Copied ✓",
   "copyFallback": "Select code to copy",
   "learnTitle": "Start with your first program.",
-  "install": "Installation & downloads",
+  "install": "Install Ku",
   "resources": [
     [
       "Your first Ku program",
@@ -90,7 +80,6 @@
   ],
   "projectTitle": "A programming language and toolchain.",
   "projectDescription": "Ku v{releasedVersion} is available with a CLI, VS Code extension and standard library. Try it, report issues or contribute to its development.",
-  "github": "Explore on GitHub",
   "license": "Licensed under Apache-2.0. See LICENSE and NOTICE.",
   "verified": "Verified",
   "limitations": "Support & limitations",

@@ -23,14 +23,10 @@
   "project": "Proyecto y licencia",
   "support": "Matriz de compatibilidad",
   "reportIssue": "Informar de un problema",
-  "experimental": "Experimental. No apto para producción.",
-  "sourceAvailable": "Código fuente disponible para consultar",
   "development": "Versión",
   "heroTitle": ["Escribe", "tus ideas en", "Ku."],
   "heroDescription": "Ku es un lenguaje de programación con propiedad explícita y manejo de errores. Empieza con el intérprete o compila los programas admitidos a ejecutables nativos mediante el backend C.",
-  "start": "Empieza a escribir Ku",
   "explore": "Explora el lenguaje",
-  "heroNote": "Ku es un lenguaje experimental. Consulta las rutas de ejecución compatibles y los problemas conocidos.",
   "interpreter": "Intérprete",
   "viewSource": "Ver código fuente",
   "principle": "Haz visibles los recursos y los errores.",
@@ -39,21 +35,15 @@
   "features": [
     [
       "Código claro. Errores explícitos.",
-      "Declara variables en la primera asignación, organiza el programa con funciones y datos estructurados y maneja fallos con Result y ?.",
-      "Guía del lenguaje",
-      "docs/install"
+      "Declara variables en la primera asignación, organiza el programa con funciones y datos estructurados y maneja fallos con Result y ?."
     ],
     [
       "Haz visible la propiedad.",
-      "Los valores Owned se mueven por defecto y se liberan de forma determinista al terminar su ámbito propietario. Clona con .clone(); el préstamo síncrono de solo lectura depende de la firma del parámetro.",
-      "Propiedad y préstamos",
-      "docs/guide/language"
+      "Los valores Owned se mueven por defecto y se liberan de forma determinista al terminar su ámbito propietario. Clona con .clone(); el préstamo síncrono de solo lectura depende de la firma del parámetro."
     ],
     [
       "Elige tu ruta de ejecución.",
-      "Usa el intérprete, construye un runner o compila los programas admitidos mediante C. Consulta los subconjuntos y las herramientas requeridas.",
-      "Explora las herramientas",
-      "docs/support"
+      "Usa el intérprete, construye un runner o compila los programas admitidos mediante C. Consulta los subconjuntos y las herramientas requeridas."
     ]
   ],
   "practiceTitle": ["Datos conocidos.", "Errores explícitos."],
@@ -86,7 +76,6 @@
   ],
   "projectTitle": "Empieza por tu primer programa.",
   "projectDescription": "Consulta la guía del lenguaje, la biblioteca estándar y los ejemplos, o informa de un problema en GitHub.",
-  "github": "Explorar en GitHub",
   "license": "Licencia Apache-2.0. Consulta LICENSE y NOTICE.",
   "verified": "Verificado",
   "limitations": "Compatibilidad y límites",

@@ -1,8 +1,8 @@
 ---
 title: Strings
 description: Unicode text, searching, slicing, transformations, and backend support.
-kuVersion: '0.0.20'
-verifiedAt: '2026-10-28'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources: ['src/stdlib/string.rs', 'src/stdlib/metadata.rs', 'docs/syntax.md']
 sidebar:
   order: 1
@@ -22,19 +22,24 @@ Only import a named module when using the module name; method-only code does not
 
 The following are documentation signatures; `!` means a Result that can be propagated with `?`.
 
-| Function                                     | Returns | Behavior                                            |
-| -------------------------------------------- | ------- | --------------------------------------------------- |
-| `string.len(text:str)`                       | `int`   | Unicode scalar count.                               |
-| `string.byte_len(text:str)`                  | `int`   | UTF-8 byte count.                                   |
-| `string.chars(text:str)`                     | `[str]` | One independently usable string per Unicode scalar. |
-| `string.contains(text:str, needle:str)`      | `bool`  | Exact substring search.                             |
-| `string.starts_with(text:str, prefix:str)`   | `bool`  | Exact prefix check.                                 |
-| `string.ends_with(text:str, suffix:str)`     | `bool`  | Exact suffix check.                                 |
-| `string.slice(text:str, start:int, end:int)` | `str!`  | Half-open scalar range `[start, end)`.              |
-| `string.replace(text:str, from:str, to:str)` | `str`   | Replace all matches.                                |
-| `string.trim(text:str)`                      | `str`   | Remove leading and trailing whitespace.             |
-| `string.lower(text:str)`                     | `str`   | Produce lowercase text.                             |
-| `string.upper(text:str)`                     | `str`   | Produce uppercase text.                             |
+| Function                                     | Returns  | Behavior                                              |
+| -------------------------------------------- | -------- | ----------------------------------------------------- |
+| `string.len(text:str)`                       | `int`    | Unicode scalar count.                                 |
+| `string.byte_len(text:str)`                  | `int`    | UTF-8 byte count.                                     |
+| `string.chars(text:str)`                     | `[str]`  | One independently usable string per Unicode scalar.   |
+| `string.contains(text:str, needle:str)`      | `bool`   | Exact substring search.                               |
+| `string.starts_with(text:str, prefix:str)`   | `bool`   | Exact prefix check.                                   |
+| `string.ends_with(text:str, suffix:str)`     | `bool`   | Exact suffix check.                                   |
+| `string.slice(text:str, start:int, end:int)` | `str!`   | Half-open scalar range `[start, end)`.                |
+| `string.replace(text:str, from:str, to:str)` | `str`    | Replace all matches.                                  |
+| `string.trim(text:str)`                      | `str`    | Remove leading and trailing whitespace.               |
+| `string.index_of(text:str, part:str)`        | `int`    | Unicode scalar index of the first match, or -1.       |
+| `string.split(text:str, sep:str)`            | `[str]`  | Split on a literal separator, retaining empty fields. |
+| `string.lines(text:str)`                     | `[str]`  | Split into lines without terminators.                 |
+| `string.parse_int(text:str)`                 | `int!`   | Parse an integer.                                     |
+| `string.parse_float(text:str)`               | `float!` | Parse a finite double-precision number.               |
+| `string.lower(text:str)`                     | `str`    | Produce lowercase text.                               |
+| `string.upper(text:str)`                     | `str`    | Produce uppercase text.                               |
 
 Length counts Unicode scalars, not user-perceived grapheme clusters. A combined emoji or a letter followed by a combining mark may count as more than one scalar. Slice indices are not byte offsets. Negative indices, `start > end`, or an end past the scalar count return `string/slice_error`.
 
@@ -75,4 +80,4 @@ slice_error
 
 ## Backend support
 
-The example works in the interpreter and synchronous native C. Unicode-aware `trim`, `lower`, and `upper` are interpreter operations in v0.0.20; native C rejects them. Other entries above have native C implementations. Do not infer general native Task or LLVM support from this synchronous example.
+Async functions can use `trim`, `split` and `join`. Use `parse_float()?` to convert a number and propagate parse errors. [Text and async examples](/en/docs/local-tools/)

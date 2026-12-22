@@ -1,8 +1,8 @@
 ---
 title: 'Packages and modules'
 description: 'Organize source, import libraries and manage dependencies.'
-kuVersion: '0.0.20'
-verifiedAt: '2026-10-23'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources: ['docs/package.md', 'src/package.rs']
 sidebar:
   order: 3
@@ -10,9 +10,9 @@ sidebar:
 
 The standard library ships with Ku. Use imports for your own modules and third-party packages. There is no officially hosted public package directory; the repository provides a self-hosted registry implementation.
 
-## Installing from a source build
+## Install dependencies
 
-The main-branch installer uses `ku i` (alias `ku package install`). It can add signed registry, project-relative, HTTPS Git and declared foreign packages. Use `ku i --locked --prod` to restore production pins and `ku i --offline` for verified local restore. The stable 0.0.20 CLI does not ship this command. See the [source setup and public Git example](https://github.com/fengyanweb/ku/blob/main/docs/package.en.md).
+Use `ku i ./vendor/my_lib` to add a local package. Use `ku i --locked --prod` to restore the production lock and `ku i --offline` to restore from verified local files. See the [foreign library guide](/en/docs/guide/foreign-libraries/).
 
 ## Project layout
 
@@ -68,4 +68,4 @@ Local development dependencies use `dep.name.source = "file://absolute/path"`. C
 
 Registry dependencies need an explicit HTTPS URL and pinned Ed25519 public key. `ku package resolve` updates resolution and the lock; `--locked` uses the existing lock and `--offline` uses cached packages only. `ku package pack` creates an artifact. `publish` and `yank` write to the configured registry and require credentials.
 
-See the repository's [package reference](https://github.com/fengyanweb/ku/blob/v0.0.20/docs/package.md) for all fields, version ranges and self-hosted setup.
+See the repository's [package reference](https://github.com/fengyanweb/ku/blob/v0.0.22/docs/package.md) for all fields, version ranges and self-hosted setup.

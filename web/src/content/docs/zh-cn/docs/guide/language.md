@@ -1,8 +1,8 @@
 ---
 title: 语言指南
 description: 学习 Ku 的变量、函数、控制流、所有权、模块与可恢复错误。
-kuVersion: '0.0.20'
-verifiedAt: '2026-10-23'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources:
   [
     'docs/syntax.md',
@@ -15,7 +15,9 @@ sidebar:
   order: 0
 ---
 
-从变量、函数和错误处理开始，再了解资源的归属。详细规则见[语法参考](https://github.com/fengyanweb/ku/blob/v0.0.20/docs/syntax.md)和[语言语义](https://github.com/fengyanweb/ku/blob/v0.0.20/docs/semantics.md)。下列为教学片段，后端差异见[支持矩阵](/zh-cn/docs/support/)。
+从变量、函数和错误处理开始，再了解资源的归属。详细规则见[语法参考](https://github.com/fengyanweb/ku/blob/v0.0.22/docs/syntax.md)和[语言语义](https://github.com/fengyanweb/ku/blob/v0.0.22/docs/semantics.md)。下列为教学片段，后端差异见[支持矩阵](/zh-cn/docs/support/)。
+
+[泛型、联合类型与闭包的完整示例](/zh-cn/docs/local-tools/)
 
 ## 变量与类型
 

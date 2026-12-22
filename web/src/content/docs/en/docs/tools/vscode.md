@@ -1,8 +1,8 @@
 ---
 title: VS Code
 description: Install the Ku extension and configure running, checking, formatting and completion.
-kuVersion: '0.0.20'
-verifiedAt: '2026-10-28'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources:
   [
     'editors/vscode-ku/package.json',
@@ -17,17 +17,13 @@ The Ku extension provides syntax highlighting, snippets, completion, formatting 
 
 ## Install
 
-Search for **ku-lang.ku-language** in the VS Code Extensions view to install it, or open its [Visual Studio Marketplace page](https://marketplace.visualstudio.com/items?itemName=ku-lang.ku-language). The extension ID is `ku-lang.ku-language`.
+Search for **ku-lang.ku-language** in the VS Code Extensions view to install it, or open its [Visual Studio Marketplace page](https://marketplace.visualstudio.com/items?itemName=ku-lang.ku-language).
 
-Download your platform archive from the [0.0.20 Release](https://github.com/fengyanweb/ku/releases/tag/v0.0.20), then extract it. Each archive contains `ku-language-0.0.20.vsix` alongside the CLI. The VSIX is inside the archive, rather than a separate Release asset.
-
-In VS Code, open **Extensions → … → Install from VSIX…**, select that file, then run **Developer: Reload Window**. You can also install from the extracted directory:
+Download the [0.0.22 VSIX](https://github.com/fengyanweb/ku/releases/download/v0.0.22/ku-language-0.0.22.vsix) and install it from the Extensions menu, or run this command.
 
 ```sh
-code --install-extension ./ku-language-0.0.20.vsix --force
+code --install-extension ./ku-language-0.0.22.vsix
 ```
-
-This installation uses the released VSIX directly; it does not require a Marketplace listing.
 
 ## Select the Ku executable
 
@@ -69,10 +65,10 @@ Format with **Format Document**, or save with `editor.formatOnSave` enabled. The
 
 Type `http.` for HTTP helpers, `time.` for date and clock operations, or `json.` for encoding and decoding. HTTP constructors are inserted as `http.service()` / `http.server()`. The `http.server` snippet creates a complete server; see the [HTTP reference](/en/docs/stdlib/http/) for its API and runnable examples.
 
-Completion uses the extension's built-in API list and selected receiver names. It does not infer every variable type or offer a complete compiler language server. A completion item does not establish support in every backend; use the corresponding library's execution requirements.
+Suggestions follow generic calls and callback results. Go to Definition can open imported declarations. Find References and Rename work on local variables and function parameters within one document. Template references, shorthand fields or name conflicts can prevent a rename. With checks on save enabled, saving a module refreshes open, saved files that import it directly.
 
 ## Update
 
-Install the VSIX from the version of Ku you use, then reload VS Code. The public v0.0.20 archive contains the extension shipped with that release. Later repository changes to completion and hover text take effect only after the extension is rebuilt and installed; they do not update an already downloaded VSIX automatically.
+Reload VS Code after updating the extension. Run **Ku: Show Version** to check the extension version, CLI path and CLI version. Compatible CLIs also report the SDK identity.
 
 To build an executable, run `ku build --backend c main.ku -o app` in a terminal; use `app.exe` on Windows.

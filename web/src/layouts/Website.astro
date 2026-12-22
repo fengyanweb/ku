@@ -137,11 +137,8 @@ const messages = {
         <a href={`mailto:${project.feedbackEmail}`}>{t.emailFeedback}</a>
       </nav>
       <div class="footer-note">
-        {t.experimental}
-        <br />
         <span>
-          {project.version} ·{' '}
-          <a href={`/${locale}/docs/project/`}>{t.sourceAvailable}</a>
+          <a href={`/${locale}/releases/`}>{project.version}</a>
         </span>
       </div>
     </footer>

@@ -1,8 +1,8 @@
 ---
 title: 平台与后端支持
-description: 区分 Ku 已发布平台、解释器、默认 runner、native C、Task 子集与 LLVM 的能力。
-kuVersion: '0.0.20'
-verifiedAt: '2026-10-28'
+description: 区分 Ku 已发布平台、解释器、Runner、native C、Task 子集与 LLVM 的能力。
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources:
   [
     'docs/syntax.md',
@@ -21,24 +21,24 @@ sources:
 
 ## 选择平台与执行路径
 
-按[安装说明](/zh-cn/docs/install/)和实际[发行资产](https://github.com/fengyanweb/ku/releases)选择系统与架构对应的 CLI。源码构建、CI 作业或隔离安装预演不等于已发布相应平台的下载包。Linux ARM64 RC 预演只覆盖样例服务及其依赖；真实应用、生产 SLO 与灰度验收需要单独完成。
+[安装与下载](/zh-cn/docs/install/)列出了可用平台。全部安装包和校验文件见 [GitHub Release](https://github.com/fengyanweb/ku/releases/tag/v0.0.22)。
 
-| 能力                       | 解释器 `ku run` / 默认 runner             | Native C                         | Native Task 路径                                                 |
-| -------------------------- | ----------------------------------------- | -------------------------------- | ---------------------------------------------------------------- |
-| 语言与本地 import          | runner 嵌入入口，但仍需本地 import 原源码 | 生成时展开受支持的源码图         | 受限的带类型子集                                                 |
-| JSON                       | 通用编码与解码                            | 通用同步编码与解码               | 只编码标量对象字面量，不提供通用解码                             |
-| HTTP                       | 客户端与同步 handler                      | 同步服务端子集，包含 `http.json` | 具名 async handler 及受支持的请求/响应类型                       |
-| PostgreSQL / Redis / MySQL | 没有数据库客户端实现                      | 有界连接池，需匹配目标平台的依赖 | 受支持 async HTTP handler 内的 PG query 挂起，不是通用数据库异步 |
-| 时间                       | 日历、Duration 与等待                     | 部分时钟接口                     | 整数毫秒 sleep                                                   |
-| TCP、TLS 与文件 I/O        | 见各模块说明                              | 部分 native 接口                 | 仅明确支持的降低路径，不是任意网络挂起                           |
+| 能力                       | 解释器 `ku run` / Runner（`--backend runner`）                                                    | Native C                         | Native Task 路径                           |
+| -------------------------- | ------------------------------------------------------------------------------------------------- | -------------------------------- | ------------------------------------------ |
+| 语言与本地 import          | runner 嵌入入口，但仍需本地 import 原源码                                                         | 生成时展开受支持的源码图         | 受限的带类型子集                           |
+| JSON                       | 通用编码与解码                                                                                    | 通用同步编码与解码               | 局部解码、字符串键读取、移交与重新编码     |
+| HTTP                       | 客户端与同步 handler                                                                              | 同步服务端子集，包含 `http.json` | 具名 async handler 及受支持的请求/响应类型 |
+| PostgreSQL / Redis / MySQL | 安装版解释器与 Runner 支持普通及 typed PG 查询和已支持的异步 PG 调用。Redis、MySQL 参见模块文档。 | 连接池客户端需要匹配的客户端库   | 已支持的异步 PG 操作                       |
+| 时间                       | 日历、Duration 与等待                                                                             | 部分时钟接口                     | 整数毫秒 sleep                             |
+| TCP、TLS 与文件 I/O        | 见各模块说明                                                                                      | 部分 native 接口                 | 仅明确支持的降低路径，不是任意网络挂起     |
 
-参数、返回值、错误和完整示例见 [HTTP](/zh-cn/docs/stdlib/http/)、[JSON](/zh-cn/docs/stdlib/json/)、[时间](/zh-cn/docs/stdlib/time/)与[数据库](/zh-cn/docs/stdlib/database/)。类型检查与后端编译是两个步骤。默认 runner 构建需要匹配的 Rust 工具链及发行归档布局；native 构建需要目标 C 编译器和相应原生库。LLVM 文本后端仍为有限原型。
+参数、返回值、错误和完整示例见 [HTTP](/zh-cn/docs/stdlib/http/)、[JSON](/zh-cn/docs/stdlib/json/)、[时间](/zh-cn/docs/stdlib/time/)与[数据库](/zh-cn/docs/stdlib/database/)。类型检查与后端编译是两个步骤。Runner（`--backend runner`） 构建需要匹配的 Rust 工具链及发行归档布局；native 构建需要目标 C 编译器和相应原生库。LLVM 文本后端仍为有限原型。
 
 ## Task 支持
 
-调用 async 函数会提交任务并返回一次性 Task 句柄；`await` 取回结果，不规定任务何时首次执行。native Task 路径支持已列明的基础类型、字符串、平面数组、Result、Task 启动/移动/等待、定时器和部分有界 I/O，也支持具名 async HTTP handler 及文档限定的 PG 捕获路径。这不代表完整 M:N、任意 async 闭包/捕获组合、通用 JSON 操作或通用网络调度器。
+调用 async 函数会提交任务并返回一次性 Task 句柄；`await` 取回结果，不规定任务何时首次执行。native Task 路径支持已列明的基础类型、字符串、浮点返回值、嵌套数组与部分映射回调、Result、Task 启动/移动/等待、定时器和部分有界 I/O，也支持具名 async HTTP handler 及文档限定的 PG 捕获路径。这不代表完整 M:N、任意 async 闭包/捕获组合、通用 JSON 操作或通用网络调度器。
 
-输入所有权、取消、共享清理截止期限和操作子集仍然有效。算术 Task 成功不能证明整个库都可用于 Task。请结合 [Task 指南](/zh-cn/docs/guide/concurrency/)和[并发合同](https://github.com/fengyanweb/ku/blob/v0.0.20/docs/concurrency.md)阅读。
+输入所有权、取消、共享清理截止期限和操作子集仍然有效。算术 Task 成功不能证明整个库都可用于 Task。请结合 [Task 指南](/zh-cn/docs/guide/concurrency/)和[并发合同](https://github.com/fengyanweb/ku/blob/v0.0.22/docs/concurrency.md)阅读。
 
 ## 应用预算与进程限制
 
@@ -75,7 +75,7 @@ Windows 省略 `--cgroup-root`。数值使用十进制字节或毫秒。`--` 后
 
 ## 数据库连接与失败处理
 
-数据库客户端仅支持 native。真实服务器验证只适用于相应驱动、平台、依赖和源码身份，链接成功不等于查询成功。远程 PostgreSQL 需要显式 `sslmode=verify-full` 及可信证书。Redis 为明文 TCP；MySQL 在 Oracle/MariaDB 间没有统一的失败即关闭证书/主机名校验合同。需要加密时使用受控本地/私网或独立验证的隧道。`std.net` TLS 不代表所有库都复用 TLS。
+Redis 和 MySQL 客户端需要原生后端。真实服务器验证只适用于相应驱动、平台、依赖和源码身份，链接成功不等于查询成功。远程 PostgreSQL 需要显式 `sslmode=verify-full` 及可信证书。Redis 为明文 TCP；MySQL 在 Oracle/MariaDB 间没有统一的失败即关闭证书/主机名校验合同。需要加密时使用受控本地/私网或独立验证的隧道。`std.net` TLS 不代表所有库都复用 TLS。
 
 **数据库语句不自动重试。** 超时、取消、worker 退出和连接重置都不证明回滚。先保留不确定结果，通过业务标识对账，再决定是否人工重试。
 

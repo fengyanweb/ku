@@ -1,7 +1,15 @@
 {
-  "current": "0.0.20",
-  "released": "0.0.20",
+  "current": "0.0.22",
+  "released": "0.0.22",
   "archives": [
+    {
+      "slug": "v0.0.21",
+      "label": "0.0.21"
+    },
+    {
+      "slug": "v0.0.20",
+      "label": "0.0.20"
+    },
     {
       "slug": "v0.0.19",
       "label": "0.0.19"
@@ -15,11 +23,11 @@
       "label": "0.0.17"
     }
   ],
-  "languageVersion": "0.0.20",
-  "releaseTag": "v0.0.20",
+  "languageVersion": "0.0.22",
+  "releaseTag": "v0.0.22",
   "releaseChannel": "release",
-  "releaseCommit": "780e3955473eaaf1d7b101ed68c946c7173866c9",
-  "docsSourceRef": "v0.0.20",
-  "releaseUrl": "https://github.com/fengyanweb/ku/releases/tag/v0.0.20",
-  "verifiedAt": "2026-11-10"
+  "releaseCommit": "5251f4c1524ae4073903d7054c600d242677b9b7",
+  "docsSourceRef": "v0.0.22",
+  "releaseUrl": "https://github.com/fengyanweb/ku/releases/tag/v0.0.22",
+  "verifiedAt": "2026-12-22"
 }

@@ -23,14 +23,10 @@
   "project": "O projekcie i licencji",
   "support": "Macierz obsługi",
   "reportIssue": "Zgłoś problem",
-  "experimental": "Eksperymentalny. Nie do produkcji.",
-  "sourceAvailable": "Źródła dostępne do przeglądania",
   "development": "Wydanie",
   "heroTitle": ["Zapisz", "swoje pomysły w", "Ku."],
   "heroDescription": "Ku to język programowania z jawną własnością i obsługą błędów. Zacznij od interpretera lub kompiluj obsługiwane programy do natywnych plików przez zaplecze C.",
-  "start": "Zacznij pisać w Ku",
   "explore": "Poznaj język",
-  "heroNote": "Ku jest językiem eksperymentalnym. Sprawdź obsługiwane ścieżki wykonania i znane problemy.",
   "interpreter": "Interpreter",
   "viewSource": "Zobacz źródło",
   "principle": "Uwidocznij zasoby i ścieżki błędów.",
@@ -39,21 +35,15 @@
   "features": [
     [
       "Czytelny kod. Jawne błędy.",
-      "Deklaruj zmienne pierwszym przypisaniem, organizuj kod funkcjami i danymi strukturalnymi oraz obsługuj błędy przez Result i ?.",
-      "Przewodnik po języku",
-      "docs/install"
+      "Deklaruj zmienne pierwszym przypisaniem, organizuj kod funkcjami i danymi strukturalnymi oraz obsługuj błędy przez Result i ?."
     ],
     [
       "Uwidocznij własność.",
-      "Wartości Owned są domyślnie przenoszone i deterministycznie zwalniane na końcu zakresu właściciela. Klonuj przez .clone(); synchroniczne pożyczanie tylko do odczytu zależy od sygnatury parametru.",
-      "Własność i pożyczanie",
-      "docs/guide/language"
+      "Wartości Owned są domyślnie przenoszone i deterministycznie zwalniane na końcu zakresu właściciela. Klonuj przez .clone(); synchroniczne pożyczanie tylko do odczytu zależy od sygnatury parametru."
     ],
     [
       "Wybierz ścieżkę wykonania.",
-      "Uruchamiaj interpreterem, buduj runner lub kompiluj obsługiwane programy przez C. Podzbiory i narzędzia opisuje macierz obsługi.",
-      "Poznaj narzędzia",
-      "docs/support"
+      "Uruchamiaj interpreterem, buduj runner lub kompiluj obsługiwane programy przez C. Podzbiory i narzędzia opisuje macierz obsługi."
     ]
   ],
   "practiceTitle": ["Znajome dane.", "Jawne błędy."],
@@ -86,7 +76,6 @@
   ],
   "projectTitle": "Zacznij od pierwszego programu.",
   "projectDescription": "Poznaj przewodnik po języku, bibliotekę standardową i przykłady lub zgłoś problem na GitHubie.",
-  "github": "Zobacz na GitHub",
   "license": "Licencja Apache-2.0. Zobacz LICENSE i NOTICE.",
   "verified": "Zweryfikowano",
   "limitations": "Obsługa i ograniczenia",

@@ -1,28 +1,43 @@
 ---
 title: 'Instalare și descărcare'
-description: 'Descarcă Ku 0.0.20 pentru calculatorul tău. Fiecare pachet include instrumentul de linie de comandă, interpretorul și extensia VS Code.'
-kuVersion: '0.0.20'
-verifiedAt: '2026-11-09'
+description: 'Instalare și descărcare · Ku 0.0.22'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources:
   [
     'Cargo.toml',
-    'docs/v0.0.20.md',
+    'docs/v0.0.22.md',
     'docs/history.md',
     '.github/scripts/export-release.py',
   ]
 ---
 
-Descarcă **Ku 0.0.20** pentru calculatorul tău. Fiecare pachet include instrumentul de linie de comandă, interpretorul și extensia VS Code.
-
 ## 1. Descarcă Ku
 
-| Sistem  | Arhitectură           | Descarcă                                                                                                                          |
-| ------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| macOS   | Apple Silicon / ARM64 | [Descarcă macOS (.tar.gz)](https://github.com/fengyanweb/ku/releases/download/v0.0.20/ku-v0.0.20-aarch64-apple-darwin.tar.gz)     |
-| Windows | x64                   | [Descarcă Windows (.tar.gz)](https://github.com/fengyanweb/ku/releases/download/v0.0.20/ku-v0.0.20-x86_64-pc-windows-msvc.tar.gz) |
-| Linux   | x64 / GNU             | [Descarcă Linux (.tar.gz)](https://github.com/fengyanweb/ku/releases/download/v0.0.20/ku-v0.0.20-x86_64-unknown-linux-gnu.tar.gz) |
+| Sistem  | Descarcă                                                                                              | JSON                                                                                      |
+| ------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| macOS   | [ku-0.0.22-macos-arm64.tar.xz](https://ku-lang.com/download/v0.0.22/ku-0.0.22-macos-arm64.tar.xz)     | [JSON](https://ku-lang.com/download/v0.0.22/ku-0.0.22-macos-arm64.tar.xz.manifest.json)   |
+| Linux   | [ku-0.0.22-linux-x64-gnu.tar.xz](https://ku-lang.com/download/v0.0.22/ku-0.0.22-linux-x64-gnu.tar.xz) | [JSON](https://ku-lang.com/download/v0.0.22/ku-0.0.22-linux-x64-gnu.tar.xz.manifest.json) |
+| Windows | [ku-0.0.22-windows-x64-msvc.zip](https://ku-lang.com/download/v0.0.22/ku-0.0.22-windows-x64-msvc.zip) | [JSON](https://ku-lang.com/download/v0.0.22/ku-0.0.22-windows-x64-msvc.zip.manifest.json) |
+
+<details>
+<summary>Alte descărcări și sume de control</summary>
+
+Windows x64 · GNU / MinGW-w64 · [ku-0.0.22-windows-x64-gnu.zip](https://ku-lang.com/download/v0.0.22/ku-0.0.22-windows-x64-gnu.zip) · [JSON](https://ku-lang.com/download/v0.0.22/ku-0.0.22-windows-x64-gnu.zip.manifest.json)
+
+[SHA256SUMS](https://ku-lang.com/download/v0.0.22/SHA256SUMS) · [GitHub Releases](https://github.com/fengyanweb/ku/releases/tag/v0.0.22) · [kudl.baiduc.fun](https://kudl.baiduc.fun/)
+
+- macOS · `shasum -a 256 <file>`
+- Linux · `sha256sum <file>`
+- Windows · `Get-FileHash -Algorithm SHA256 <file>`
+
+</details>
 
 ## 2. Extrage și rulează
+
+macOS ARM64 (Apple Silicon) · Linux x64 GNU · Windows x64 MSVC
+
+macOS / Linux · `tar -xf <file>.tar.xz`
 
 Extrage **întregul pachet** într-un dosar gol, de exemplu `ku` în dosarul tău de utilizator. Păstrează toate fișierele împreună; nu muta doar executabilul. Deschide un terminal în acel dosar.
 
@@ -38,7 +53,7 @@ Windows PowerShell:
 .\ku.exe --version
 ```
 
-Ar trebui să apară `ku 0.0.20`. Acum poți rula și verifica fișiere `.ku`; aceste operații nu necesită instalarea Rust.
+Ar trebui să apară `ku 0.0.22`. Acum poți rula și verifica fișiere `.ku`; aceste operații nu necesită instalarea Rust.
 
 <details>
 <summary>Opțional: folosește ku din orice dosar</summary>
@@ -57,21 +72,14 @@ Deschide un terminal nou și rulează `ku --version`.
 
 ## 3. Instalează extensia VS Code
 
-În vizualizarea Extensii din VS Code, alege **… → Install from VSIX…**, selectează `ku-language-0.0.20.vsix` din dosarul extras și reîncarcă fereastra.
+[VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=ku-lang.ku-language) · [ku-language-0.0.22.vsix](https://github.com/fengyanweb/ku/releases/download/v0.0.22/ku-language-0.0.22.vsix)
 
 Dacă Ku nu este în `PATH`, setează `ku.executablePath` la calea completă către `ku` (`ku.exe` în Windows).
 
 <details>
-<summary>Verifică descărcarea</summary>
-
-Compară SHA-256 al pachetului cu [SHA256SUMS](https://github.com/fengyanweb/ku/releases/download/v0.0.20/SHA256SUMS). [Pagina versiunii](https://github.com/fengyanweb/ku/releases/tag/v0.0.20) oferă și un `.manifest.json` pentru fiecare pachet, cu sumele de verificare ale fișierelor. Alte instrucțiuni se află în `README-INSTALL.md` din pachet.
-
-</details>
-
-<details>
 <summary>Compilarea propriilor programe Ku</summary>
 
-`ku run` și `ku check` nu necesită Rust. `ku build` implicit necesită un linker de sistem și identitatea exactă a compilatorului Rust înregistrată în SDK-ul instalat; pachetele v0.0.20 folosesc **Rust 1.99.1**. `ku build --backend c` necesită un compilator C și un linker pentru platforma țintă. Programele native pentru baze de date necesită și bibliotecile client corespunzătoare, care nu sunt incluse.
+`ku run` și `ku check` nu necesită Rust. `ku build --backend runner` necesită un linker de sistem și identitatea exactă a compilatorului Rust înregistrată în SDK-ul instalat; pachetele v0.0.22 folosesc **Rust 1.99.1**. `ku build --backend c` necesită un compilator C și un linker pentru platforma țintă. Programele native pentru baze de date necesită și bibliotecile client corespunzătoare, care nu sunt incluse.
 
 </details>
 

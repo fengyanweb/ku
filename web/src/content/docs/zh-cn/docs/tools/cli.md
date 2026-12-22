@@ -1,16 +1,16 @@
 ---
 title: '命令行工具'
 description: 'Ku 常用命令、完整简写、参数作用域与 Runner 构建依赖。'
-kuVersion: '0.0.20'
-verifiedAt: '2026-10-30'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources: ['src/cli.rs', 'docs/package.md', 'docs/process-execution.md']
 ---
 
-先用 `ku -v` 查看版本，`ku --help` 查看当前安装的总帮助。
+先用 `ku -v` 查看版本，`ku --help` 查看当前安装的总帮助。省略 `--backend` 时默认生成原生程序。
 
-## 源码构建版的包安装
+## 安装依赖
 
-`ku i [来源]` 是 `ku package install [来源]` 的顶层简写。源码构建版见 `ku help package install` 和[公开 Git 教程](https://github.com/fengyanweb/ku/blob/main/docs/package.md)。该构建默认采用 native C，使用 `--backend runner` 可显式选择 Runner。下方仍按 0.0.20 稳定版说明。
+使用 `ku i ./vendor/my_lib` 添加项目本地依赖。使用 `ku i --locked --prod` 按锁文件还原生产依赖，`ku i --offline` 从已校验的本地文件还原。外部库适配器见[外库接入指南](/zh-cn/docs/guide/foreign-libraries/)。
 
 ## 日常命令
 
@@ -33,7 +33,12 @@ ku ./hello.ku
 | `ku check main.ku`                              | 检查源码，不执行                          |
 | `ku check --json main.ku`                       | 输出 JSON Lines 诊断，成功时静默          |
 | `ku run main.ku`                                | 解释执行                                  |
-| `ku build main.ku`                              | 默认 Debug / Runner 构建                  |
+| `ku run main.ku -- "销售 数据.csv"`             | 通过 `--` 传递程序参数                    |
+| `ku test`                                       | 发现项目测试文件并隔离执行                |
+| `ku fmt --check`                                | 只检查格式，不写回                        |
+| `ku fmt`                                        | 格式化源码并写回                          |
+| `ku doctor`                                     | 检查工具链及 SDK                          |
+| `ku build --backend c main.ku`                  | Debug / 原生 C 构建                       |
 | `ku build --backend c --release main.ku -o app` | 编译并链接 native C 程序                  |
 | `ku ir main.ku`                                 | 查看优化后的 Ku IR                        |
 | `ku llvm empty.ku`                              | 输出实验性 LLVM 文本 IR，不生成可执行文件 |
@@ -75,19 +80,23 @@ ku ./hello.ku
 
 单独执行 `ku` 不会默认运行项目；`ku run .` 也不是项目目录简写。隐式 `ku ./hello.ku` 只接受这一个路径，不接程序参数、`--offline` 或 `--locked`。需要依赖模式时使用 `ku run --offline ./hello.ku` 或 `ku run --locked ./hello.ku`，两种模式不能同时指定。
 
-以 `-` 开头的文件使用显式相对路径，例如 `ku ./-hello.ku`。Windows 使用 `ku .\-hello.ku`；含空格或中文的路径用引号包住。当前不支持 `ku r`、`ku b`、`ku c`、`ku --v` 或程序 argv 透传。
+以 `-` 开头的文件使用显式相对路径，例如 `ku ./-hello.ku`。Windows 使用 `ku .\-hello.ku`；含空格或中文的路径用引号包住。当前不支持 `ku r`、`ku b`、`ku c`、`ku --v`。
+
+在同步入口用 `cli.args()?` 读取参数，按需传给异步函数。标准输入使用 `input()`。[参数与测试示例](/zh-cn/docs/local-tools/)。
+
+macOS 默认 Apple Command Line Tools 环境下，重复构建会检查输入、工具链和已有输出。条件匹配时可复用原生产物。修改代码后仍可能重新编译整个 C 文件。
 
 ## 构建什么产物
 
-| 调用                                             | 产物和所需工具                                                                                     |
-| ------------------------------------------------ | -------------------------------------------------------------------------------------------------- |
-| `ku build hello.ku`                              | 默认 Debug / Runner：生成 Rust wrapper，打包解释执行路径；需要与随包运行时匹配的 Rust 及系统链接器 |
-| `ku build --backend c --release hello.ku -o app` | native C 可执行程序；需要受支持的 C 编译器、链接器及程序使用的原生库                               |
-| `ku build --emit-c hello.ku`                     | 默认仍走 Runner，额外输出 C；不是 C-only 构建，也不能绕过 Runner 工具链不匹配                      |
-| `ku build --backend llvm empty.ku`               | 当前为 LLVM 文本 IR，不是完整可执行链接路径                                                        |
-| `ku package pack`                                | 源码分发包，与上面两种程序产物不同                                                                 |
+| 调用                                             | 产物和所需工具                                                                                |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------- |
+| `ku build --backend runner hello.ku`             | Debug / Runner：生成 Rust wrapper，打包解释执行路径；需要与随包运行时匹配的 Rust 及系统链接器 |
+| `ku build --backend c --release hello.ku -o app` | native C 可执行程序；需要受支持的 C 编译器、链接器及程序使用的原生库                          |
+| `ku build --backend runner --emit-c hello.ku`    | Runner 额外输出 C；不是 C-only 构建，也不能绕过 Runner 工具链不匹配                           |
+| `ku build --backend llvm empty.ku`               | 当前为 LLVM 文本 IR，不是完整可执行链接路径                                                   |
+| `ku package pack`                                | 源码分发包，与上面两种程序产物不同                                                            |
 
-`check`、`run` 与隐式运行不要求 Rust/C 编译器。Runner 只嵌入入口文件；含本地导入的程序运行时仍需原模块源码。native C 构建展开导入图，产物不依赖原 Ku 源码。默认输出在 `.ku/build/<profile>/`，请使用 CLI 报出的实际路径；Windows 输出名使用 `.exe`。
+使用 `ku doctor --backend runner --json` 核对已安装 SDK 与 Rust 工具链。分发外库应用时随程序携带 `ku-runtime.d`。
 
 LLVM 示例中的 `empty.ku` 内容为 `fn main() {}`。该原型只支持部分语法和内建调用；`--backend llvm` 写出文本 IR 后返回非零，因为尚不支持可执行链接。
 

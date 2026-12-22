@@ -23,14 +23,10 @@
   "project": "Projeto e licença",
   "support": "Matriz de suporte",
   "reportIssue": "Relatar um problema",
-  "experimental": "Experimental. Não indicado para produção.",
-  "sourceAvailable": "Código-fonte disponível para consulta",
   "development": "Versão",
   "heroTitle": ["Escreva", "suas ideias em", "Ku."],
   "heroDescription": "Ku é uma linguagem de programação com propriedade explícita e tratamento de erros. Comece pelo interpretador ou compile programas compatíveis em executáveis nativos pelo backend C.",
-  "start": "Comece a escrever Ku",
   "explore": "Explore a linguagem",
-  "heroNote": "Ku é uma linguagem experimental. Consulte os caminhos de execução aceitos e os problemas conhecidos.",
   "interpreter": "Interpretador",
   "viewSource": "Ver código-fonte",
   "principle": "Deixe recursos e erros visíveis.",
@@ -39,21 +35,15 @@
   "features": [
     [
       "Código claro. Erros explícitos.",
-      "Declare variáveis na primeira atribuição, organize o programa com funções e dados estruturados e trate falhas com Result e ?.",
-      "Guia da linguagem",
-      "docs/install"
+      "Declare variáveis na primeira atribuição, organize o programa com funções e dados estruturados e trate falhas com Result e ?."
     ],
     [
       "Torne a propriedade visível.",
-      "Valores Owned são movidos por padrão e liberados deterministicamente ao sair do escopo proprietário. Clone com .clone(); o empréstimo síncrono somente de leitura depende da assinatura do parâmetro.",
-      "Propriedade e empréstimos",
-      "docs/guide/language"
+      "Valores Owned são movidos por padrão e liberados deterministicamente ao sair do escopo proprietário. Clone com .clone(); o empréstimo síncrono somente de leitura depende da assinatura do parâmetro."
     ],
     [
       "Escolha seu caminho de execução.",
-      "Use o interpretador, gere um runner ou compile programas compatíveis via C. Veja os subconjuntos e requisitos na tabela de suporte.",
-      "Explore as ferramentas",
-      "docs/support"
+      "Use o interpretador, gere um runner ou compile programas compatíveis via C. Veja os subconjuntos e requisitos na tabela de suporte."
     ]
   ],
   "practiceTitle": ["Dados familiares.", "Erros explícitos."],
@@ -86,7 +76,6 @@
   ],
   "projectTitle": "Comece pelo primeiro programa.",
   "projectDescription": "Consulte o guia da linguagem, a biblioteca padrão e os exemplos ou relate um problema no GitHub.",
-  "github": "Explore no GitHub",
   "license": "Licença Apache-2.0. Consulte LICENSE e NOTICE.",
   "verified": "Verificado",
   "limitations": "Suporte e limites",

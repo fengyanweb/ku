@@ -1,16 +1,35 @@
 ---
 title: 'Versions and release notes'
 description: 'Release · Ku'
-kuVersion: '0.0.20'
-verifiedAt: '2026-11-09'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources: ['docs/history.md', 'docs/v0.0.17.md', 'docs/v0.0.18.md']
 ---
+
+## 0.0.22
+
+- Read arguments with `cli.args()?` in a synchronous entry point. Check project formatting with `ku fmt --check` and discover and run tests with `ku test`.
+- Native builds handle more combinations of generics, unions, closures and arrays. Asynchronous functions can return floating-point values, split text and map array elements.
+- `fs.write_new`, `fs.copy_new` and `fs.move_new` return an error when the destination exists. The `apps` directory in the source tree includes a statistics library and a streaming CSV tool.
+- With the default Apple Command Line Tools on macOS, repeat builds can reuse validated native output. Rebuild your project after switching SDKs.
+- The VS Code extension improves signatures, hover and Go to Definition after `await`. The macOS and Linux packages now use XZ compression.
+- Invalid JSON errors now have a consistent message prefix. If your scripts match the full text, check the error category and byte position.
+
+[Local tools and asynchronous services](/en/docs/local-tools/)
+
+## 0.0.21
+
+The default build creates native executables and requires a C compiler for the target. Use `--backend runner` with a matching Rust toolchain to package a Runner. Terminal `input()`, field spelling suggestions and locked dependency builds are available. Local adapters let Ku call libraries in C, C++, Python, Rust, Go and JavaScript. See the [complete asynchronous HTTP and PostgreSQL service example](https://github.com/fengyanweb/ku/blob/v0.0.21/examples/http_pg.README.md).
+
+When upgrading, rebuild your applications. Ku 0.x does not guarantee source or generated C or foreign-function ABI compatibility across versions. To move an application that uses foreign libraries, keep its `ku-runtime.d` directory beside the executable.
+
+[Download](/en/v0.0.21/docs/install/) · [Library adapters](/en/v0.0.21/docs/guide/foreign-libraries/) · [VS Code](/en/v0.0.21/docs/tools/vscode/)
 
 ## 0.0.20
 
 Ku 0.0.20 brings together adopted runtime fixes and improvements to the CLI, SDK and VS Code tools. New packages use Rust 1.99.1; the default build requires the exact compiler identity recorded by the installed SDK. Rebuild native programs after upgrading. The default JSON implementation is unchanged.
 
-[Release · SHA256SUMS](https://github.com/fengyanweb/ku/releases/tag/v0.0.20) · [Install](/en/docs/install/) · [Release notes](https://github.com/fengyanweb/ku/blob/v0.0.20/docs/v0.0.20.en.md)
+[Release · SHA256SUMS](https://github.com/fengyanweb/ku/releases/tag/v0.0.20) · [Install](/en/v0.0.20/docs/install/) · [Release notes](https://github.com/fengyanweb/ku/blob/v0.0.20/docs/v0.0.20.en.md)
 
 ## 0.0.19
 

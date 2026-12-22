@@ -1,8 +1,8 @@
 # Ku Programming Language / Ku 编程语言
 
-> Ku is an experimental programming language with an interpreter, static checking, native C compilation, a standard library, and VS Code tools. It is not yet recommended for production use; execution-path coverage and known limits are documented below.
+> Ku is a programming language for command-line tools, asynchronous HTTP services, and PostgreSQL applications. It compiles to native executables by default.
 
-Current release: [Ku v0.0.20](https://github.com/fengyanweb/ku/releases/tag/v0.0.20). Default runner builds require the exact Rust compiler identity recorded in the installed SDK; new v0.0.20 packages use Rust 1.99.1.
+Current release: [Ku v0.0.22](https://github.com/fengyanweb/ku/releases/tag/v0.0.22). Native is the default backend. Explicit Runner builds require the Rust compiler matching the SDK. [Local adapters for Rust, Go, JavaScript, C, C++ and Python](https://ku-lang.com/en/docs/guide/foreign-libraries/).
 
 ## Official entry points
 
@@ -16,6 +16,7 @@ Current release: [Ku v0.0.20](https://github.com/fengyanweb/ku/releases/tag/v0.0
 
 - [Install Ku](https://ku-lang.com/en/docs/install/)
 - [Quick start](https://ku-lang.com/en/docs/getting-started/)
+- [Complete asynchronous HTTP and PostgreSQL example](https://github.com/fengyanweb/ku/blob/v0.0.22/examples/http_pg.README.md)
 - [Language guide](https://ku-lang.com/en/docs/guide/language/)
 - [Standard library](https://ku-lang.com/en/docs/stdlib/)
 - [CLI reference](https://ku-lang.com/en/docs/tools/cli/)

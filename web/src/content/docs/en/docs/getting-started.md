@@ -1,12 +1,12 @@
 ---
 title: Getting started
 description: Write Hello Ku, check your source, and distinguish interpretation from compilation.
-kuVersion: '0.0.20'
-verifiedAt: '2026-10-30'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources: ['examples/hello.ku', 'README.md', 'docs/syntax.md', 'docs/v0.0.19.md']
 ---
 
-[Install Ku](/en/docs/install/) first, then run `ku -v` (equivalent to `ku --version`) and confirm it reports `ku 0.0.20`.
+[Install Ku](/en/docs/install/) first, then run `ku -v` (equivalent to `ku --version`) and confirm it reports `ku 0.0.22`.
 
 ## Write your first program
 
@@ -54,21 +54,12 @@ The first assignment declares a variable. An explicit type uses `name:type = val
 
 ## Build an executable
 
-The installation page lists the required build tools. For the default backend:
+By default Ku compiles your program to a native executable. To build a Runner explicitly, use the second command. Use the .exe suffix for output filenames on Windows.
 
 ```sh
-ku build hello.ku
+ku build --release hello.ku -o hello
+ku build --release --backend runner hello.ku -o hello-runner
 ```
-
-The default backend packages an interpreter runner. Native C compilation requires a separate C compiler:
-
-```sh
-ku build --backend c hello.ku
-```
-
-Default output lives under `.ku/build/<profile>/`; use the precise path reported by the CLI. The two backends cover different features. Passing `ku check` does not prove a native build will succeed.
-
-Note: `ku build --native hello.ku` **without `-o` emits C source only**, without linking. Use the `--backend c` command above for your first compiled program.
 
 ## Create a project
 
@@ -82,7 +73,5 @@ ku run
 ```
 
 `-t` is short for `--template`; use `ku init -t basic` to initialize the current empty directory. The package entry is configured in `ku.mod`. `ku create --list` lists available templates. There are currently no `ku test` or `ku fmt` commands.
-
-Continue with the [language guide](/en/docs/guide/language/), [troubleshooting](/en/docs/guide/errors/), and [backend support](/en/docs/support/).
 
 See the [CLI reference](/en/docs/tools/cli/) for full commands and their shorthands.

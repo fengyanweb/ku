@@ -1,8 +1,8 @@
 ---
 title: 字符串
 description: Unicode 文本长度、查找、切片、转换及后端支持。
-kuVersion: '0.0.20'
-verifiedAt: '2026-10-28'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources: ['src/stdlib/string.rs', 'src/stdlib/metadata.rs', 'docs/syntax.md']
 sidebar:
   order: 1
@@ -22,19 +22,24 @@ import string from "std.string"
 
 以下是文档签名；返回类型中的 `!` 表示 Result，可用 `?` 传播错误。
 
-| 函数                                         | 返回    | 含义                                    |
-| -------------------------------------------- | ------- | --------------------------------------- |
-| `string.len(text:str)`                       | `int`   | Unicode 标量数量。                      |
-| `string.byte_len(text:str)`                  | `int`   | UTF-8 字节数。                          |
-| `string.chars(text:str)`                     | `[str]` | 按 Unicode 标量拆成可独立使用的字符串。 |
-| `string.contains(text:str, needle:str)`      | `bool`  | 精确子串查找。                          |
-| `string.starts_with(text:str, prefix:str)`   | `bool`  | 精确前缀判断。                          |
-| `string.ends_with(text:str, suffix:str)`     | `bool`  | 精确后缀判断。                          |
-| `string.slice(text:str, start:int, end:int)` | `str!`  | 按标量下标取半开区间 `[start, end)`。   |
-| `string.replace(text:str, from:str, to:str)` | `str`   | 替换所有匹配项。                        |
-| `string.trim(text:str)`                      | `str`   | 删除两端空白。                          |
-| `string.lower(text:str)`                     | `str`   | 返回小写文本。                          |
-| `string.upper(text:str)`                     | `str`   | 返回大写文本。                          |
+| 函数                                         | 返回     | 含义                                           |
+| -------------------------------------------- | -------- | ---------------------------------------------- |
+| `string.len(text:str)`                       | `int`    | Unicode 标量数量。                             |
+| `string.byte_len(text:str)`                  | `int`    | UTF-8 字节数。                                 |
+| `string.chars(text:str)`                     | `[str]`  | 按 Unicode 标量拆成可独立使用的字符串。        |
+| `string.contains(text:str, needle:str)`      | `bool`   | 精确子串查找。                                 |
+| `string.starts_with(text:str, prefix:str)`   | `bool`   | 精确前缀判断。                                 |
+| `string.ends_with(text:str, suffix:str)`     | `bool`   | 精确后缀判断。                                 |
+| `string.slice(text:str, start:int, end:int)` | `str!`   | 按标量下标取半开区间 `[start, end)`。          |
+| `string.replace(text:str, from:str, to:str)` | `str`    | 替换所有匹配项。                               |
+| `string.trim(text:str)`                      | `str`    | 删除两端空白。                                 |
+| `string.index_of(text:str, part:str)`        | `int`    | 首次匹配处的 Unicode 标量索引，未找到返回 -1。 |
+| `string.split(text:str, sep:str)`            | `[str]`  | 按字面分隔符拆分，保留空字段。                 |
+| `string.lines(text:str)`                     | `[str]`  | 按行拆分，去掉行终止符。                       |
+| `string.parse_int(text:str)`                 | `int!`   | 将文本转换为整数。                             |
+| `string.parse_float(text:str)`               | `float!` | 将文本转换为有限的双精度浮点数。               |
+| `string.lower(text:str)`                     | `str`    | 返回小写文本。                                 |
+| `string.upper(text:str)`                     | `str`    | 返回大写文本。                                 |
 
 长度统计 Unicode 标量，不是视觉字素；组合 emoji 或带组合附加符的字符可能计为多个。切片下标不是字节偏移。负下标、`start > end` 或结束位置越界，返回 `string/slice_error`。
 
@@ -75,4 +80,4 @@ slice_error
 
 ## 后端支持
 
-此示例适用于解释器和同步 native C。v0.0.20 的 Unicode `trim`、`lower`、`upper` 仅由解释器实现，native C 会拒绝编译；表中其他接口已有 native C 实现。同步示例不表示通用 native Task 或 LLVM 支持。
+异步函数可以调用 `trim`、`split` 和 `join`。用 `parse_float()?` 转换数值，失败时传播错误。[字符串与异步示例](/zh-cn/docs/local-tools/)

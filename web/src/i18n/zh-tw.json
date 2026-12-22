@@ -23,14 +23,10 @@
   "project": "專案與授權",
   "support": "支援範圍",
   "reportIssue": "問題反饋",
-  "experimental": "實驗階段，暫不適用於生產環境。",
-  "sourceAvailable": "原始碼可查看",
   "development": "公開版本",
   "heroTitle": ["把想法，", "寫成", "Ku。"],
   "heroDescription": "Ku 是一門以顯式所有權管理資源的程式語言。使用簡潔語法與明確的錯誤處理，從解釋器執行開始，也能將受支援的程式透過 C 後端編譯為原生執行檔。",
-  "start": "開始使用 Ku",
   "explore": "認識這門語言",
-  "heroNote": "Ku 是實驗性程式語言，請查看支援範圍與已知問題。",
   "interpreter": "解釋器執行",
   "viewSource": "查看範例原始碼",
   "principle": "讓資源歸屬與失敗路徑清楚可見。",
@@ -39,21 +35,15 @@
   "features": [
     [
       "編譯為原生程式。",
-      "透過 Ku 命令列工具建置本機執行檔；依目標平台核對支援的語言子集與相依項目。",
-      "安裝與下載",
-      "docs/install"
+      "透過 Ku 命令列工具建置本機執行檔；依目標平台核對支援的語言子集與相依項目。"
     ],
     [
       "使用 async/await。",
-      "以 async/await 表達非同步任務，由執行階段處理執行與排程；支援範圍依後端而定。",
-      "語言指南",
-      "docs/guide/language"
+      "以 async/await 表達非同步任務，由執行階段處理執行與排程；支援範圍依後端而定。"
     ],
     [
       "按需設定資源上限。",
-      "限制服務連線、執行中請求、等待佇列與緩衝區；OS 限制取決於平台和部署設定。",
-      "支援範圍",
-      "docs/support"
+      "限制服務連線、執行中請求、等待佇列與緩衝區；OS 限制取決於平台和部署設定。"
     ]
   ],
   "practiceTitle": ["熟悉的資料，", "明確的錯誤處理。"],
@@ -78,7 +68,6 @@
   ],
   "projectTitle": "從第一個程式開始。",
   "projectDescription": "Ku v{releasedVersion} 已發佈，提供命令列工具、VS Code 擴充套件和標準庫。歡迎體驗、回報問題，或參與專案開發。",
-  "github": "在 GitHub 查看專案",
   "license": "採用 Apache-2.0 授權條款，詳見 LICENSE 和 NOTICE。",
   "verified": "內容覈實",
   "limitations": "支援範圍與限制",

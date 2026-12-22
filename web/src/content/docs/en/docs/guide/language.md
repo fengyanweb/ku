@@ -1,8 +1,8 @@
 ---
 title: Language guide
 description: Learn Ku variables, functions, control flow, ownership, modules, and recoverable errors.
-kuVersion: '0.0.20'
-verifiedAt: '2026-10-23'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources:
   [
     'docs/syntax.md',
@@ -15,7 +15,9 @@ sidebar:
   order: 0
 ---
 
-This guide introduces core syntax. The repository's [syntax reference](https://github.com/fengyanweb/ku/blob/v0.0.20/docs/syntax.md) and [language semantics](https://github.com/fengyanweb/ku/blob/v0.0.20/docs/semantics.md) remain authoritative. These are teaching fragments; see [backend support](/en/docs/support/) for differences.
+This guide introduces core syntax. The repository's [syntax reference](https://github.com/fengyanweb/ku/blob/v0.0.22/docs/syntax.md) and [language semantics](https://github.com/fengyanweb/ku/blob/v0.0.22/docs/semantics.md) remain authoritative. These are teaching fragments; see [backend support](/en/docs/support/) for differences.
+
+[Complete generics, unions and closure examples](/en/docs/local-tools/)
 
 ## Variables and types
 

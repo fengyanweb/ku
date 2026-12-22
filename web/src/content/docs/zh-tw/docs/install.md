@@ -1,28 +1,43 @@
 ---
 title: 安裝與下載
-description: '下載適合你電腦的 Ku 0.0.20。平台套件包含命令列工具、直譯器和 VS Code 擴充功能。'
-kuVersion: '0.0.20'
-verifiedAt: '2026-11-09'
+description: '安裝與下載 · Ku 0.0.22'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources:
   [
     'Cargo.toml',
-    'docs/v0.0.20.md',
+    'docs/v0.0.22.md',
     'docs/history.md',
     '.github/scripts/export-release.py',
   ]
 ---
 
-下載適合你電腦的 **Ku 0.0.20**。平台套件包含命令列工具、直譯器和 VS Code 擴充功能。
-
 ## 1. 下載 Ku
 
-| 系統    | 架構                  | 下載                                                                                                                          |
-| ------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| macOS   | Apple Silicon / ARM64 | [下載 macOS (.tar.gz)](https://github.com/fengyanweb/ku/releases/download/v0.0.20/ku-v0.0.20-aarch64-apple-darwin.tar.gz)     |
-| Windows | x64                   | [下載 Windows (.tar.gz)](https://github.com/fengyanweb/ku/releases/download/v0.0.20/ku-v0.0.20-x86_64-pc-windows-msvc.tar.gz) |
-| Linux   | x64 / GNU             | [下載 Linux (.tar.gz)](https://github.com/fengyanweb/ku/releases/download/v0.0.20/ku-v0.0.20-x86_64-unknown-linux-gnu.tar.gz) |
+| 系統    | 下載                                                                                                  | JSON                                                                                      |
+| ------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| macOS   | [ku-0.0.22-macos-arm64.tar.xz](https://ku-lang.com/download/v0.0.22/ku-0.0.22-macos-arm64.tar.xz)     | [JSON](https://ku-lang.com/download/v0.0.22/ku-0.0.22-macos-arm64.tar.xz.manifest.json)   |
+| Linux   | [ku-0.0.22-linux-x64-gnu.tar.xz](https://ku-lang.com/download/v0.0.22/ku-0.0.22-linux-x64-gnu.tar.xz) | [JSON](https://ku-lang.com/download/v0.0.22/ku-0.0.22-linux-x64-gnu.tar.xz.manifest.json) |
+| Windows | [ku-0.0.22-windows-x64-msvc.zip](https://ku-lang.com/download/v0.0.22/ku-0.0.22-windows-x64-msvc.zip) | [JSON](https://ku-lang.com/download/v0.0.22/ku-0.0.22-windows-x64-msvc.zip.manifest.json) |
+
+<details>
+<summary>其他下載與檔案校驗</summary>
+
+Windows x64 · GNU / MinGW-w64 · [ku-0.0.22-windows-x64-gnu.zip](https://ku-lang.com/download/v0.0.22/ku-0.0.22-windows-x64-gnu.zip) · [JSON](https://ku-lang.com/download/v0.0.22/ku-0.0.22-windows-x64-gnu.zip.manifest.json)
+
+[SHA256SUMS](https://ku-lang.com/download/v0.0.22/SHA256SUMS) · [GitHub Releases](https://github.com/fengyanweb/ku/releases/tag/v0.0.22) · [kudl.baiduc.fun](https://kudl.baiduc.fun/)
+
+- macOS · `shasum -a 256 <file>`
+- Linux · `sha256sum <file>`
+- Windows · `Get-FileHash -Algorithm SHA256 <file>`
+
+</details>
 
 ## 2. 解壓縮並執行
+
+macOS ARM64 (Apple Silicon) · Linux x64 GNU · Windows x64 MSVC
+
+macOS / Linux · `tar -xf <file>.tar.xz`
 
 將**整個套件**解壓縮到空資料夾，例如使用者目錄下的 `ku` 資料夾。保留解壓縮後的所有檔案，不要只移動執行檔。在該資料夾開啟終端機。
 
@@ -38,7 +53,7 @@ Windows PowerShell：
 .\ku.exe --version
 ```
 
-顯示 `ku 0.0.20` 即可。現在就能執行和檢查 `.ku` 檔案，這兩項操作不需要安裝 Rust。
+顯示 `ku 0.0.22` 即可。現在就能執行和檢查 `.ku` 檔案，這兩項操作不需要安裝 Rust。
 
 <details>
 <summary>選用：在任何目錄使用 ku</summary>
@@ -57,21 +72,14 @@ Windows 開啟「編輯帳戶的環境變數」，編輯使用者 `Path`，新�
 
 ## 3. 安裝 VS Code 擴充功能
 
-在 VS Code 擴充功能面板選擇 **… → 從 VSIX 安裝…**，選取解壓縮目錄中的 `ku-language-0.0.20.vsix`，再重新載入視窗。
+[VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=ku-lang.ku-language) · [ku-language-0.0.22.vsix](https://github.com/fengyanweb/ku/releases/download/v0.0.22/ku-language-0.0.22.vsix)
 
 若未設定 `PATH`，將 `ku.executablePath` 設為 `ku`（Windows 為 `ku.exe`）的完整路徑。
 
 <details>
-<summary>核對下載檔案</summary>
-
-將套件的 SHA-256 與 [SHA256SUMS](https://github.com/fengyanweb/ku/releases/download/v0.0.20/SHA256SUMS) 比對。[發行頁面](https://github.com/fengyanweb/ku/releases/tag/v0.0.20)也為各平台提供 `.manifest.json` 檔案清單與校驗值。套件中的 `README-INSTALL.md` 提供進一步說明。
-
-</details>
-
-<details>
 <summary>編譯自己的 Ku 程式</summary>
 
-`ku run` 和 `ku check` 不需要 Rust。預設 `ku build` 需要系統連結器，以及與套件 SDK 記錄完全相符的 Rust 編譯器；v0.0.20 發行套件使用 **Rust 1.99.1**。`ku build --backend c` 需要目標平台的 C 編譯器和連結器。原生資料庫程式還需要相符的資料庫用戶端函式庫，套件不包含這些函式庫。
+`ku run` 和 `ku check` 不需要 Rust。`ku build --backend runner` 需要系統連結器，以及與套件 SDK 記錄完全相符的 Rust 編譯器；v0.0.22 發行套件使用 **Rust 1.99.1**。`ku build --backend c` 需要目標平台的 C 編譯器和連結器。原生資料庫程式還需要相符的資料庫用戶端函式庫，套件不包含這些函式庫。
 
 </details>
 

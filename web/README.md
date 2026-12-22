@@ -2,7 +2,7 @@
 
 [English](README.en.md)
 
-Astro + Starlight 静态站点，当前版本 **0.0.20**。在线体验使用真实 Ku 解释器的浏览器预览；构建需要完整 Ku 仓库中的浏览器适配源码，不需要数据库或执行后端。
+Astro + Starlight 静态站点，当前版本 **0.0.22**。在线体验使用真实 Ku 解释器的浏览器预览；构建需要完整 Ku 仓库中的浏览器适配源码，不需要数据库或执行后端。
 
 ## 本地开发
 
@@ -25,6 +25,12 @@ npm run build
 
 如需禁止索引的本地预览，在未设置 `SITE_URL`、`INDEXABLE` 等正式环境变量的终端运行 `npm run build:preview`。`npm run preview` 只启动预览服务器，不改变已有构建的索引设置。缺译回退页继续保留 `noindex`。
 
+正式打标签之前，可以指定已锁定的本地提交，预先生成可索引的生产构建。发布资产经公网下载与校验后再上传这个目录。
+
+```sh
+KU_WEB_CANDIDATE_COMMIT=$(node -p "require('./src/data/versions.json').releaseCommit") npm run build
+```
+
 ## WASM 在线体验与发行版绑定
 
 `/{语言}/playground/` 覆盖官网全部 16 种语言，在访问者的专用浏览器 Worker 内检查和运行，不上传用户源码。每次任务使用新实例；停止、离页、隐藏和执行期限到达时直接销毁 Worker。原生网络、数据库、进程、任意磁盘及原生 async 调度不属于浏览器能力。
@@ -39,21 +45,17 @@ npm run wasm
 
 Windows 可使用相同的 Cargo 参数，将安装目录设置为用户目录下 `.cache/ku-web/wasm-bindgen-0.2.100`；或用 `KU_WASM_BINDGEN` 指定该版本的 CLI 完整路径。`KU_WASM_CACHE` 可指定本任务缓存目录。下载依赖需要代理时只在当前命令设置 `HTTPS_PROXY`/`HTTP_PROXY`。
 
-`npm run build`、`npm run build:preview` 和开发启动会先构建引擎。流水线每次在线核对 GitHub 最新已发布 release（包含实验预发行），要求标签、真实提交和 Ku 主包版本与 `src/data/versions.json` 一致。若 GitHub 已更新而网站/适配尚未更新，构建直接失败，不沿用旧 WASM。
-
-当前 GitHub `v0.0.20` 只发布了原生安装包，没有发布浏览器 WASM。构建会取该标签的真实源码，只叠加 `crates/ku-web/release-adapter.patch` 和浏览器入口源码，不把本地其他未提交的解释器改动带入引擎。产物明确标记 **browser preview**，不冒称 GitHub 已发布的 WASM 安装包。页面版本与构建 ID 来自运行中的 `engine_info()`。
-
-构建先在系统临时目录编译匹配的 WASM/JS/type/manifest，校验真实模块内存上限 **128 MiB**、版本和构建身份，再接入 Astro。最终 `dist/playground-build.json` 记录源发行版、各项 hash 和原始/gzip/Brotli 体积。生成目录 `src/generated/ku-web/` 与 Rust 缓存都不应当手工编辑；生成失败会终止整个构建。
-
-更新版本时先核对新的 GitHub release，更新 `versions.json` 与官网包版本，再基于新标签审查浏览器适配。显式运行 `npm run wasm -- --refresh-lock`，审查并保留 `crates/ku-web/release-Cargo.lock` 的依赖差异；常规构建始终使用 `--locked`。旧补丁不能干净应用或实际引擎身份不符时必须修复适配，禁止通过保留旧产物绕过。可单独运行 `node scripts/build-wasm.mjs --verify-release` 只读核对当前选择。
+普通构建会核对已发布标签、实际提交和官网配置。预发布构建要求完整提交与配置一致，且本机已有对应 Git 对象。两种构建都从该提交的干净归档读取浏览器 crate 和 Cargo.lock。构建检查生产产物中的 WASM、胶水代码、manifest 和 Worker，验证真实模块的 128 MiB 内存上限。来源与产物哈希见 `dist/playground-build.json` 和对应引擎 manifest。
 
 ## 版本与内容
 
 - `src/data/versions.json` 管理页面版本、下载标签和历史文档；`package.json` 与锁文件的版本必须一致。构建会检查，避免包名更新而页面仍显示旧版。
-- 当前文档为 0.0.20；0.0.19、0.0.18 与 0.0.17 使用各自的归档正文和路径。旧版本不得跳转到当前版本，也不得用当前正文覆盖。
+- 当前文档为 0.0.22；0.0.21、0.0.20、0.0.19、0.0.18 与 0.0.17 使用各自的归档正文和路径。旧版本不得跳转到当前版本，也不得用当前正文覆盖。
 - `src/data/archive-pages.json` 列出已保留的历史页面。缺失任何页面时构建直接报错；新增归档时需显式登记，不能通过重新扫描空目录来掩盖丢失。
 - 首页和文档有16种语言；完整模块参考首先维护简体中文与英文。变更示例须用对应版本 Ku 检查并运行。
-- 安装页直接链接已发布的三平台包；不要填写不存在的安装器或下载地址。
+- 每个操作只保留一个主入口。首页只保留“安装 Ku”，不要重新添加“运行第一个程序”“查看完整服务示例”或其他已删除的入口。
+- 安装页通过 `Downloads.astro` 读取正式版本。沿用文档原生表格，按 macOS、Linux、Windows 顺序列出安装包文件名和 JSON 清单链接。Windows 默认 MSVC，GNU 和校验方法放在折叠区。禁用 JavaScript 也能下载。除非明确要求改版，内容修改沿用原有布局和样式，删除冗余时不增加新元素。
+- 按钮用最短的准确名称。安装前提和限制放在相关步骤，避免重复入口、标签和解释。不为展示功能或 SEO 增加可见文字。发布前检查中英文、明暗主题、手机和桌面布局。
 - 微信赞赏图为 `public/images/wechat-donation.png`，用于官网“支持 Ku”页及仓库根中英文 README，复用同一份原图；反馈渠道为 GitHub Issues 和 `kagura.gc@qq.com`。
 
 `dist/`、`.astro/` 和 `node_modules/` 均为生成文件，不提交。依赖按锁文件安装；`postinstall` 中的版本插件补丁用于保护现有多语言归档，不能跳过。
@@ -80,7 +82,7 @@ Windows 可使用相同的 Cargo 参数，将安装目录设置为用户目录�
 
 ## 版本化文档
 
-使用固定版本 `starlight-versions` 0.10.1。当前入口 `/{locale}/docs/…` 对应 **0.0.20**；`/{locale}/v0.0.19/…` 保留修改前的 0.0.19 文档，0.0.18 文档继续保留，版本菜单可切换；已有 0.0.17 归档继续保留。构建前检查归档元数据，缺失时直接报错，不自动用新内容重建旧快照。
+使用固定版本 `starlight-versions` 0.10.1。当前入口 `/{locale}/docs/…` 对应 **0.0.22**；`/{locale}/v0.0.19/…` 保留修改前的 0.0.19 文档，0.0.18 文档继续保留，版本菜单可切换；已有 0.0.17 归档继续保留。构建前检查归档元数据，缺失时直接报错，不自动用新内容重建旧快照。
 
 增加新快照前先完成内容校准，再在 versions.json 的 archives 末尾新增条目并运行构建。提交插件生成的 `src/content/docs/{locale}/{slug}/`、`src/content/versions/{slug}.json`、`src/content/docs/{slug}/.gitkeep` 与所需资源。不要重写已发布历史正文，不提前添加未准备好的快照，dev/build 也可能生成新归档。
 

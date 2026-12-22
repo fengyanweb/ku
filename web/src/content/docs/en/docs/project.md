@@ -1,26 +1,26 @@
 ---
 title: Project and contribution
 description: Ku project status, public source, licensing boundaries, and reproducible issue reports.
-kuVersion: '0.0.20'
-verifiedAt: '2026-10-28'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources:
   [
     'README.md',
     'Cargo.toml',
     'LICENSE',
     'editors/vscode-ku/package.json',
-    'docs/v0.0.20.md',
+    'docs/v0.0.22.en.md',
     'docs/syntax.md',
   ]
 ---
 
-The project is **Ku programming language / Ku 编程语言**, with the CLI named `ku`. Ku is a programming language and toolchain with explicit ownership and Result-based error handling. Run through the interpreter, build an executable runner, or compile supported programs through the native C backend. The current version is Ku 0.0.20.
+Ku is a programming language for command-line tools, asynchronous HTTP services, and PostgreSQL applications. The `ku` CLI compiles to native executables by default and supports interpreted execution and explicit Runner builds. The current release is 0.0.22.
 
 <span id="license"></span>
 
 ## Source and licensing
 
-Ku and its VS Code extension are released under **Apache-2.0**. See the [source](https://github.com/fengyanweb/ku), [0.0.20 release](https://github.com/fengyanweb/ku/releases/tag/v0.0.20) and [license text](https://github.com/fengyanweb/ku/blob/v0.0.20/LICENSE).
+Ku and its VS Code extension are released under **Apache-2.0**. See the [source](https://github.com/fengyanweb/ku), [0.0.22 release](https://github.com/fengyanweb/ku/releases/tag/v0.0.22), [license text](https://github.com/fengyanweb/ku/blob/v0.0.22/LICENSE), and [separate VS Code extension](https://marketplace.visualstudio.com/items?itemName=ku-lang.ku-language).
 
 Third-party components retain their own licenses. Release packages include the corresponding license texts and notices.
 
@@ -39,10 +39,8 @@ Do not submit tokens, passwords, real connection strings, or logs containing sen
 
 ## Before contributing
 
-The [syntax reference](https://github.com/fengyanweb/ku/blob/v0.0.20/docs/syntax.md) and [language semantics](https://github.com/fengyanweb/ku/blob/v0.0.20/docs/semantics.md) define language behavior. Distinguish published behavior from development branch changes when choosing a contribution.
+The [syntax reference](https://github.com/fengyanweb/ku/blob/v0.0.22/docs/syntax.md) and [language semantics](https://github.com/fengyanweb/ku/blob/v0.0.22/docs/semantics.md) define language behavior. Distinguish published behavior from development branch changes when choosing a contribution.
 
 Keep changes focused and explain reproduction, cause, scope, and validation. Code, documentation and examples should target the same version. Maintainers review proposed changes before merging.
 
-The website does not currently provide an online Ku interpreter.
-
-Continue with [getting started](/en/docs/getting-started/), [support boundaries](/en/docs/support/), and [release notes](/en/releases/).
+Run a Ku example in the [Playground](/en/playground/) or [install the CLI](https://ku-lang.com/en/docs/install/) to build and run programs locally.

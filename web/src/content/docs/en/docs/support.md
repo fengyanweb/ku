@@ -1,8 +1,8 @@
 ---
 title: Platform and backend support
 description: Distinguish Ku release platforms, interpreter, runner, native C, Task subset, and LLVM support.
-kuVersion: '0.0.20'
-verifiedAt: '2026-10-28'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources:
   [
     'docs/syntax.md',
@@ -21,24 +21,24 @@ sources:
 
 ## Choose a platform and execution path
 
-Choose the CLI package for your system and architecture on the [installation page](/en/docs/install/). Available packages and checksums are listed in the [Release](https://github.com/fengyanweb/ku/releases/tag/v0.0.20).
+Choose the CLI package for your system and architecture on the [installation page](/en/docs/install/). Available packages and checksums are listed in the [Release](https://github.com/fengyanweb/ku/releases/tag/v0.0.22).
 
-| Capability                 | Interpreter `ku run` / default runner                                     | Native C                                                  | Native Task path                                                                  |
-| -------------------------- | ------------------------------------------------------------------------- | --------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| Language and local imports | Interpreter; runner embeds the entry but still needs local import sources | Supported source graph is expanded during generation      | Restricted typed subset                                                           |
-| JSON                       | General encode/decode                                                     | General synchronous encode/decode                         | Encode a scalar object literal only; no general decode                            |
-| HTTP                       | Client and synchronous handlers                                           | Synchronous server subset, including `http.json`          | Named async handlers with supported request/response types                        |
-| PostgreSQL / Redis / MySQL | No database client implementation                                         | Pooled native clients with target-compatible dependencies | PG query suspension in a supported async HTTP handler; not generic database async |
-| Time                       | Calendar, durations and waits                                             | Selected clocks                                           | Integer-millisecond sleep                                                         |
-| TCP, TLS and file I/O      | See the individual module                                                 | Selected native interfaces                                | Only explicitly lowered operations; not arbitrary network suspension              |
+| Capability                 | Interpreter `ku run` / Runner (`--backend runner`)                                                                                           | Native C                                             | Native Task path                                                     |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- | -------------------------------------------------------------------- |
+| Language and local imports | Interpreter; runner embeds the entry but still needs local import sources                                                                    | Supported source graph is expanded during generation | Restricted typed subset                                              |
+| JSON                       | General encode/decode                                                                                                                        | General synchronous encode/decode                    | Local decoding, string keys, moves and re-encoding                   |
+| HTTP                       | Client and synchronous handlers                                                                                                              | Synchronous server subset, including `http.json`     | Named async handlers with supported request/response types           |
+| PostgreSQL / Redis / MySQL | Installed interpreter and Runner support ordinary and typed PG queries, including supported async PG calls. See module docs for Redis/MySQL. | Pooled clients with compatible native libraries      | Supported async PG operations                                        |
+| Time                       | Calendar, durations and waits                                                                                                                | Selected clocks                                      | Integer-millisecond sleep                                            |
+| TCP, TLS and file I/O      | See the individual module                                                                                                                    | Selected native interfaces                           | Only explicitly lowered operations; not arbitrary network suspension |
 
-See [HTTP](/en/docs/stdlib/http/), [JSON](/en/docs/stdlib/json/), [time](/en/docs/stdlib/time/) and [database clients](/en/docs/stdlib/database/) for parameters, errors and complete examples. Type checking is separate from backend compilation. Default runner builds need a matching Rust toolchain and archive layout; native builds need a target C compiler and relevant native libraries. The LLVM text backend remains a limited prototype.
+See [HTTP](/en/docs/stdlib/http/), [JSON](/en/docs/stdlib/json/), [time](/en/docs/stdlib/time/) and [database clients](/en/docs/stdlib/database/) for parameters, errors and complete examples. Type checking is separate from backend compilation. `ku build --backend runner` needs a matching Rust toolchain and archive layout; native builds need a target C compiler and relevant native libraries. The LLVM text backend remains a limited prototype.
 
 ## Task support
 
-An async call submits work and returns a one-use Task handle. `await` obtains its result; it does not define when execution first starts. The native Task path supports its listed primitive/string/flat-array operations, Results, Task start/move/await, timers and selected bounded I/O. It also supports named async HTTP handlers and the narrowly documented PG capture path. This is not full M:N execution, every async closure/capture combination, general JSON manipulation or a universal network scheduler.
+An async call submits work and returns a one-use Task handle. `await` obtains its result; it does not define when execution first starts. The native Task path supports its listed scalar, string, nested-array and map operations, Results, Task start/move/await, timers and selected bounded I/O. It also supports named async HTTP handlers and the narrowly documented PG capture path. This is not full M:N execution, every async closure/capture combination, general JSON manipulation or a universal network scheduler.
 
-Owned inputs, cancellation, shared cleanup deadlines and supported operations still apply. A successful arithmetic Task does not establish support for a whole library. Follow the [Task guide](/en/docs/guide/concurrency/) and the [concurrency contract](https://github.com/fengyanweb/ku/blob/v0.0.20/docs/concurrency.md).
+Owned inputs, cancellation, shared cleanup deadlines and supported operations still apply. A successful arithmetic Task does not establish support for a whole library. Follow the [Task guide](/en/docs/guide/concurrency/) and the [concurrency contract](https://github.com/fengyanweb/ku/blob/v0.0.22/docs/concurrency.md).
 
 ## Application budgets and process limits
 
@@ -75,7 +75,7 @@ On Windows omit `--cgroup-root`. All numeric values above are decimal bytes or m
 
 ## Database connections and failure handling
 
-Database clients are native-only. A real-server check applies to its driver, platform, dependency and source identity; successful linking is not a query test. PostgreSQL remote connections need explicit `sslmode=verify-full` and trusted certificates. Redis is plaintext TCP. MySQL does not provide a uniform fail-closed certificate/hostname verification contract across Oracle/MariaDB. Use a controlled local/private connection or independently verified tunnel where required. `std.net` TLS does not imply TLS for every library.
+Redis and MySQL clients require the native backend. A real-server check applies to its driver, platform, dependency and source identity; successful linking is not a query test. PostgreSQL remote connections need explicit `sslmode=verify-full` and trusted certificates. Redis is plaintext TCP. MySQL does not provide a uniform fail-closed certificate/hostname verification contract across Oracle/MariaDB. Use a controlled local/private connection or independently verified tunnel where required. `std.net` TLS does not imply TLS for every library.
 
 **Statements are never automatically retried.** Timeout, cancellation, worker exit and connection reset do not prove rollback. Preserve uncertain outcomes and reconcile writes using business identifiers before considering a manual retry.
 

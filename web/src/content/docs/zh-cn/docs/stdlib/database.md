@@ -18,7 +18,7 @@ sidebar:
   order: 9
 ---
 
-Ku 通过 `std.pg`、`std.redis`、`std.mysql` 提供有界连接池客户端。这些是 **native C 接口**，解释器和默认打包 runner 尚未实现。构造函数返回 Result；client 只能转移，拥有它的作用域结束时释放，也可调用会消费它的 `client.close()`。
+Ku 通过 `std.pg`、`std.redis`、`std.mysql` 提供有界连接池客户端。下文示例使用原生后端。使用 PostgreSQL 时，`ku run` 和 Runner 也支持 `query`、`query_one_typed` 及[部分异步操作](/zh-cn/docs/support/)。构造函数返回 Result；client 只能转移，拥有它的作用域结束时释放，也可调用会消费它的 `client.close()`。
 
 ## 构建与依赖
 
@@ -245,4 +245,4 @@ fn main(): null! {
 
 SQL client **不自动重试语句**。`execution_unknown` 表示已经发送语句，但最终结果不确定；`execution_completed_without_result` 表示已完成执行，但未能提供可用结果；`session_state_unsupported` 可在发送前或执行后产生，消息会区分阶段。不能根据超时、worker 退出、reset 或这些错误码推断已经回滚或可以重试。不确定的写入必须通过业务标识和数据库状态确认后，再决定是否人工重试。
 
-连接归还前的 reset 清理所支持的会话状态，不会撤销已提交写入或外部副作用。SQL 由应用控制，值用参数绑定，数据库账号仅授予必需权限。本页说明 v0.0.20 接口，不表示数据库完整平台矩阵已经完成。
+连接归还前的 reset 清理所支持的会话状态，不会撤销已提交写入或外部副作用。SQL 由应用控制，值用参数绑定，数据库账号仅授予必需权限。

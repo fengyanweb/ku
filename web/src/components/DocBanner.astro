@@ -2,11 +2,35 @@
 import Default from '@astrojs/starlight/components/Banner.astro';
 import VersionBanner from 'starlight-versions/components/VersionBanner.astro';
 import VersionNavigation from './VersionNavigation.astro';
+import { archiveFromPath, versions } from '../data/versions';
+import { localeFromPath } from '../i18n/locales';
+const path = Astro.url.pathname;
+const locale = localeFromPath(path);
+const topic = path.replace(/^\/[^/]+/, '');
+const olderTranslation =
+  !archiveFromPath(path) &&
+  !['en', 'zh-cn'].includes(locale) &&
+  ['/docs/install/', '/docs/getting-started/', '/releases/'].includes(topic) &&
+  Astro.locals.starlightRoute.entry.data.kuVersion !== versions.current;
 ---
 
 <VersionNavigation>
   <VersionBanner />
 </VersionNavigation>
+{olderTranslation && (
+  <aside class="sl-markdown-content" aria-label="Ku versions">
+    Ku {versions.current} ·{' '}
+    <a href={`/en${topic}`} lang="en">
+      English
+    </a>{' '}
+    ·{' '}
+    <a href={`/zh-cn${topic}`} lang="zh-CN">
+      简体中文
+    </a>
+    <br />
+    <a href={`/${locale}/v0.0.20${topic}`}>Ku 0.0.20</a>
+  </aside>
+)}
 <Default>
   <slot />
 </Default>

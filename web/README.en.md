@@ -2,7 +2,7 @@
 
 [中文](README.md)
 
-An Astro + Starlight static site for **0.0.20**. The playground uses a browser preview of the real Ku interpreter. Building requires the browser adapter sources in the full Ku checkout, but no database or execution backend.
+An Astro + Starlight static site for **0.0.22**. The playground uses a browser preview of the real Ku interpreter. Building requires the browser adapter sources in the full Ku checkout, but no database or execution backend.
 
 ## Local development
 
@@ -25,6 +25,12 @@ The build uses the confirmed origin `https://ku-lang.com` and allows normal page
 
 For a noindex local preview, run `npm run build:preview` without production environment variables such as `SITE_URL` or `INDEXABLE`. `npm run preview` only serves the existing output; it does not change its indexing settings. Untranslated fallback pages remain noindex.
 
+For a prepublication production build, select the exact local release commit. The build records the source identity and produces indexable pages in `dist/`. Verify all public assets before uploading this directory.
+
+```sh
+KU_WEB_CANDIDATE_COMMIT=$(node -p "require('./src/data/versions.json').releaseCommit") npm run build
+```
+
 ## WASM playground and release identity
 
 `/{locale}/playground/` supports all 16 website languages and checks and executes inside a dedicated browser Worker without uploading user source. Each job gets a fresh instance; stop, navigation, page hiding and deadlines terminate the Worker. Native networking, databases, processes, arbitrary disk access and native async scheduling are outside the browser capability contract.
@@ -39,22 +45,18 @@ npm run wasm
 
 On Windows use the same Cargo arguments with `.cache/ku-web/wasm-bindgen-0.2.100` below your user directory, or set `KU_WASM_BINDGEN` to the exact CLI executable. `KU_WASM_CACHE` selects the task-specific cache. If dependency downloads need a proxy, set `HTTPS_PROXY`/`HTTP_PROXY` only for the relevant commands.
 
-Build, preview-build and development startup first build the engine. Every build checks GitHub's newest published release, including experimental prereleases, against the selected tag, actual commit and Ku package version in `src/data/versions.json`. A newer release or mismatch fails the build instead of silently reusing an older WASM.
-
-GitHub currently publishes native bundles for `v0.0.20`, with no browser WASM asset. The build uses that exact tag's source plus the reviewed `crates/ku-web/release-adapter.patch` and browser entry sources. Other local interpreter changes are excluded. The engine is explicitly a **browser preview**, not a claimed GitHub-published WASM bundle. The page gets its actual version and build ID from the running `engine_info()`.
-
-The temporary build generates matching WASM/glue/types/manifest, checks the module's actual **128 MiB** memory maximum and runtime identity, and then builds Astro. `dist/playground-build.json` records source identity, artifact hashes and raw/gzip/Brotli sizes. Do not edit `src/generated/ku-web/` or Rust caches manually. Any failed step stops the build.
-
-When updating, verify the new release, update the website version data/package version, and review the adapter against the new tag. Explicitly run `npm run wasm -- --refresh-lock`, review the dependency changes and retain `crates/ku-web/release-Cargo.lock`. Normal builds always use `--locked`. Patch application failures or mismatched runtime identities must be corrected; do not bypass them with old generated assets. `node scripts/build-wasm.mjs --verify-release` performs only the read-only release check.
+The ordinary build checks the published tag and source commit against the website configuration. Prepublication mode requires the full configured commit in the local Git object store. Both modes compile the browser crate in a clean archive of that exact commit with its own Cargo.lock. Generated WASM, glue, manifest and worker are checked in the production output; the interpreter has a 128 MiB memory maximum. Source and asset hashes are in `dist/playground-build.json` and the matching engine manifest.
 
 ## Versions and content
 
 - `src/data/versions.json` controls displayed versions, download tags and historical documentation. Package and lockfile versions must match; the build checks this before rendering.
-- Current documentation is 0.0.20. Versions 0.0.19, 0.0.18 and 0.0.17 retain their own archived pages and URLs. Do not redirect an old version to current documentation or regenerate it from new content.
+- Current documentation is 0.0.22. Versions 0.0.21, 0.0.20, 0.0.19, 0.0.18 and 0.0.17 retain their own archived pages and URLs. Do not redirect an old version to current documentation or regenerate it from new content.
 - `src/data/archive-pages.json` records preserved historical pages. A missing page fails the build. Register a new archive explicitly; do not regenerate this inventory from an incomplete directory.
 - The site supports 16 languages; detailed module references are maintained first in Simplified Chinese and English. Check and run changed examples with the matching Ku release.
 - Language changes preserve the document version and topic. Missing translations use the matching English document with an explicit notice. Version changes retain an available matching document or use that version’s documentation entry. Both preserve queries and valid target anchors.
-- Installation pages link to the three published platform bundles. Do not advertise unavailable installers or download URLs.
+- Keep one primary link per action. The home page keeps only Install Ku. Leave previously removed actions, including first-program and full-service links, off the home page.
+- Use the current release in `Downloads.astro`. Keep the standard docs table with archive filenames and JSON manifest links for macOS, Linux and Windows (MSVC), in that order. Keep Windows GNU and checksums collapsed. Downloads must work without JavaScript. Preserve the existing layout and styles for content edits unless a redesign is explicitly requested. Remove redundant elements without adding replacements.
+- Put requirements beside the relevant steps. Avoid repeated explanations, badges and visible copy added for feature promotion or SEO. Check both languages, themes and mobile and desktop layouts before deployment.
 - The WeChat donation image lives at `public/images/wechat-donation.png` and is shared by the Support Ku page and the repository's root Chinese and English READMEs. Keep the original image unchanged. Feedback goes to GitHub Issues or `kagura.gc@qq.com`.
 
 `dist/`, `.astro/` and `node_modules/` are not source files. Install from the lockfile and retain the postinstall versioning patch that protects existing multilingual archives.

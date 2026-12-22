@@ -1,8 +1,8 @@
 ---
 title: 'Tasks and async calls'
 description: 'Task startup, await, errors and lifetime.'
-kuVersion: '0.0.20'
-verifiedAt: '2026-10-28'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources: ['docs/concurrency.md', 'docs/semantics.md']
 sidebar:
   order: 1
@@ -28,7 +28,9 @@ async fn main(): null! {
 }
 ```
 
-Expected output: `40`, then `42`. This program also fits the 0.0.20 native Task subset. Compile with `ku build --backend c tasks.ku -o tasks`; choose `tasks.exe` on Windows. This does not demonstrate asynchronous access to every library.
+Expected output: `40`, then `42`. This program also fits the 0.0.22 native Task subset. Compile with `ku build --backend c tasks.ku -o tasks`; choose `tasks.exe` on Windows. This does not demonstrate asynchronous access to every library.
+
+[Async text processing and floating-point results](/en/docs/local-tools/)
 
 ## Transfer data
 
@@ -36,17 +38,17 @@ Owned arguments transfer ownership into an async call. Clone explicitly if the c
 
 ## Operations that can wait
 
-This table applies to **0.0.20**. The default runner follows the interpreter; native Task uses a separate bounded typed subset.
+This table applies to **0.0.22**. `ku build --backend runner` follows the interpreter; native Task uses a separate bounded typed subset.
 
-| Operation                 | Interpreter / default runner                               | Restricted native Task                                                                                              |
-| ------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| async calls and await     | Single-use Tasks                                           | Listed combinations of primitives, strings, flat arrays, single-layer Results, and function values                  |
-| Integer `time.sleep(ms)?` | Blocking-worker wait                                       | Driver timer; no file background worker occupied                                                                    |
-| Files and directories     | Interpreter operations; not a blanket suspension guarantee | `read/try_read/write/try_write/exists/read_dir` through a fixed background pool                                     |
-| TCP / TLS client          | No corresponding native client                             | Local `net.client/read/write/close` through the fixed background pool; TLS requires a matching pack                 |
-| HTTP                      | Separate HTTP I/O thread, serial Ku handlers               | Named async HTTP handlers with supported request/response types; not a general Task HTTP client                     |
-| Database                  | No database access                                         | Supported PG query suspension within named async HTTP handlers; no general asynchronous Redis/MySQL API             |
-| JSON / dynamic values     | General JSON encode/decode                                 | Encode scalar object literals only; no general JSON decode, arbitrary dynamic heap combinations, or Task containers |
+| Operation                 | Interpreter / Runner (`--backend runner`)                  | Restricted native Task                                                                              |
+| ------------------------- | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| async calls and await     | Single-use Tasks                                           | Floating-point results, strings, nested arrays, Results and supported map callbacks                 |
+| Integer `time.sleep(ms)?` | Blocking-worker wait                                       | Driver timer; no file background worker occupied                                                    |
+| Files and directories     | Interpreter operations; not a blanket suspension guarantee | `read/try_read/write/try_write/exists/read_dir` through a fixed background pool                     |
+| TCP / TLS client          | No corresponding native client                             | Local `net.client/read/write/close` through the fixed background pool; TLS requires a matching pack |
+| HTTP                      | Separate HTTP I/O thread, serial Ku handlers               | Named async HTTP handlers with supported request/response types; not a general Task HTTP client     |
+| Database                  | Supported PG operations with matching libpq                | Selected async PG queries and named async HTTP handlers; no general asynchronous Redis/MySQL API    |
+| JSON / dynamic values     | General JSON encode/decode                                 | Decode local values, read string keys, retain across waits and re-encode                            |
 
 File, TCP, and TLS operations already inside the OS or a foreign library cannot be forcibly killed. Resources return only after the real operation finishes and late results are cleaned up. Native Task connections and bytes must remain local to the current frame; they cannot be Task arguments, return values, or container elements.
 
@@ -60,4 +62,4 @@ When an owning scope exits, unfinished child Tasks it still owns receive cancell
 
 Cancellation and timeout are control termination, not ordinary Results caught as business errors. Cancellation cleanup cannot create Tasks, await, or submit new timers, network waits, or blocking jobs. Cancelling a Task does not prove that an already started OS operation has undone its side effects.
 
-`ku supervise` controls whole-program workers rather than Task handles. See [support and process limits](/en/docs/support/) and the detailed [concurrency reference](https://github.com/fengyanweb/ku/blob/v0.0.20/docs/concurrency.md).
+`ku supervise` controls whole-program workers rather than Task handles. See [support and process limits](/en/docs/support/) and the detailed [concurrency reference](https://github.com/fengyanweb/ku/blob/v0.0.22/docs/concurrency.md).

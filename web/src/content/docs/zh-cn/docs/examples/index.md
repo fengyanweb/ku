@@ -1,8 +1,8 @@
 ---
 title: '示例集'
 description: '按任务查找可以运行的 Ku 示例。'
-kuVersion: '0.0.20'
-verifiedAt: '2026-10-28'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources: ['examples/README.md', 'examples/http_server.ku', 'examples/json.ku']
 ---
 
@@ -21,7 +21,9 @@ sources: ['examples/README.md', 'examples/http_server.ku', 'examples/json.ku']
 | 数据库查询      | [PG / Redis / MySQL](/zh-cn/docs/stdlib/database/)；native C 与真实服务       |
 | 二进制与 TCP    | [bytes](/zh-cn/docs/stdlib/bytes/) / [net](/zh-cn/docs/stdlib/net/)；native C |
 
-仓库 [examples 目录](https://github.com/fengyanweb/ku/tree/v0.0.20/examples)还有更完整的应用示例。
+仓库 [examples 目录](https://github.com/fengyanweb/ku/tree/v0.0.22/examples)还有更完整的应用示例。
+
+[泛型、联合类型与闭包的完整示例](/zh-cn/docs/local-tools/)
 
 ## Native Task 示例
 

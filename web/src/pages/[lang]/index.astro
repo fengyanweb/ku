@@ -46,18 +46,11 @@ const resourceLabels = [
       </h1>
       <p class="hero-description">{t.heroDescription}</p>
       <div class="hero-actions">
-        <a
-          class="button button-primary"
-          href={`/${lang}/docs/getting-started/`}
-        >
-          {t.start}
+        <a class="button button-primary" href={`/${lang}/docs/install/`}>
+          {t.install}
           <span aria-hidden="true">↗</span>
         </a>
       </div>
-      <p class="hero-note">
-        <span class="tiny-cross">+</span>
-        <a href={`/${lang}/docs/support/`}>{t.heroNote}</a>
-      </p>
     </div>
     <div class="hero-code-area" dir="ltr">
       <div class="code-margin">
@@ -145,7 +138,7 @@ const resourceLabels = [
       <p>{t.approachDescription}</p>
     </div>
     <div class="feature-list">
-      {t.features.map(([title, description, label, href], index) => (
+      {t.features.map(([title, description], index) => (
         <article>
           <span class="feature-number" dir="ltr">
             {String(index + 1).padStart(2, '0')}
@@ -153,10 +146,6 @@ const resourceLabels = [
           <div>
             <h3>{title}</h3>
             <p>{description}</p>
-            <a class="text-link" href={topicPath(href)}>
-              {label}
-              <span aria-hidden="true">→</span>
-            </a>
           </div>
         </article>
       ))}
@@ -234,16 +223,10 @@ const resourceLabels = [
   </section>
   <section class="learn-section shell" aria-labelledby="learn-title">
     <div class="learn-heading">
-      <div>
-        <p class="eyebrow" dir="ltr">
-          04 — FIND YOUR WAY
-        </p>
-        <h2 id="learn-title">{t.learnTitle}</h2>
-      </div>
-      <a class="text-link" href={`/${lang}/docs/install/`}>
-        {t.install}
-        <span aria-hidden="true">↗</span>
-      </a>
+      <p class="eyebrow" dir="ltr">
+        04 — FIND YOUR WAY
+      </p>
+      <h2 id="learn-title">{t.learnTitle}</h2>
     </div>
     <div class="resource-grid">
       {t.resources.map(([title, description, href], index) => (
@@ -271,10 +254,6 @@ const resourceLabels = [
         </p>
         <h2>{t.projectTitle}</h2>
         <p>{t.projectDescription}</p>
-        <div class="project-actions">
-          <a href={project.repository}>{t.github} ↗</a>
-          <a href={`/${lang}/releases/`}>{t.releases} →</a>
-        </div>
         <small>
           <a href={`/${lang}/docs/project/`}>{t.license}</a>
         </small>

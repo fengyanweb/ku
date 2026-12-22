@@ -1,8 +1,8 @@
 ---
 title: 'Examples'
 description: 'Find runnable Ku examples by task.'
-kuVersion: '0.0.20'
-verifiedAt: '2026-10-28'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources: ['examples/README.md', 'examples/http_server.ku', 'examples/json.ku']
 ---
 
@@ -21,7 +21,9 @@ Examples are organized by task. Each linked page supplies a complete program, ex
 | Database queries            | [PG / Redis / MySQL](/en/docs/stdlib/database/); native C and real services      |
 | Binary data and TCP         | [bytes](/en/docs/stdlib/bytes/) / [net](/en/docs/stdlib/net/); native C          |
 
-The repository's [examples directory](https://github.com/fengyanweb/ku/tree/v0.0.20/examples) contains larger examples.
+The repository's [examples directory](https://github.com/fengyanweb/ku/tree/v0.0.22/examples) contains larger examples.
+
+[Complete generics, unions and closure examples](/en/docs/local-tools/)
 
 ## Native Task examples
 

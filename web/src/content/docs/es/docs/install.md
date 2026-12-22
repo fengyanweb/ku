@@ -1,28 +1,43 @@
 ---
 title: 'Instalación y descargas'
-description: 'Descarga Ku 0.0.20 para tu equipo. Cada paquete incluye la herramienta de línea de comandos, el intérprete y la extensión de VS Code.'
-kuVersion: '0.0.20'
-verifiedAt: '2026-11-09'
+description: 'Instalación y descargas · Ku 0.0.22'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources:
   [
     'Cargo.toml',
-    'docs/v0.0.20.md',
+    'docs/v0.0.22.md',
     'docs/history.md',
     '.github/scripts/export-release.py',
   ]
 ---
 
-Descarga **Ku 0.0.20** para tu equipo. Cada paquete incluye la herramienta de línea de comandos, el intérprete y la extensión de VS Code.
-
 ## 1. Descargar Ku
 
-| Sistema | Arquitectura          | Descargar                                                                                                                          |
-| ------- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| macOS   | Apple Silicon / ARM64 | [Descargar macOS (.tar.gz)](https://github.com/fengyanweb/ku/releases/download/v0.0.20/ku-v0.0.20-aarch64-apple-darwin.tar.gz)     |
-| Windows | x64                   | [Descargar Windows (.tar.gz)](https://github.com/fengyanweb/ku/releases/download/v0.0.20/ku-v0.0.20-x86_64-pc-windows-msvc.tar.gz) |
-| Linux   | x64 / GNU             | [Descargar Linux (.tar.gz)](https://github.com/fengyanweb/ku/releases/download/v0.0.20/ku-v0.0.20-x86_64-unknown-linux-gnu.tar.gz) |
+| Sistema | Descargar                                                                                             | JSON                                                                                      |
+| ------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| macOS   | [ku-0.0.22-macos-arm64.tar.xz](https://ku-lang.com/download/v0.0.22/ku-0.0.22-macos-arm64.tar.xz)     | [JSON](https://ku-lang.com/download/v0.0.22/ku-0.0.22-macos-arm64.tar.xz.manifest.json)   |
+| Linux   | [ku-0.0.22-linux-x64-gnu.tar.xz](https://ku-lang.com/download/v0.0.22/ku-0.0.22-linux-x64-gnu.tar.xz) | [JSON](https://ku-lang.com/download/v0.0.22/ku-0.0.22-linux-x64-gnu.tar.xz.manifest.json) |
+| Windows | [ku-0.0.22-windows-x64-msvc.zip](https://ku-lang.com/download/v0.0.22/ku-0.0.22-windows-x64-msvc.zip) | [JSON](https://ku-lang.com/download/v0.0.22/ku-0.0.22-windows-x64-msvc.zip.manifest.json) |
+
+<details>
+<summary>Otras descargas y sumas de verificación</summary>
+
+Windows x64 · GNU / MinGW-w64 · [ku-0.0.22-windows-x64-gnu.zip](https://ku-lang.com/download/v0.0.22/ku-0.0.22-windows-x64-gnu.zip) · [JSON](https://ku-lang.com/download/v0.0.22/ku-0.0.22-windows-x64-gnu.zip.manifest.json)
+
+[SHA256SUMS](https://ku-lang.com/download/v0.0.22/SHA256SUMS) · [GitHub Releases](https://github.com/fengyanweb/ku/releases/tag/v0.0.22) · [kudl.baiduc.fun](https://kudl.baiduc.fun/)
+
+- macOS · `shasum -a 256 <file>`
+- Linux · `sha256sum <file>`
+- Windows · `Get-FileHash -Algorithm SHA256 <file>`
+
+</details>
 
 ## 2. Extraer y ejecutar
+
+macOS ARM64 (Apple Silicon) · Linux x64 GNU · Windows x64 MSVC
+
+macOS / Linux · `tar -xf <file>.tar.xz`
 
 Extrae el **paquete completo** en una carpeta vacía, por ejemplo `ku` dentro de tu carpeta de usuario. Conserva todos los archivos juntos; no muevas solo el ejecutable. Abre una terminal en esa carpeta.
 
@@ -38,7 +53,7 @@ Windows PowerShell:
 .\ku.exe --version
 ```
 
-Debe aparecer `ku 0.0.20`. Ya puedes ejecutar y comprobar archivos `.ku`; estas operaciones no requieren instalar Rust.
+Debe aparecer `ku 0.0.22`. Ya puedes ejecutar y comprobar archivos `.ku`; estas operaciones no requieren instalar Rust.
 
 <details>
 <summary>Opcional: usar ku desde cualquier carpeta</summary>
@@ -57,21 +72,14 @@ Abre una terminal nueva y ejecuta `ku --version`.
 
 ## 3. Instalar la extensión de VS Code
 
-En la vista Extensiones de VS Code, selecciona **… → Instalar desde VSIX…**, abre `ku-language-0.0.20.vsix` en la carpeta extraída y recarga la ventana.
+[VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=ku-lang.ku-language) · [ku-language-0.0.22.vsix](https://github.com/fengyanweb/ku/releases/download/v0.0.22/ku-language-0.0.22.vsix)
 
 Si Ku no está en `PATH`, establece `ku.executablePath` en la ruta completa de `ku` (`ku.exe` en Windows).
 
 <details>
-<summary>Comprobar la descarga</summary>
-
-Compara el SHA-256 del paquete con [SHA256SUMS](https://github.com/fengyanweb/ku/releases/download/v0.0.20/SHA256SUMS). La [página de la versión](https://github.com/fengyanweb/ku/releases/tag/v0.0.20) también ofrece un `.manifest.json` por paquete con las sumas de los archivos. Consulta `README-INSTALL.md` dentro del paquete para más información.
-
-</details>
-
-<details>
 <summary>Compilar tus propios programas Ku</summary>
 
-`ku run` y `ku check` no requieren Rust. `ku build` necesita un enlazador del sistema y la identidad exacta del compilador Rust registrada por el SDK instalado; los paquetes v0.0.20 usan **Rust 1.99.1**. `ku build --backend c` necesita un compilador C y un enlazador para el destino. Los programas nativos de base de datos también necesitan bibliotecas cliente compatibles, que no se incluyen.
+`ku run` y `ku check` no requieren Rust. `ku build --backend runner` necesita un enlazador del sistema y la identidad exacta del compilador Rust registrada por el SDK instalado; los paquetes v0.0.22 usan **Rust 1.99.1**. `ku build --backend c` necesita un compilador C y un enlazador para el destino. Los programas nativos de base de datos también necesitan bibliotecas cliente compatibles, que no se incluyen.
 
 </details>
 

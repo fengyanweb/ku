@@ -1,14 +1,16 @@
 ---
 title: 文件与目录
 description: 使用 std.fs 读写 UTF-8 文件、判断路径状态和读取目录。
-kuVersion: '0.0.20'
-verifiedAt: '2026-10-23'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources: ['src/stdlib/fs.rs', 'src/stdlib/metadata.rs', 'docs/syntax.md']
 sidebar:
   order: 5
 ---
 
 通过 `import fs from "std.fs"` 导入。相对路径按当前 `.ku` 源文件所在目录解析，不是按终端当前目录；绝对路径保持绝对路径。
+
+用 `fs.size(path)?` 获取字节数，`fs.modified_unix(path)?` 读取修改时间。需要避免覆盖时，使用 `fs.write_new`、`fs.copy_new` 或 `fs.move_new`，目标已存在会返回错误。
 
 ## 写入、读取与目录列表
 
@@ -42,14 +44,19 @@ fn main(): null! {
 
 `T!` 表示 Result。输入参数为只读；读取结果为独立持有的字符串，目录结果为独立持有的数组。
 
-| 调用                               | 返回     | 行为                                                  |
-| ---------------------------------- | -------- | ----------------------------------------------------- |
-| `fs.read(path:str)`                | `str!`   | 读取 UTF-8 文件                                       |
-| `fs.try_read(path:str)`            | `str!`   | `read` 的兼容别名                                     |
-| `fs.write(path:str, text:str)`     | `null!`  | 创建或截断文件，写入 UTF-8 文本                       |
-| `fs.try_write(path:str, text:str)` | `null!`  | `write` 的兼容别名                                    |
-| `fs.exists(path:str)`              | bool     | 能读取文件、目录或跟随后有效链接的 metadata 时为 true |
-| `fs.read_dir(path:str)`            | `[str]!` | 读取一层目录，按路径排序返回                          |
+| 调用                                                | 返回     | 行为                                                  |
+| --------------------------------------------------- | -------- | ----------------------------------------------------- |
+| `fs.read(path:str)`                                 | `str!`   | 读取 UTF-8 文件                                       |
+| `fs.try_read(path:str)`                             | `str!`   | `read` 的兼容别名                                     |
+| `fs.write(path:str, text:str)`                      | `null!`  | 创建或截断文件，写入 UTF-8 文本                       |
+| `fs.try_write(path:str, text:str)`                  | `null!`  | `write` 的兼容别名                                    |
+| `fs.exists(path:str)`                               | bool     | 能读取文件、目录或跟随后有效链接的 metadata 时为 true |
+| `fs.read_dir(path:str)`                             | `[str]!` | 读取一层目录，按路径排序返回                          |
+| `fs.cwd()`                                          | `str!`   | 当前工作目录。                                        |
+| `fs.is_file(path)`、`fs.is_dir(path)`               | `bool`   | 检查路径类型。                                        |
+| `fs.mkdir(path)`                                    | `null!`  | 创建目录。                                            |
+| `fs.temp_file(dir)`、`fs.temp_dir(dir)`             | `str!`   | 创建临时文件或目录，返回路径。                        |
+| `fs.remove_file(path)`、`fs.remove_empty_dir(path)` | `null!`  | 删除文件或空目录。                                    |
 
 `write` 不自动创建父目录、不追加内容，也不承诺原子替换；执行中断时可能已产生部分外部写入。`read_dir` 不递归，会同时包含文件和目录。返回的是解析后目录与条目名组成的路径，不只是文件名；不表示路径规范化或限制符号链接范围。
 
@@ -66,8 +73,8 @@ fn main(): null! {
 
 文件错误的 `domain` 为 `fs`，常见 `code` 为 `read_failed`、`file_too_large`、`write_failed`、`content_too_large`、`read_dir_failed`；分配或资源失败可能有对应路径的错误。非法 UTF-8 会报错，不会进行有损转换。`try_read/try_write` 不改变返回类型，也不会把失败变成默认值。
 
-使用 `?` 或示例中的 `try/catch` 处理错误。本模块目前没有公开的二进制文件、删除、重命名、创建目录或原子写入操作；二进制缓冲见[标准库目录](/zh-cn/docs/stdlib/)。
+使用 `?` 或示例中的 `try/catch` 处理错误。二进制缓冲见[标准库目录](/zh-cn/docs/stdlib/)。
 
 ## 执行支持
 
-六个接口支持解释器、默认打包 runner 和同步 native C。受限 native Task 路径也通过固定容量的后台池支持这些文件和目录操作，调用本身可挂起，无需额外 `await`。取消不能撤回已经执行的 OS 操作，native Task 在 `finally` 中不允许提交这类操作。LLVM 不提供完整文件模块。
+读取、写入、列目录和检查路径这六个基础接口支持解释器、`ku build --backend runner` 和同步 native C。受限 native Task 路径也通过固定容量的后台池支持这些文件和目录操作，调用本身可挂起，无需额外 `await`。取消不能撤回已经执行的 OS 操作，native Task 在 `finally` 中不允许提交这类操作。LLVM 不提供完整文件模块。

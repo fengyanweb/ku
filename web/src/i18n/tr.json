@@ -23,14 +23,10 @@
   "project": "Hakkında ve lisans",
   "support": "Destek matrisi",
   "reportIssue": "Sorun bildir",
-  "experimental": "Deneysel. Üretim için değil.",
-  "sourceAvailable": "Kaynak görüntülenebilir",
   "development": "Sürüm",
   "heroTitle": ["Fikirlerinizi", "yazın, diliniz", "Ku."],
   "heroDescription": "Ku, açık sahiplik ve hata yönetimi sunan bir programlama dilidir. Yorumlayıcıyla başlayın veya desteklenen programları C arka ucuyla yerel yürütülebilir dosyalara derleyin.",
-  "start": "Ku yazmaya başlayın",
   "explore": "Dili keşfedin",
-  "heroNote": "Ku deneysel bir dildir. Desteklenen yürütme yollarını ve bilinen sorunları inceleyin.",
   "interpreter": "Yorumlayıcı",
   "viewSource": "Kaynağı görüntüle",
   "principle": "Kaynakların sahibini ve hata yollarını görünür kılın.",
@@ -39,21 +35,15 @@
   "features": [
     [
       "Anlaşılır kod. Açık hatalar.",
-      "İlk atamada değişken bildirin, işlevler ve yapılandırılmış verilerle programı düzenleyin; hataları Result ve ? ile ele alın.",
-      "Dil kılavuzu",
-      "docs/install"
+      "İlk atamada değişken bildirin, işlevler ve yapılandırılmış verilerle programı düzenleyin; hataları Result ve ? ile ele alın."
     ],
     [
       "Sahipliği görünür kılın.",
-      "Owned değerler varsayılan olarak taşınır ve sahip kapsamı bittiğinde belirlenimci biçimde bırakılır. .clone() ile kopyalayın; eşzamanlı salt okunur ödünç alma parametre imzasına bağlıdır.",
-      "Sahiplik ve ödünç alma",
-      "docs/guide/language"
+      "Owned değerler varsayılan olarak taşınır ve sahip kapsamı bittiğinde belirlenimci biçimde bırakılır. .clone() ile kopyalayın; eşzamanlı salt okunur ödünç alma parametre imzasına bağlıdır."
     ],
     [
       "Yürütme yolunu seçin.",
-      "Yorumlayıcıyla çalıştırın, runner oluşturun veya desteklenen programları C ile derleyin. Alt kümeler ve araçlar destek tablosundadır.",
-      "Araçları keşfedin",
-      "docs/support"
+      "Yorumlayıcıyla çalıştırın, runner oluşturun veya desteklenen programları C ile derleyin. Alt kümeler ve araçlar destek tablosundadır."
     ]
   ],
   "practiceTitle": ["Tanıdık veriler.", "Açık hatalar."],
@@ -86,7 +76,6 @@
   ],
   "projectTitle": "İlk programınızla başlayın.",
   "projectDescription": "Dil kılavuzunu, standart kitaplığı ve örnekleri inceleyin veya GitHub üzerinden sorun bildirin.",
-  "github": "GitHub üzerinde keşfedin",
   "license": "Apache-2.0 lisansı. LICENSE ve NOTICE dosyalarına bakın.",
   "verified": "Doğrulandı",
   "limitations": "Destek ve sınırlamalar",

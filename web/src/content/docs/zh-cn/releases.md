@@ -1,16 +1,35 @@
 ---
 title: '版本与发布记录'
 description: '公开版本 · Ku'
-kuVersion: '0.0.20'
-verifiedAt: '2026-11-09'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources: ['docs/history.md', 'docs/v0.0.17.md', 'docs/v0.0.18.md']
 ---
+
+## 0.0.22
+
+- 在同步入口用 `cli.args()?` 读取命令行参数。`ku fmt --check` 可以检查项目格式，`ku test` 会发现并执行测试文件。
+- 原生构建支持更多泛型、联合类型、闭包和数组组合。异步函数可以处理浮点返回值、分割文本并映射数组中的元素。
+- `fs.write_new`、`fs.copy_new` 和 `fs.move_new` 遇到已有目标时返回错误。统计库和流式 CSV 工具可在源码的 `apps` 目录中找到。
+- 使用 macOS 默认 Apple Command Line Tools 时，重复构建可复用通过校验的原生产物。更换 SDK 后请重新构建项目。
+- VS Code 扩展改进了 `await` 后的函数签名、悬停提示和定义跳转。macOS 与 Linux 安装包使用 XZ 压缩。
+- 非法 JSON 的报错前缀已统一。如果脚本依赖完整错误文本，请检查错误类别和字节位置。
+
+[本地工具与异步服务示例](/zh-cn/docs/local-tools/)
+
+## 0.0.21
+
+默认构建生成原生可执行文件，需要目标平台的 C 编译器。可用 `--backend runner` 显式构建 Runner，需要匹配 SDK 的 Rust 工具链。本版提供终端 `input()`、字段拼写建议和锁定依赖构建，可通过本地适配器调用 C、C++、Python、Rust、Go 和 JavaScript 库。可从[完整的异步 HTTP 与 PostgreSQL 服务示例](https://github.com/fengyanweb/ku/blob/v0.0.21/examples/http_pg.README.md)开始。
+
+升级后请重新构建应用。Ku 0.x 不保证跨版本的源码、生成 C 或外部函数 ABI 兼容性。搬移使用外库的应用时，请将 `ku-runtime.d` 和可执行文件放在同一目录。
+
+[下载安装](/zh-cn/v0.0.21/docs/install/) · [外库接入](/zh-cn/v0.0.21/docs/guide/foreign-libraries/) · [VS Code](/zh-cn/v0.0.21/docs/tools/vscode/)
 
 ## 0.0.20
 
 Ku 0.0.20 汇集已采用的运行时修复，以及 CLI、SDK 和 VS Code 工具改进。新发行包使用 Rust 1.99.1；默认构建要求编译器身份与已安装 SDK 的记录完全匹配。升级后请重新构建 native 程序。JSON 默认实现保持不变。
 
-[Release · SHA256SUMS](https://github.com/fengyanweb/ku/releases/tag/v0.0.20) · [安装](/zh-cn/docs/install/) · [完整说明](https://github.com/fengyanweb/ku/blob/v0.0.20/docs/v0.0.20.md)
+[Release · SHA256SUMS](https://github.com/fengyanweb/ku/releases/tag/v0.0.20) · [安装](/zh-cn/v0.0.20/docs/install/) · [完整说明](https://github.com/fengyanweb/ku/blob/v0.0.20/docs/v0.0.20.md)
 
 ## 0.0.19
 

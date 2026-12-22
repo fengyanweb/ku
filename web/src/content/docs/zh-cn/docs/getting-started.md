@@ -1,12 +1,12 @@
 ---
 title: 快速开始
 description: 用 Ku 编写 Hello Ku，检查源码并了解解释运行与构建的区别。
-kuVersion: '0.0.20'
-verifiedAt: '2026-10-30'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources: ['examples/hello.ku', 'README.md', 'docs/syntax.md', 'docs/v0.0.19.md']
 ---
 
-先完成[安装](/zh-cn/docs/install/)，运行 `ku -v`（等价于 `ku --version`），确认输出 `ku 0.0.20`。
+先完成[安装](/zh-cn/docs/install/)，运行 `ku -v`（等价于 `ku --version`），确认输出 `ku 0.0.22`。
 
 ## 写下第一个程序
 
@@ -54,21 +54,12 @@ println(count)
 
 ## 构建可执行文件
 
-安装页列出了构建工具前置要求。默认构建：
+默认构建生成原生可执行文件。需要显式构建 Runner 时使用第二条命令。在 Windows 上，输出文件名应带 .exe 后缀。
 
 ```sh
-ku build hello.ku
+ku build --release hello.ku -o hello
+ku build --release --backend runner hello.ku -o hello-runner
 ```
-
-默认后端生成解释器打包型可执行文件。native C 后端需要单独的 C 编译器：
-
-```sh
-ku build --backend c hello.ku
-```
-
-默认输出位于 `.ku/build/<profile>/`；以实际 CLI 输出路径为准。两种构建方式的覆盖范围不同，不能把 `ku check` 成功当作 native 编译成功。
-
-注意：`ku build --native hello.ku` **不带 `-o` 时只生成 C 源码**，不执行链接。首个项目建议使用上面的 `--backend c` 形式。
 
 ## 创建项目
 
@@ -82,7 +73,5 @@ ku run
 ```
 
 `-t` 是 `--template` 的简写，`ku init -t basic` 可初始化当前空目录。包通过 `ku.mod` 指定入口。`ku create --list` 查看真实模板列表；当前没有 `ku test` 或 `ku fmt` 命令。
-
-继续阅读[语言指南](/zh-cn/docs/guide/language/)、[错误与排查](/zh-cn/docs/guide/errors/)和[后端支持](/zh-cn/docs/support/)。
 
 其他命令的完整形式与简写见[命令行参考](/zh-cn/docs/tools/cli/)。

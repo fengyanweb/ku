@@ -1,14 +1,16 @@
 ---
 title: Arrays
 description: Typed arrays, lookup, mapping, and non-mutating collection operations.
-kuVersion: '0.0.20'
-verifiedAt: '2026-10-28'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources: ['src/stdlib/array.rs', 'src/stdlib/metadata.rs', 'docs/syntax.md']
 sidebar:
   order: 2
 ---
 
 An array holds values of one element type, written `[T]`. Indices start at zero. Use `try_get` when a missing index should be a recoverable error.
+
+For filtering, searching, reducing, pairing and grouping, install the [collections source package](https://github.com/fengyanweb/ku/tree/v0.0.22/apps/collections) and import `Filter`, `FindIndex`, `Reduce`, `Zip` or `GroupBy` as needed.
 
 ## Import
 
@@ -26,9 +28,10 @@ The module name is optional when using methods only. `map` is an instance method
 | `array.is_empty(values:[T])`           | `bool`        | Whether the count is zero.                                      |
 | `array.try_get(values:[T], index:int)` | `T!`          | Owned element value or `array/index_out_of_bounds`.             |
 | `array.push(values:[T], value:T)`      | `[T]`         | A new array containing one additional element.                  |
-| `array.concat(left:[T], right:[T])`    | `[T]`         | A new array containing both arrays. Interpreter only.           |
-| `array.first(values:[T])`              | `T` or `null` | First element, or null for an empty array. Interpreter only.    |
-| `array.last(values:[T])`               | `T` or `null` | Last element, or null for an empty array. Interpreter only.     |
+| `array.concat(left:[T], right:[T])`    | `[T]`         | A new array containing both arrays.                             |
+| `array.join(values:[str], sep:str)`    | `str`         | Insert the separator between adjacent strings.                  |
+| `array.first(values:[T])`              | `T` or `null` | First element, or null for an empty array.                      |
+| `array.last(values:[T])`               | `T` or `null` | Last element, or null for an empty array.                       |
 | `values.map(mapper)`                   | `[U]`         | Apply a function value to each element and collect its results. |
 
 `push` and `concat` do not modify their input arrays. They may copy elements and allocate a new array; they are not in-place append operations. A direct out-of-bounds `values[index]` is a runtime failure, whereas `try_get` returns a Result. Negative `try_get` indices also return an error.
@@ -68,4 +71,4 @@ Here `doubled` is known to have four elements, so `doubled[3]` reads directly. U
 
 ## Backend support
 
-The example works in the interpreter and synchronous native C. v0.0.20 native C supports `len`, `is_empty`, `try_get`, `push`, and `map` for supported element and callback types. It does not implement `first`, `last`, or `concat`. General object/function-valued arrays and native Task code have additional backend limits; a successful interpreter run alone does not prove native support.
+The callback determines the element type returned by `map`. Mapping integers to strings lets you call `join` on the result. Async functions support selected map callbacks under the usual ownership rules. [Mapping and capture examples](/en/docs/local-tools/)

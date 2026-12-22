@@ -1,16 +1,16 @@
 ---
 title: 'Command-line tools'
 description: 'Ku commands, complete shorthand reference, option scope and Runner requirements.'
-kuVersion: '0.0.20'
-verifiedAt: '2026-10-30'
+kuVersion: '0.0.22'
+verifiedAt: '2026-12-22'
 sources: ['src/cli.rs', 'docs/package.md', 'docs/process-execution.md']
 ---
 
-Use `ku -v` to print the version and `ku --help` for the installed CLI's top-level help.
+Use `ku -v` to print the version and `ku --help` for the installed CLI's top-level help. Native builds are the default.
 
-## Package install in the source build
+## Install dependencies
 
-`ku i [source]` is the top-level alias of `ku package install [source]`. Use `ku help package install` and the [public Git tutorial](https://github.com/fengyanweb/ku/blob/main/docs/package.en.md) with a source build. That build defaults to native C, and `--backend runner` selects the Runner explicitly. The stable 0.0.20 command table below retains its original defaults.
+Use `ku i ./vendor/my_lib` to add a local package. Use `ku i --locked --prod` to restore the production lock and `ku i --offline` to restore from verified local files. See the [foreign library guide](/en/docs/guide/foreign-libraries/).
 
 ## Everyday commands
 
@@ -33,7 +33,12 @@ ku ./hello.ku
 | `ku check main.ku`                              | Check without executing                                           |
 | `ku check --json main.ku`                       | Emit JSON Lines diagnostics; silent on success                    |
 | `ku run main.ku`                                | Interpret a program                                               |
-| `ku build main.ku`                              | Build using Debug / Runner defaults                               |
+| `ku run main.ku -- "销售 数据.csv"`             | Pass program arguments after `--`                                 |
+| `ku test`                                       | Discover and run project test files in isolation                  |
+| `ku fmt --check`                                | Check formatting without editing files                            |
+| `ku fmt`                                        | Format files in place                                             |
+| `ku doctor`                                     | Check the toolchain and SDK                                       |
+| `ku build --backend c main.ku`                  | Native C build using the Debug profile                            |
 | `ku build --backend c --release main.ku -o app` | Compile and link a native C program                               |
 | `ku ir main.ku`                                 | Print optimized Ku IR                                             |
 | `ku llvm empty.ku`                              | Emit experimental LLVM text IR, not an executable                 |
@@ -75,19 +80,23 @@ Aliases apply only in the relevant command's option positions.
 
 Bare `ku` does not run a project; `ku run .` is not a project-directory shorthand. Implicit `ku ./hello.ku` accepts exactly that one path: no program arguments, `--offline` or `--locked`. Use `ku run --offline ./hello.ku` or `ku run --locked ./hello.ku` for dependency mode; do not combine the two modes.
 
-Prefix special filenames with a relative path, such as `ku ./-hello.ku`, or `ku .\-hello.ku` on Windows. Quote paths containing spaces or Chinese characters. There are no `ku r`, `ku b`, `ku c`, `ku --v` aliases or program-argv forwarding.
+Prefix special filenames with a relative path, such as `ku ./-hello.ku`, or `ku .\-hello.ku` on Windows. Quote paths containing spaces or Chinese characters. There are no `ku r`, `ku b`, `ku c`, `ku --v` aliases.
+
+Read arguments with `cli.args()?` in a synchronous entry point and pass them to async functions as needed. Use `input()` for standard input. [See examples for arguments and tests](/en/docs/local-tools/).
+
+With the default Apple Command Line Tools on macOS, a repeat build can reuse the native output after checking inputs, the toolchain and the existing executable. An edit can still trigger compilation of the whole C file.
 
 ## Which artifact is built?
 
-| Invocation                                       | Artifact and requirements                                                                                                             |
-| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `ku build hello.ku`                              | Default Debug / Runner: a Rust wrapper packages interpreter execution; requires Rust matching the bundled runtime and a system linker |
-| `ku build --backend c --release hello.ku -o app` | A native C executable; requires a supported C compiler/linker and native libraries used by the program                                |
-| `ku build --emit-c hello.ku`                     | Still Runner by default, with additional C output; neither a C-only build nor a workaround for mismatched Runner toolchains           |
-| `ku build --backend llvm empty.ku`               | Currently LLVM text IR, without a complete executable-linking path                                                                    |
-| `ku package pack`                                | A source distribution, distinct from the program artifacts above                                                                      |
+| Invocation                                       | Artifact and requirements                                                                                                     |
+| ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
+| `ku build --backend runner hello.ku`             | Debug / Runner: a Rust wrapper packages interpreter execution; requires Rust matching the bundled runtime and a system linker |
+| `ku build --backend c --release hello.ku -o app` | A native C executable; requires a supported C compiler/linker and native libraries used by the program                        |
+| `ku build --backend runner --emit-c hello.ku`    | Runner with additional C output; neither a C-only build nor a workaround for mismatched Runner toolchains                     |
+| `ku build --backend llvm empty.ku`               | Currently LLVM text IR, without a complete executable-linking path                                                            |
+| `ku package pack`                                | A source distribution, distinct from the program artifacts above                                                              |
 
-`check`, `run` and implicit execution need no Rust/C compiler. Runner embeds the entry file only; local imports still need their original module sources at runtime. Native C expands the import graph into a program independent of Ku source. Default output is under `.ku/build/<profile>/`; use the actual path printed by the CLI. Give Windows executables an `.exe` suffix.
+Use `ku doctor --backend runner --json` to inspect the installed SDK and Rust toolchain. Distribute `ku-runtime.d` with applications using foreign libraries.
 
 The LLVM examples use `empty.ku` containing `fn main() {}`. This prototype supports a subset of syntax and built-ins; `--backend llvm` writes text IR and returns nonzero because executable linking is not supported.
 
