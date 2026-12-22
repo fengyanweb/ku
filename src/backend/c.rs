@@ -18884,6 +18884,8 @@ fn c_ident(name: &str) -> String {
                 | "abort" | "exit" | "malloc" | "free" | "fprintf" | "fputc"
                 // GNU string.h and POSIX libgen.h declare these path functions.
                 | "basename" | "dirname"
+                // POSIX system headers can include sys/select.h transitively.
+                | "select" | "pselect"
         )
     {
         output.insert_str(0, ESCAPE_PREFIX);

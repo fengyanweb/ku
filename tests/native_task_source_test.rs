@@ -3164,13 +3164,39 @@ fn native_task_sleep_recognizes_only_imported_unshadowed_std_time_integer_calls(
         );
         assert_ne!(waits[0].0, waits[0].1);
     }
+    // Reading the clock is a synchronous scalar operation, never a suspension.
+    use ku::ir::task::{TaskCollectionOperation, TaskOp, TaskTime};
+    let source =
+        "import time from \"std.time\"\nasync fn main(): null! { time.now() return ok(null) }";
+    let ast = Parser::new(Lexer::new(source).lex().unwrap())
+        .parse_program()
+        .unwrap();
+    let native = task_lower::lower_program(&ast).unwrap();
+    let states = &native.tasks.functions[native.entry.0].states;
+    assert!(states
+        .iter()
+        .all(|s| !matches!(s.terminator, TaskTerminator::Timer { .. })));
+    assert_eq!(
+        states
+            .iter()
+            .flat_map(|s| &s.operations)
+            .filter(|op| matches!(
+                op,
+                TaskOp::Collection {
+                    operation: TaskCollectionOperation::Time(TaskTime::Now),
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
     for source in [
         "async fn main(): null! { time.sleep(0)? return ok(null) }",
         "import time from \"./time.ku\"\nasync fn main(): null! { time.sleep(0)? return ok(null) }",
         "import clock from \"std.time\"\nasync fn main(): null! { clock.sleep(0)? return ok(null) }",
         "import time from \"std.time\"\nasync fn main(): null! { time = 1 time.sleep(0)? return ok(null) }",
         "import time from \"std.time\"\nasync fn Child(time: int): null! { time.sleep(0)? return ok(null) } async fn main(): null! { return ok(null) }",
-        "import time from \"std.time\"\nasync fn main(): null! { time.now() return ok(null) }",
+        "import time from \"std.time\"\nasync fn main(): null! { time.now(1) return ok(null) }",
         "import time from \"std.time\"\nasync fn main(): null! { time.sleep(true)? return ok(null) }",
         "import time from \"std.time\"\nasync fn main(): null! { time.sleep({ milliseconds: 1 })? return ok(null) }",
     ] {
