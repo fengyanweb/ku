@@ -315,23 +315,34 @@ fn native_task_copy_assignment_raw_type_owned_task_and_declaration_gates_remain(
     );
     for source in [
         "async fn main(): null! { LIMIT = 1 LIMIT = 2 return ok(null) }",
+        "async fn main(): null! { LIMIT = 1 LIMIT += 1 return ok(null) }",
         "async fn Parent(value: int): null! { value = 2 return ok(null) } async fn main(): null! { return ok(null) }",
     ] {
         let error = Checker::new().check(&parsed(source)).unwrap_err();
         assert!(error.message.contains("cannot assign to immutable variable"), "{error}");
     }
-    for (body, diagnostic) in [
-        ("value = 1 value += 1", "this statement"),
-        ("value = 1 value++", "this statement"),
-        (
-            "try { println(1) } finally { while (false) { println(0) } }",
-            "loops inside a native Task finally body",
-        ),
-    ] {
+    for body in ["value = 1 value += 1", "value = 1 value++"] {
         let source = format!("async fn main(): null! {{ {body} return ok(null) }}");
-        let error = task_lower::lower_program(&checked(&source)).unwrap_err();
-        assert!(error.message.contains(diagnostic), "{error}");
+        let native = task_lower::lower_program(&checked(&source)).unwrap();
+        task::verify_and_plan(&native.tasks, TaskLimits::default()).unwrap();
+        let function = &native.tasks.functions[native.entry.0];
+        let ops = &function.states[function.entry.0].operations;
+        assert!(
+            ops.windows(2).any(|pair| matches!(pair, [
+            TaskOp::Binary { op: task::TaskBinaryOp::Add, dst, left, .. },
+            TaskOp::Copy { dst: target, src }
+        ] if dst == src && left == target && dst != target)),
+            "{body}: {ops:?}"
+        );
     }
+    let source = "async fn main(): null! { try { println(1) } finally { while (false) { println(0) } } return ok(null) }";
+    let error = task_lower::lower_program(&checked(source)).unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("loops inside a native Task finally body"),
+        "{error}"
+    );
 }
 
 #[test]
