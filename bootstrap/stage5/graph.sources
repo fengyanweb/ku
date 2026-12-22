@@ -1,0 +1,16 @@
+bootstrap/stage5/graph.ku
+apps/kit/src/path.ku
+bootstrap/stage1/lexer.ku
+bootstrap/stage1/token.ku
+bootstrap/stage3/imports.ku
+bootstrap/stage5/packages/stage.ku
+bootstrap/stage5/packages/interop.ku
+bootstrap/stage5/packages/manifest.ku
+bootstrap/stage5/packages/resolve.ku
+bootstrap/stage5/packages/tree.ku
+bootstrap/stage3/diagnostics.ku
+bootstrap/stage5/packages/cpp.ku
+bootstrap/stage5/packages/digest.ku
+bootstrap/stage5/packages/tree_stream.ku
+bootstrap/stage2/span.ku
+bootstrap/stage2/diagnostic.ku

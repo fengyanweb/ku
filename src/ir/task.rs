@@ -24,6 +24,43 @@ pub struct TaskProgram {
     pub functions: Vec<TaskFunction>,
 }
 
+impl TaskProgram {
+    pub(crate) fn uses_time_op(&self, method: TaskTime) -> bool {
+        self.functions
+            .iter()
+            .flat_map(|f| &f.states)
+            .flat_map(|s| &s.operations)
+            .any(|op| {
+                matches!(
+                    op,
+                    TaskOp::Collection {
+                        operation: TaskCollectionOperation::Time(kind),
+                        ..
+                    } if *kind == method
+                )
+            })
+    }
+
+    pub(crate) fn text_ops(&self) -> impl Iterator<Item = TaskText> + '_ {
+        self.functions
+            .iter()
+            .flat_map(|f| &f.states)
+            .flat_map(|s| &s.operations)
+            .filter_map(|op| match op {
+                TaskOp::Collection {
+                    operation: TaskCollectionOperation::Text(method),
+                    ..
+                } => Some(*method),
+                TaskOp::TextSpan { kind, .. } => Some(match kind {
+                    TaskSpan::TrimStep | TaskSpan::TrimCopy => TaskText::Trim,
+                    TaskSpan::Slice => TaskText::Slice,
+                    TaskSpan::Replace => TaskText::Replace,
+                }),
+                _ => None,
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskFunction {
     pub id: TaskFunctionId,
@@ -67,6 +104,8 @@ pub struct TaskState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskConstant {
     Int(i64),
+    /// Preserve signed zero and keep equality reflexive. Only finite literals are lowered.
+    FloatBits(u64),
     Bool(bool),
     Null,
     Str(String),
@@ -124,7 +163,12 @@ pub enum TaskPgResultOperation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskJsonOperation {
     Encode,
+    /// Eagerly evaluated, separate default. On a miss its string storage
+    /// moves to dst. A following Drop retires the original or empty slot.
+    GetOr(SlotId),
     Get,
+    /// Structural object lookup without ? returns a scalar, failing hard on a missing key.
+    RequiredGet,
     Take,
     AsInt,
     AsStr,
@@ -158,8 +202,117 @@ pub enum TaskBinaryOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskText {
+    Trim,
+    Lower,
+    Upper,
+    Split,
+    Lines,
+    Chars,
+    Join,
+    IndexOf,
+    StartsWith,
+    EndsWith,
+    ParseInt,
+    ParseFloat,
+    Slice,
+    Replace,
+}
+
+impl TaskText {
+    pub(crate) fn intrinsic(self) -> &'static str {
+        use TaskText::*;
+        match self {
+            Trim => "string.trim",
+            Lower => "string.lower",
+            Upper => "string.upper",
+            Split => "string.split",
+            Lines => "string.lines",
+            Chars => "string.chars",
+            Join => "array.join",
+            IndexOf => "string.index_of",
+            StartsWith => "string.starts_with",
+            EndsWith => "string.ends_with",
+            ParseInt => "string.parse_int",
+            ParseFloat => "string.parse_float",
+            Slice => "string.slice",
+            Replace => "string.replace",
+        }
+    }
+    pub(crate) fn signature(self) -> (IrType, bool, IrType) {
+        use TaskText::*;
+        let strings = || IrType::Array(Box::new(IrType::Str));
+        let number = |ty| IrType::Result(Box::new(ty));
+        match self {
+            Trim | Lower | Upper => (IrType::Str, false, IrType::Str),
+            Split | Lines | Chars => (IrType::Str, self == Split, strings()),
+            Join => (strings(), true, IrType::Str),
+            IndexOf => (IrType::Str, true, IrType::Int),
+            StartsWith | EndsWith => (IrType::Str, true, IrType::Bool),
+            ParseInt => (IrType::Str, false, number(IrType::Int)),
+            ParseFloat => (IrType::Str, false, number(IrType::Float)),
+            Slice => (IrType::Str, false, number(IrType::Str)),
+            Replace => (IrType::Str, true, IrType::Str),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskSpan {
+    TrimStep,
+    TrimCopy,
+    Slice,
+    Replace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskTime {
+    IsLeap,
+    DaysInMonth,
+    SteadyMillis,
+    Now,
+    UnixNow,
+    Instant,
+    FromUnix,
+    FromMillis,
+    Unix,
+    Millis,
+    Elapsed,
+    Compare,
+}
+
+impl TaskTime {
+    /// Arity, homogeneous input type, output type. Both lowering and untrusted
+    /// IR validation use the same signature. No clock value is an integer slot.
+    pub(crate) fn signature(self) -> (usize, IrType, IrType) {
+        let time = || IrType::Named(super::TIME_TYPE.into());
+        match self {
+            Self::IsLeap => (1, IrType::Int, IrType::Bool),
+            Self::DaysInMonth => (2, IrType::Int, IrType::Result(Box::new(IrType::Int))),
+            Self::SteadyMillis | Self::Now | Self::UnixNow => (0, IrType::Int, IrType::Int),
+            Self::Instant => (0, IrType::Int, time()),
+            Self::FromUnix | Self::FromMillis => (1, IrType::Int, time()),
+            Self::Unix | Self::Millis | Self::Elapsed => (1, time(), IrType::Int),
+            Self::Compare => (2, time(), IrType::Int),
+        }
+    }
+}
+
+pub(crate) fn local_time_type(ty: &IrType) -> bool {
+    matches!(ty, IrType::Named(name) if name == super::TIME_TYPE)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskCollectionOperation {
+    Time(TaskTime),
+    Text(TaskText),
+    Math(u8),
+    MapBuffer,
+    /// Read a homogeneous field selected by a runtime string, without
+    /// boxing the record or borrowing a pointer across a suspension.
+    MapField,
     Concat,
+    Push,
     First,
     Last,
     NullableNull,
@@ -183,6 +336,9 @@ pub enum TaskOp {
         parameters: Vec<IrType>,
         result: IrType,
         arguments: Vec<SlotId>,
+        /// Bit i passes argument i as a read-only pointer for this call only.
+        /// An owned string in a frame remains owned and live on both exits.
+        string_views: u64,
     },
     /// Move the sole owned string between its enum alternative and a string slot.
     EnumStringMove {
@@ -247,7 +403,7 @@ pub enum TaskOp {
         dst: SlotId,
         src: SlotId,
     },
-    /// Flat typed vector, moving Owned string elements only after allocation.
+    /// Typed vector. Move owned strings or rows only after allocation.
     ArrayMake {
         dst: SlotId,
         elements: Vec<SlotId>,
@@ -266,6 +422,14 @@ pub enum TaskOp {
         dst: SlotId,
         src: SlotId,
         bytes: bool,
+    },
+    /// Source plus two operands. Only TrimStep mutates its two private cursors.
+    TextSpan {
+        dst: SlotId,
+        source: SlotId,
+        left: SlotId,
+        right: SlotId,
+        kind: TaskSpan,
     },
     /// Advance a bounded substring search and write its status. The two Copy
     /// cursors are already initialized and the input strings stay owned.
@@ -300,7 +464,19 @@ pub enum TaskOp {
         array: SlotId,
         index: SlotId,
     },
-    /// Internal loop extraction: primitives copy, strings move and zero a leaf.
+    /// Copy a scalar, read one owned string, or create a checked local view.
+    ArrayRead {
+        dst: SlotId,
+        array: SlotId,
+        index: SlotId,
+    },
+    /// Write a scalar or append one managed result to its bounded map output.
+    ArrayStore {
+        array: SlotId,
+        index: SlotId,
+        value: SlotId,
+    },
+    /// Loop extraction copies scalars or moves and clears managed elements.
     ArrayTake {
         dst: SlotId,
         array: SlotId,
@@ -681,6 +857,10 @@ pub(crate) fn local_pg_type(ty: &IrType) -> bool {
         || matches!(ty, IrType::Named(name) if name == "__ku_pg_result")
         || matches!(ty, IrType::Result(inner) if matches!(inner.as_ref(), IrType::Named(name) if name == "__ku_pg_result"))
 }
+pub(crate) fn json_scalar(ty: &IrType) -> bool {
+    primitive(ty) || *ty == IrType::Float
+}
+
 pub(crate) fn json_value_type(ty: &IrType) -> bool {
     matches!(ty, IrType::Named(name) if name == "__ku_value")
 }
@@ -807,6 +987,9 @@ pub(crate) fn record_layout_supported(layouts: &super::IrLayoutTable, name: &str
                 IrType::Named(name) => visit(layouts, name, depth - 1, remaining),
                 _ => false,
             },
+            IrType::Float => {
+                super::task_lower::sums::valid_layout(&IrType::Named(name.into()), layouts)
+            }
             ty => primitive(ty) || nullable_leaf(ty) || unit_enum_layout(layouts, ty).is_some(),
         })
     }
@@ -818,6 +1001,11 @@ pub(crate) fn nullable_record(ty: &IrType) -> bool {
 }
 
 fn verify_record_reference(layouts: &super::IrLayoutTable, ty: &IrType) -> bool {
+    let ty = if let IrType::Array(element) = ty {
+        element
+    } else {
+        ty
+    };
     let ty = if let IrType::Result(inner) = ty {
         inner
     } else {
@@ -837,10 +1025,11 @@ fn verify_record_reference(layouts: &super::IrLayoutTable, ty: &IrType) -> bool 
 }
 
 fn parameter_type(ty: &IrType) -> bool {
-    primitive(ty)
+    *ty == IrType::Float
+        || primitive(ty)
         || nullable_leaf(ty)
         || error_type(ty)
-        || flat_array(ty)
+        || frame_array(ty)
         || (result_type(ty) && !enum_result(ty))
         || http_type(ty)
         || pg_capture_type(ty)
@@ -850,6 +1039,8 @@ fn parameter_type(ty: &IrType) -> bool {
 }
 fn value_type(ty: &IrType) -> bool {
     parameter_type(ty)
+        || local_map_array(ty)
+        || local_time_type(ty)
         || enum_result(ty)
         || pg_params_array(ty)
         || local_bytes_type(ty)
@@ -871,11 +1062,86 @@ pub(crate) fn pg_params_array(ty: &IrType) -> bool {
 }
 
 pub(crate) fn flat_array(ty: &IrType) -> bool {
-    matches!(ty, IrType::Array(inner) if matches!(inner.as_ref(), IrType::Int | IrType::Bool | IrType::Str))
+    matches!(ty, IrType::Array(inner) if matches!(inner.as_ref(), IrType::Int | IrType::Bool | IrType::Str | IrType::Float))
+}
+
+/// Float-only vectors opt into typed layout generation and display helpers.
+pub(crate) fn float_array(mut ty: &IrType) -> bool {
+    let depth = array_layers(ty);
+    if depth == 0 {
+        return false;
+    }
+    for _ in 0..depth {
+        let IrType::Array(inner) = ty else {
+            return false;
+        };
+        ty = inner;
+    }
+    *ty == IrType::Float
+}
+
+/// Two-level arrays have their own transfer guards. Their leaf types exclude
+/// tagged PostgreSQL parameters, arbitrary records and unbounded nesting.
+pub(crate) fn local_rows(ty: &IrType) -> bool {
+    matches!(ty, IrType::Array(element) if flat_array(element) && !float_array(element))
+}
+
+/// Match the language's type-depth bound even for synthetic Task IR. Only
+/// the listed leaf representations have an owned vector transfer ABI.
+pub(crate) const MAX_ARRAY_LAYERS: usize = 32;
+
+pub(crate) fn array_layers(mut ty: &IrType) -> usize {
+    let mut depth = 0;
+    while let IrType::Array(item) = ty {
+        depth += 1;
+        if depth > MAX_ARRAY_LAYERS {
+            return 0;
+        }
+        ty = item;
+    }
+    if matches!(ty, IrType::Int | IrType::Bool | IrType::Str | IrType::Float) {
+        depth
+    } else {
+        0
+    }
+}
+
+pub(crate) fn local_layers(ty: &IrType) -> bool {
+    // Use generated typed guards for new row layouts, preserving the
+    // existing fixed scalar-row ABI for older programs.
+    array_layers(ty) >= 3 || (array_layers(ty) == 2 && float_array(ty))
+}
+
+pub(crate) fn frame_array(ty: &IrType) -> bool {
+    array_layers(ty) != 0
+}
+
+/// Local-only element layouts reuse their typed C move/drop operations.
+/// They may be suspended in an owning frame but do not enter the outcome
+/// union or the public adapter's parameter ABI.
+pub(crate) fn local_map_element(ty: &IrType) -> bool {
+    record_type(ty)
+        || matches!(ty, IrType::Nullable(inner) if matches!(**inner,IrType::Int | IrType::Bool | IrType::Str))
+        || matches!(ty, IrType::Result(inner) if json_scalar(inner))
+}
+
+pub(crate) fn local_map_array(ty: &IrType) -> bool {
+    matches!(ty, IrType::Array(element) if local_map_element(element))
+}
+
+pub(crate) fn stored_array(ty: &IrType) -> bool {
+    frame_array(ty) || local_map_array(ty)
+}
+
+pub(crate) fn element_needs_move(ty: &IrType) -> bool {
+    matches!(ty, IrType::Str | IrType::Result(_))
+        || matches!(ty, IrType::Nullable(inner) if **inner==IrType::Str)
+        || frame_array(ty)
+        || record_type(ty)
 }
 
 pub(crate) fn array_result(ty: &IrType) -> bool {
-    matches!(ty, IrType::Result(inner) if flat_array(inner))
+    matches!(ty, IrType::Result(inner) if frame_array(inner))
 }
 
 pub(crate) fn error_type(ty: &IrType) -> bool {
@@ -894,16 +1160,29 @@ pub(crate) fn http_type(ty: &IrType) -> bool {
 }
 
 fn result_type(ty: &IrType) -> bool {
-    matches!(ty, IrType::Result(inner) if primitive(inner) || nullable_leaf(inner) || flat_array(inner) || http_response_type(inner) || record_type(inner) || enum_name(inner).is_some() || matches!(inner.as_ref(), IrType::Named(name) if name == "__ku_pg_result"))
+    matches!(ty, IrType::Result(inner) if **inner == IrType::Float || primitive(inner) || nullable_leaf(inner) || frame_array(inner) || http_response_type(inner) || record_type(inner) || enum_name(inner).is_some() || matches!(inner.as_ref(), IrType::Named(name) if name == "__ku_pg_result"))
 }
 
 fn copy_type(ty: &IrType) -> bool {
-    matches!(ty, IrType::Int | IrType::Bool | IrType::Null)
+    matches!(
+        ty,
+        IrType::Float | IrType::Int | IrType::Bool | IrType::Null
+    ) || local_time_type(ty)
         || matches!(ty, IrType::Nullable(inner) if copy_type(inner))
 }
 
 pub(crate) fn sync_call_value_type(ty: &IrType) -> bool {
-    primitive(ty) || nullable_leaf(ty)
+    primitive(ty) || *ty == IrType::Float || nullable_leaf(ty)
+}
+
+// A read-only scalar view and an owned scalar have identical C calling
+// conventions. No pointer to a frame slot can cross this call or a yield.
+// Resource-bearing views need a different bridge and remain inadmissible.
+pub(crate) fn sync_call_mode(ty: &IrType, mode: crate::ast::ParamMode) -> bool {
+    match mode {
+        crate::ast::ParamMode::Owned => true,
+        crate::ast::ParamMode::View => copy_type(ty),
+    }
 }
 
 pub(crate) fn sync_call_result_type(ty: &IrType) -> bool {
@@ -921,7 +1200,12 @@ pub(crate) fn requires_string_allocation_host(operation: &TaskOp) -> bool {
         operation,
         TaskOp::SyncCall { .. }
             | TaskOp::Collection {
-                operation: TaskCollectionOperation::Concat
+                operation: TaskCollectionOperation::Time(TaskTime::DaysInMonth)
+                    | TaskCollectionOperation::Text(_)
+                    | TaskCollectionOperation::MapBuffer
+                    | TaskCollectionOperation::MapField
+                    | TaskCollectionOperation::Concat
+                    | TaskCollectionOperation::Push
                     | TaskCollectionOperation::First
                     | TaskCollectionOperation::Last
                     | TaskCollectionOperation::NullableClone,
@@ -939,7 +1223,9 @@ pub(crate) fn requires_string_allocation_host(operation: &TaskOp) -> bool {
             | TaskOp::JsonObject { .. }
             | TaskOp::StringClone { .. }
             | TaskOp::PrimitiveString { .. }
+            | TaskOp::TextSpan { .. }
             | TaskOp::StringConcat { .. }
+            | TaskOp::ArrayRead { .. }
             | TaskOp::ArrayTryGet { .. }
     )
 }
@@ -959,7 +1245,7 @@ pub(crate) fn replaces_owned_value(
     slot == dst
         && matches!(function.slots.get(dst.0), Some(TaskSlot {
             ty: TaskSlotType::Value { ty, borrowed: false }
-        }) if matches!(ty, IrType::Str | IrType::Result(_)) || flat_array(ty) || pg_params_array(ty) || error_type(ty) || http_type(ty))
+        }) if matches!(ty, IrType::Str | IrType::Result(_)) || stored_array(ty) || pg_params_array(ty) || error_type(ty) || http_type(ty))
 }
 
 fn slot_type(slot: &TaskSlot) -> KuResult<(&IrType, bool)> {
@@ -1013,6 +1299,7 @@ fn constant_type(value: &TaskConstant) -> KuResult<IrType> {
     fn scalar(value: &TaskConstant) -> KuResult<IrType> {
         match value {
             TaskConstant::Int(_) => Ok(IrType::Int),
+            TaskConstant::FloatBits(bits) if f64::from_bits(*bits).is_finite() => Ok(IrType::Float),
             TaskConstant::Bool(_) => Ok(IrType::Bool),
             TaskConstant::Null => Ok(IrType::Null),
             TaskConstant::Str(_) => Ok(IrType::Str),
@@ -1332,7 +1619,7 @@ fn validate_shape(
     let mut has_error_projection = http_type(&function.result) || array_result(&function.result) || string_enum_value(layouts, &function.result) || function
         .slots
         .iter()
-        .any(|slot| matches!(&slot.ty, TaskSlotType::Value { ty, .. } if flat_array(ty) || pg_params_array(ty) || array_result(ty) || http_type(ty) || local_json_type(ty) || string_enum_value(layouts, ty)));
+        .any(|slot| matches!(&slot.ty, TaskSlotType::Value { ty, .. } if stored_array(ty) || pg_params_array(ty) || array_result(ty) || http_type(ty) || local_json_type(ty) || string_enum_value(layouts, ty)));
     let mut has_finally = false;
     for (index, slot) in function.slots.iter().enumerate() {
         if let TaskSlotType::Callable { parameters, .. } = &slot.ty {
@@ -1397,6 +1684,71 @@ fn validate_shape(
                     let source = source.map(|slot| slot_type(get_slot(slot)?)).transpose()?;
                     let other = other.map(|slot| slot_type(get_slot(slot)?)).transpose()?;
                     let valid = match kind {
+                        TaskCollectionOperation::MapField => {
+                            !destination_borrowed
+                                && primitive(destination)
+                                && other == Some((&IrType::Str, false))
+                                && matches!(source, Some((ty @ IrType::Named(name),_))
+                                    if record_type(ty) && layouts.structs.iter().any(|entry|
+                                        entry.name==*name && !entry.fields.is_empty() &&
+                                        entry.fields.iter().all(|field|&field.ty==destination)))
+                        }
+                        TaskCollectionOperation::MapBuffer => {
+                            !destination_borrowed
+                                && stored_array(destination)
+                                && other.is_none()
+                                && source.is_some_and(|(ty, borrow)| {
+                                    if borrow {
+                                        frame_array(ty)
+                                    } else {
+                                        stored_array(ty)
+                                    }
+                                })
+                        }
+                        TaskCollectionOperation::Time(method) => {
+                            let (count, input, output) = method.signature();
+                            destination == &output
+                                && !destination_borrowed
+                                && source == (count > 0).then_some((&input, false))
+                                && other == (count > 1).then_some((&input, false))
+                        }
+                        TaskCollectionOperation::Math(id) => {
+                            let &(name, count) = crate::stdlib::math::OPERATIONS
+                                .get(*id as usize)
+                                .ok_or_else(|| invalid("unknown math operation"))?;
+                            let output = if matches!(name, "is_nan" | "is_finite") {
+                                IrType::Bool
+                            } else {
+                                IrType::Float
+                            };
+                            destination == &output
+                                && !destination_borrowed
+                                && source == (count > 0).then_some((&IrType::Float, false))
+                                && other == (count > 1).then_some((&IrType::Float, false))
+                        }
+                        TaskCollectionOperation::Text(method) => {
+                            if matches!(method, TaskText::Slice | TaskText::Replace) {
+                                return Err(invalid(
+                                    "text operation requires two additional operands",
+                                ));
+                            }
+                            let (input, binary, output) = method.signature();
+                            source.is_some_and(|(ty, _)| ty == &input)
+                                && !destination_borrowed
+                                && destination == &output
+                                && if binary {
+                                    matches!(other, Some((IrType::Str, _)))
+                                } else {
+                                    other.is_none()
+                                }
+                        }
+                        TaskCollectionOperation::Push => {
+                            !destination_borrowed
+                                && flat_array(destination)
+                                && source == Some((destination, false))
+                                && matches!((destination, other), (IrType::Array(element), Some((value, borrowed)))
+                                    if element.as_ref() == value && (!borrowed || *value == IrType::Str))
+                        }
                         TaskCollectionOperation::Concat => {
                             matches!((source, other), (Some((left,false)), Some((right,false))) if flat_array(left) && left == right && destination == left && !destination_borrowed)
                         }
@@ -1419,8 +1771,7 @@ fn validate_shape(
                             matches!(source, Some((IrType::Nullable(inner),false)) if destination == inner.as_ref() && destination_borrowed == !copy_type(inner) && other.is_none())
                         }
                         TaskCollectionOperation::NullableViewEnd => {
-                            matches!(source, Some((IrType::Str, true)))
-                                && destination == &IrType::Str
+                            matches!(source, Some((ty, true)) if ty == &IrType::Str || frame_array(ty) || record_type(ty))
                                 && destination_borrowed
                                 && other.is_none()
                                 && matches!(operation, TaskOp::Collection {source:Some(source),..} if source==dst)
@@ -1506,10 +1857,10 @@ fn validate_shape(
                 TaskOp::ArrayMake { dst, elements } => {
                     let (destination, borrowed) = slot_type(get_slot(*dst)?)?;
                     let IrType::Array(element) = destination else {
-                        return Err(invalid("ArrayMake requires a flat array destination"));
+                        return Err(invalid("ArrayMake requires an array destination"));
                     };
-                    if borrowed || !(flat_array(destination) || pg_params_array(destination)) {
-                        return Err(invalid("ArrayMake requires an owned flat array"));
+                    if borrowed || !(stored_array(destination) || pg_params_array(destination)) {
+                        return Err(invalid("ArrayMake requires an owned, supported array"));
                     }
                     budget.spend_many(elements.len())?;
                     let mut consumed = 0;
@@ -1537,10 +1888,11 @@ fn validate_shape(
                     let (source, borrowed) = slot_type(get_slot(*src)?)?;
                     let (destination, destination_borrowed) = slot_type(get_slot(*dst)?)?;
                     if dst == src
-                        || borrowed
+                        || (borrowed && !matches!(operation, TaskOp::ArrayLen { .. }))
                         || destination_borrowed
-                        || !flat_array(source)
-                        || (matches!(operation, TaskOp::ArrayClone { .. }) && destination != source)
+                        || !stored_array(source)
+                        || (matches!(operation, TaskOp::ArrayClone { .. })
+                            && (destination != source || local_map_array(source)))
                         || (matches!(operation, TaskOp::ArrayLen { .. })
                             && destination != &IrType::Int)
                     {
@@ -1619,6 +1971,36 @@ fn validate_shape(
                         ));
                     }
                 }
+                TaskOp::TextSpan {
+                    dst,
+                    source,
+                    left,
+                    right,
+                    kind,
+                } => {
+                    budget.spend_many(3)?;
+                    has_error_projection |= requires_string_allocation_host(operation);
+                    let (src, borrowed) = slot_type(get_slot(*source)?)?;
+                    let (a, ab) = slot_type(get_slot(*left)?)?;
+                    let (b, bb) = slot_type(get_slot(*right)?)?;
+                    let (out, ob) = slot_type(get_slot(*dst)?)?;
+                    let indices = a == &IrType::Int && b == &IrType::Int && !ab && !bb;
+                    let valid = match kind {
+                        TaskSpan::TrimStep => {
+                            indices && !borrowed && left != right && out == &IrType::Bool
+                        }
+                        TaskSpan::TrimCopy => indices && !borrowed && out == &IrType::Str,
+                        TaskSpan::Slice => {
+                            indices && matches!(out,IrType::Result(t) if **t==IrType::Str)
+                        }
+                        TaskSpan::Replace => {
+                            a == &IrType::Str && b == &IrType::Str && out == &IrType::Str
+                        }
+                    };
+                    if !valid || src != &IrType::Str || ob || [source, left, right].contains(&dst) {
+                        return Err(invalid("invalid string span input, alias or destination"));
+                    }
+                }
                 TaskOp::StringContainsStep {
                     dst,
                     haystack,
@@ -1677,18 +2059,54 @@ fn validate_shape(
                         return Err(invalid("ArrayTryGet requires a flat owned array, int index and matching Result destination"));
                     }
                 }
-                TaskOp::ArrayTake { dst, array, index } => {
+                TaskOp::ArrayStore {
+                    array,
+                    index,
+                    value,
+                } => {
+                    budget.spend_many(3)?;
+                    let (ty, borrowed) = slot_type(get_slot(*value)?)?;
+                    if borrowed
+                        || !stored_array(slot_type(get_slot(*array)?)?.0)
+                        || slot_type(get_slot(*index)?)? != (&IrType::Int, false)
+                        || slot_type(get_slot(*array)?)?
+                            != (&IrType::Array(Box::new(ty.clone())), false)
+                    {
+                        return Err(invalid(
+                            "array store requires an owned array, int index and matching element",
+                        ));
+                    }
+                }
+                TaskOp::ArrayRead { dst, array, index }
+                | TaskOp::ArrayTake { dst, array, index } => {
+                    if matches!(operation, TaskOp::ArrayRead { .. }) {
+                        has_error_projection = true;
+                        if slot_type(get_slot(*index)?)?.1 {
+                            return Err(invalid("array read requires a scalar index"));
+                        }
+                    }
                     let (source, borrowed) = slot_type(get_slot(*array)?)?;
                     let (destination, destination_borrowed) = slot_type(get_slot(*dst)?)?;
                     if dst == array
                         || dst == index
-                        || borrowed
-                        || destination_borrowed
-                        || !flat_array(source)
+                        // Reprojecting a row reads the owner's header only.
+                        // validate_views enforces the full chain's lifetime.
+                        || (borrowed && !(matches!(operation, TaskOp::ArrayRead { .. })
+                            && frame_array(source)))
+                        || (destination_borrowed
+                            && !(matches!(operation, TaskOp::ArrayRead { .. })
+                                && (frame_array(destination)
+                                    || record_type(destination)
+                                    || *destination == IrType::Str)))
+                        || (!destination_borrowed
+                            && matches!(operation, TaskOp::ArrayRead { .. })
+                            && (frame_array(destination)
+                                || record_type(destination)))
+                        || !stored_array(source)
                         || !matches!(source,IrType::Array(element) if element.as_ref()==destination)
                         || slot_type(get_slot(*index)?)?.0 != &IrType::Int
                     {
-                        return Err(invalid("ArrayTake requires a flat array, int index and matching element destination"));
+                        return Err(invalid("ArrayTake requires an owned flat array or typed rows, int index and matching element destination"));
                     }
                 }
                 TaskOp::Copy { dst, src } | TaskOp::Move { dst, src } => {
@@ -1780,7 +2198,7 @@ fn validate_shape(
                     let (source, source_borrowed) = slot_type(get_slot(*src)?)?;
                     let valid = match op {
                         TaskUnaryOp::Negate => {
-                            source == &IrType::Int && destination == &IrType::Int
+                            matches!(source, IrType::Int | IrType::Float) && destination == source
                         }
                         TaskUnaryOp::Not => source == &IrType::Bool && destination == &IrType::Bool,
                         TaskUnaryOp::EnumTag => {
@@ -1814,7 +2232,29 @@ fn validate_shape(
                     let (destination, destination_borrowed) = slot_type(get_slot(*dst)?)?;
                     let (left_type, _) = slot_type(get_slot(*left)?)?;
                     let (right_type, _) = slot_type(get_slot(*right)?)?;
+                    let floating = matches!(left_type, IrType::Int | IrType::Float)
+                        && matches!(right_type, IrType::Int | IrType::Float)
+                        && (left_type == &IrType::Float || right_type == &IrType::Float);
                     let valid_types = match op {
+                        TaskBinaryOp::Add
+                        | TaskBinaryOp::Subtract
+                        | TaskBinaryOp::Multiply
+                        | TaskBinaryOp::Divide
+                            if floating =>
+                        {
+                            destination == &IrType::Float
+                        }
+                        TaskBinaryOp::Less
+                        | TaskBinaryOp::LessEqual
+                        | TaskBinaryOp::Greater
+                        | TaskBinaryOp::GreaterEqual
+                            if floating =>
+                        {
+                            destination == &IrType::Bool
+                        }
+                        TaskBinaryOp::Equal | TaskBinaryOp::NotEqual if floating => {
+                            left_type == right_type && destination == &IrType::Bool
+                        }
                         TaskBinaryOp::Add
                         | TaskBinaryOp::Subtract
                         | TaskBinaryOp::Multiply
@@ -1865,8 +2305,10 @@ fn validate_shape(
                     let (source, source_borrowed) = slot_type(get_slot(*src)?)?;
                     if dst == src
                         || destination_borrowed
-                        || !(primitive(source)
-                            || flat_array(source)
+                        || !(source == &IrType::Float
+                            || primitive(source)
+                            || nullable_leaf(source)
+                            || frame_array(source)
                             || http_response_type(source)
                             || record_type(source)
                             || enum_name(source).is_some())
@@ -1954,8 +2396,8 @@ fn validate_shape(
                     }
                     budget.spend_many(path.len())?;
                     let (mut ty, borrowed) = slot_type(get_slot(*src)?)?;
-                    if borrowed {
-                        return Err(invalid("record field requires an owned base"));
+                    if borrowed && *take {
+                        return Err(invalid("moving a field requires an owned base"));
                     }
                     let mut guarded = false;
                     for (field, optional) in path {
@@ -2141,12 +2583,14 @@ fn validate_shape(
                     parameters,
                     result,
                     arguments,
+                    string_views,
                     ..
                 } => {
                     has_error_projection = true;
                     if name.is_empty()
                         || name.len() > 4096
                         || arguments.len() > 64
+                        || (arguments.len() < 64 && string_views >> arguments.len() != 0)
                         || parameters.len() != arguments.len()
                         || !parameters.iter().all(sync_call_value_type)
                         || !sync_call_result_type(result)
@@ -2163,15 +2607,26 @@ fn validate_shape(
                         return Err(invalid("SyncCall requires a bounded scalar signature"));
                     }
                     let mut owners = 0u64;
-                    for (argument, expected) in arguments.iter().zip(parameters) {
-                        if argument == dst || slot_type(get_slot(*argument)?)? != (expected, false)
+                    let mut loans = 0u64;
+                    for (i, (argument, expected)) in arguments.iter().zip(parameters).enumerate() {
+                        let by_ref = string_views & (1u64 << i) != 0;
+                        let (actual, view) = slot_type(get_slot(*argument)?)?;
+                        if argument == dst
+                            || actual != expected
+                            || (view && !by_ref)
+                            || (by_ref && *expected != IrType::Str)
                         {
                             return Err(invalid(
                                 "SyncCall argument type does not match its signature",
                             ));
                         }
-                        if !copy_type(expected) {
+                        if by_ref {
                             if owners & bit(*argument) != 0 {
+                                return Err(invalid("SyncCall borrows a consumed argument"));
+                            }
+                            loans |= bit(*argument);
+                        } else if !copy_type(expected) {
+                            if (owners | loans) & bit(*argument) != 0 {
                                 return Err(invalid("SyncCall repeats an owned argument"));
                             }
                             owners |= bit(*argument);
@@ -2201,19 +2656,49 @@ fn validate_shape(
                 } => {
                     has_error_projection = true;
                     let (source_type, borrowed) = slot_type(get_slot(*source)?)?;
-                    let expected = IrType::Result(Box::new(match operation {
-                        TaskJsonOperation::Encode | TaskJsonOperation::AsStr => IrType::Str,
-                        TaskJsonOperation::AsInt => IrType::Int,
-                        TaskJsonOperation::Get | TaskJsonOperation::Take => {
-                            IrType::Named("__ku_value".into())
+                    let (result, result_borrowed) = slot_type(get_slot(*dst)?)?;
+                    let valid_result = match operation {
+                        TaskJsonOperation::RequiredGet => {
+                            use super::task_lower::sums;
+                            primitive(result)
+                                || (sums::valid_layout(result, layouts)
+                                    && sums::mask(result)
+                                        == Some(sums::INT | sums::BOOL | sums::STR | sums::NIL))
                         }
-                    }));
+                        TaskJsonOperation::GetOr(fallback) => {
+                            let (ty, view) = slot_type(get_slot(*fallback)?)?;
+                            !view
+                                && json_scalar(ty)
+                                && fallback != dst
+                                && fallback != source
+                                && Some(*fallback) != *key
+                                && json_value_type(result)
+                        }
+                        TaskJsonOperation::Encode | TaskJsonOperation::AsStr => {
+                            matches!(result, IrType::Result(t) if **t == IrType::Str)
+                        }
+                        TaskJsonOperation::AsInt => {
+                            matches!(result, IrType::Result(t) if **t == IrType::Int)
+                        }
+                        TaskJsonOperation::Get | TaskJsonOperation::Take => {
+                            matches!(result, IrType::Result(t) if json_value_type(t))
+                        }
+                    };
                     if dst == source
                         || borrowed
-                        || !json_value_type(source_type)
-                        || slot_type(get_slot(*dst)?)? != (&expected, false)
+                        || !(json_value_type(source_type)
+                            || (matches!(operation, TaskJsonOperation::Encode)
+                                && json_scalar(source_type)))
+                        || result_borrowed
+                        || !valid_result
                         || key.is_some()
-                            != matches!(operation, TaskJsonOperation::Get | TaskJsonOperation::Take)
+                            != matches!(
+                                operation,
+                                TaskJsonOperation::Get
+                                    | TaskJsonOperation::GetOr(_)
+                                    | TaskJsonOperation::RequiredGet
+                                    | TaskJsonOperation::Take
+                            )
                     {
                         return Err(invalid(
                             "JsonValue requires a JSON owner and matching Result/key operands",
@@ -2279,10 +2764,19 @@ fn validate_shape(
                     }
                 }
                 TaskOp::Print { value, .. } => {
-                    if !primitive(slot_type(get_slot(*value)?)?.0)
+                    if slot_type(get_slot(*value)?)?.0 != &IrType::Float
+                        && !primitive(slot_type(get_slot(*value)?)?.0)
+                        && !frame_array(slot_type(get_slot(*value)?)?.0)
+                        && !json_value_type(slot_type(get_slot(*value)?)?.0)
                         && !nullable_leaf(slot_type(get_slot(*value)?)?.0)
+                        && !super::task_lower::sums::valid_layout(
+                            slot_type(get_slot(*value)?)?.0,
+                            layouts,
+                        )
                     {
-                        return Err(invalid("Print requires a primitive Value"));
+                        return Err(invalid(
+                            "Print requires a scalar, typed array or tagged primitive Value",
+                        ));
                     }
                 }
                 TaskOp::Start {
@@ -2955,12 +3449,14 @@ fn operation_destination(operation: &TaskOp) -> Option<SlotId> {
         | TaskOp::ArrayClone { dst, .. }
         | TaskOp::ArrayLen { dst, .. }
         | TaskOp::StringLen { dst, .. }
+        | TaskOp::TextSpan { dst, .. }
         | TaskOp::StringContainsStep { dst, .. }
         | TaskOp::StringClone { dst, .. }
         | TaskOp::PrimitiveString { dst, .. }
         | TaskOp::Bytes { dst, .. }
         | TaskOp::StringConcat { dst, .. }
         | TaskOp::ArrayTake { dst, .. }
+        | TaskOp::ArrayRead { dst, .. }
         | TaskOp::ArrayTryGet { dst, .. }
         | TaskOp::Copy { dst, .. }
         | TaskOp::Move { dst, .. }
@@ -2988,6 +3484,7 @@ fn operation_destination(operation: &TaskOp) -> Option<SlotId> {
         | TaskOp::ScopeEnter { .. }
         | TaskOp::ScopeExitBegin { .. }
         | TaskOp::ScopeExitEnd { .. }
+        | TaskOp::ArrayStore { .. }
         | TaskOp::Read { .. }
         | TaskOp::CheckForLimit { .. }
         | TaskOp::Drop { .. }
@@ -3352,12 +3849,14 @@ fn transfer(mut state: Initialized, operation: &TaskOp, owned: u64) -> Initializ
         | TaskOp::ArrayClone { dst, .. }
         | TaskOp::ArrayLen { dst, .. }
         | TaskOp::StringLen { dst, .. }
+        | TaskOp::TextSpan { dst, .. }
         | TaskOp::StringContainsStep { dst, .. }
         | TaskOp::StringClone { dst, .. }
         | TaskOp::PrimitiveString { dst, .. }
         | TaskOp::Bytes { dst, .. }
         | TaskOp::StringConcat { dst, .. }
         | TaskOp::ArrayTake { dst, .. }
+        | TaskOp::ArrayRead { dst, .. }
         | TaskOp::ArrayTryGet { dst, .. }
         | TaskOp::Copy { dst, .. }
         | TaskOp::Unary { dst, .. }
@@ -3415,6 +3914,21 @@ fn transfer(mut state: Initialized, operation: &TaskOp, owned: u64) -> Initializ
             state.must &= !bit(*slot);
             state.may &= !bit(*slot);
         }
+        TaskOp::SyncCall {
+            dst,
+            arguments,
+            string_views,
+            ..
+        } => {
+            let consumed = arguments
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| string_views & (1u64 << i) == 0)
+                .fold(0, |mask, (_, slot)| mask | bit(*slot))
+                & owned;
+            state.must = (state.must & !consumed) | bit(*dst);
+            state.may = (state.may & !consumed) | bit(*dst);
+        }
         TaskOp::ArrayMake {
             dst,
             elements: arguments,
@@ -3423,12 +3937,16 @@ fn transfer(mut state: Initialized, operation: &TaskOp, owned: u64) -> Initializ
             dst,
             elements: arguments,
         }
-        | TaskOp::SyncCall { dst, arguments, .. }
         | TaskOp::Start { dst, arguments, .. }
         | TaskOp::StartIndirect { dst, arguments, .. } => {
             let consumed = arguments.iter().fold(0, |mask, slot| mask | bit(*slot)) & owned;
             state.must = (state.must & !consumed) | bit(*dst);
             state.may = (state.may & !consumed) | bit(*dst);
+        }
+        TaskOp::ArrayStore { value, .. } => {
+            let consumed = bit(*value) & owned;
+            state.must &= !consumed;
+            state.may &= !consumed;
         }
         TaskOp::HttpHeaderSet { .. }
         | TaskOp::Read { .. }
@@ -3459,14 +3977,16 @@ fn operation_work(operation: &TaskOp, budget: &mut Budget) -> KuResult<()> {
         | TaskOp::SyncCall { arguments, .. }
         | TaskOp::Start { arguments, .. }
         | TaskOp::StartIndirect { arguments, .. } => budget.spend_many(arguments.len())?,
+        TaskOp::ArrayStore { .. } | TaskOp::TextSpan { .. } => budget.spend_many(3)?,
         TaskOp::Collection { .. } => budget.spend_many(2)?,
         TaskOp::Unary { .. } => budget.spend()?,
         TaskOp::JsonEncodeObject { fields, .. } | TaskOp::JsonObject { fields, .. } => {
             budget.spend_many(fields.len())?
         }
-        TaskOp::Binary { .. } | TaskOp::StringConcat { .. } | TaskOp::ArrayTryGet { .. } => {
-            budget.spend_many(2)?
-        }
+        TaskOp::Binary { .. }
+        | TaskOp::StringConcat { .. }
+        | TaskOp::ArrayRead { .. }
+        | TaskOp::ArrayTryGet { .. } => budget.spend_many(2)?,
         _ => {}
     }
     Ok(())
@@ -3806,6 +4326,15 @@ fn live_states(
                     } => {
                         live = (live & !bit(*dst)) | bit(*src) | index.map_or(0, bit);
                     }
+                    TaskOp::TextSpan {
+                        dst,
+                        source,
+                        left,
+                        right,
+                        ..
+                    } => {
+                        live = (live & !bit(*dst)) | bit(*source) | bit(*left) | bit(*right);
+                    }
                     TaskOp::StringContainsStep {
                         dst,
                         haystack,
@@ -3837,8 +4366,16 @@ fn live_states(
                     }
                     TaskOp::JsonDecode { dst, text } => live = (live & !bit(*dst)) | bit(*text),
                     TaskOp::JsonValue {
-                        dst, source, key, ..
-                    } => live = (live & !bit(*dst)) | bit(*source) | key.map_or(0, bit),
+                        dst,
+                        source,
+                        key,
+                        operation,
+                    } => {
+                        live = (live & !bit(*dst)) | bit(*source) | key.map_or(0, bit);
+                        if let TaskJsonOperation::GetOr(fallback) = operation {
+                            live |= bit(*fallback);
+                        }
+                    }
                     TaskOp::PgResult {
                         dst,
                         source,
@@ -3863,7 +4400,17 @@ fn live_states(
                     } => {
                         live = (live & !bit(*dst)) | bit(*request) | bit(*key);
                     }
+                    TaskOp::ArrayStore {
+                        array,
+                        index,
+                        value,
+                    } => live |= bit(*array) | bit(*index) | bit(*value),
                     TaskOp::ArrayTake {
+                        dst,
+                        array: left,
+                        index: right,
+                    }
+                    | TaskOp::ArrayRead {
                         dst,
                         array: left,
                         index: right,
@@ -4041,6 +4588,15 @@ fn validate_ownership_and_plan(
                     return Err(invalid("SyncCall reads an uninitialized argument"));
                 }
             }
+            if let TaskOp::JsonValue {
+                operation: TaskJsonOperation::GetOr(fallback),
+                ..
+            } = operation
+            {
+                if state.must & bit(*fallback) == 0 {
+                    return Err(invalid("GetOr reads an uninitialized default"));
+                }
+            }
             if let TaskOp::JsonValue { key: Some(key), .. } = operation {
                 if state.must & bit(*key) == 0 {
                     return Err(invalid("JsonValue reads an uninitialized key"));
@@ -4079,6 +4635,29 @@ fn validate_ownership_and_plan(
                     return Err(invalid("Bytes.get reads an uninitialized index"));
                 }
             }
+            if let TaskOp::ArrayStore {
+                array,
+                index,
+                value,
+            } = operation
+            {
+                let required = bit(*array) | bit(*index) | bit(*value);
+                if state.must & required != required {
+                    return Err(invalid("array store requires initialized operands"));
+                }
+            }
+            if let TaskOp::TextSpan {
+                source,
+                left,
+                right,
+                ..
+            } = operation
+            {
+                let required = bit(*source) | bit(*left) | bit(*right);
+                if state.must & required != required {
+                    return Err(invalid("text span reads uninitialized slot"));
+                }
+            }
             if let TaskOp::StringContainsStep {
                 haystack,
                 needle,
@@ -4094,6 +4673,11 @@ fn validate_ownership_and_plan(
             }
             if let TaskOp::Binary { left, right, .. }
             | TaskOp::StringConcat { left, right, .. }
+            | TaskOp::ArrayRead {
+                array: left,
+                index: right,
+                ..
+            }
             | TaskOp::ArrayTryGet {
                 array: left,
                 index: right,
@@ -4977,6 +5561,26 @@ fn source_op_slots(operation: &mut TaskOp, visit: &mut impl FnMut(&mut SlotId)) 
             }
         }
         TaskOp::Init { dst, .. } | TaskOp::InitCallable { dst, .. } => visit(dst),
+        TaskOp::ArrayStore {
+            array,
+            index,
+            value,
+        } => {
+            visit(array);
+            visit(index);
+            visit(value);
+        }
+        TaskOp::TextSpan {
+            dst,
+            source,
+            left,
+            right,
+            ..
+        } => {
+            for slot in [dst, source, left, right] {
+                visit(slot);
+            }
+        }
         TaskOp::StringContainsStep {
             dst,
             haystack,
@@ -5042,6 +5646,11 @@ fn source_op_slots(operation: &mut TaskOp, visit: &mut impl FnMut(&mut SlotId)) 
             dst, left, right, ..
         }
         | TaskOp::StringConcat { dst, left, right }
+        | TaskOp::ArrayRead {
+            dst,
+            array: left,
+            index: right,
+        }
         | TaskOp::ArrayTryGet {
             dst,
             array: left,
@@ -5079,8 +5688,14 @@ fn source_op_slots(operation: &mut TaskOp, visit: &mut impl FnMut(&mut SlotId)) 
             visit(text);
         }
         TaskOp::JsonValue {
-            dst, source, key, ..
+            dst,
+            source,
+            key,
+            operation,
         } => {
+            if let TaskJsonOperation::GetOr(fallback) = operation {
+                visit(fallback);
+            }
             visit(dst);
             visit(source);
             if let Some(key) = key {

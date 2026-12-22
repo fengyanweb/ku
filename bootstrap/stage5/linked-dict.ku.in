@@ -1,0 +1,229 @@
+import { EmitLinkedLogicalBranch } from "./guarded_string_parts.ku"
+import { Node } from "../stage2/ast.ku"
+import { DeclarationSpan } from "./names.ku"
+import { LinkedChildKindIs } from "./link_plan_json_c.ku"
+import { RequireLinkedMutableName } from "./call_contracts.ku"
+import { LinkedNullBinding, LinkedNullIntArrayOwner, LinkedNullOwnedArray, LinkedNullExpression, LinkedNullState, LinkedReadonlyExpression } from "./link_plan_c.ku"
+import { LinkedBuiltin, LinkedIntResult, LinkedNullChild, LinkedNullNode, LinkedNullProject, LinkedStringResult } from "./linked_null_types_c.ku"
+import { LinkedMemberUnavailable, RequireLinkedMove } from "./linked_member_ownership.ku"
+import { AddLinkedNullSlot } from "./linked_parameters_c.ku"
+import { LowerLinkedPredicate } from "./linked_char_iter_c.ku"
+import { LowerLinkedLocal } from "./linked_owner_assignment_c.ku"
+import { LowerLinkedTargetSet } from "./linked_function_c.ku"
+import { LowerLinkedNullRead } from "./linked_null_read_c.ku"
+import { LowerLinkedNullValue } from "./linked_null_values_c.ku"
+import { RejectLayout } from "./struct_layouts.ku"
+
+// Local integer dictionaries
+// Empty literals admitted by the shape pass retain the original AST. No
+// nominal record ABI, array ABI, or pointer is exposed as a source type.
+// AddLinkedNullSlot emits a zero-initialized local with the usual failure,
+// branch and function drops. No allocation is necessary until the first put.
+fn BindDictionaryLocal(&project: LinkedNullProject, state: LinkedNullState, &statement: Node,
+                       id: int, depth: int): LinkedNullState! {
+    if (statement.kind == "Assign" && statement.edge_count == 1 && LinkedChildKindIs(project, statement, 0, "TryUnwrap")) {
+        checked = LinkedNullNode(project, 1, LinkedNullChild(project, 1, statement, 0))
+        found = dictionaryChecked(project, state, checked)
+        if (found != 0) {
+            if (LinkedNullBinding(state.slots, statement.text) != 0) {
+                RejectLayout("linked_binding_shadowed", "expected a fresh local", DeclarationSpan(statement))?
+            }
+            payload = dictionaryRead(project, state, found, true)?
+            // The specialized expression is an unborrowed, slotless Copy int.
+            local = AddLinkedNullSlot(project, payload.state, statement.text.clone(), "l" + str(id), payload.value.ty, false)?
+            local.state.code += "    " + local.value.text + " = " + payload.value.text + ";\n"
+            local.state.slots[local.value.slot - 1].live = true
+            return ok(local.state)
+        }
+    }
+    if (!LinkedChildKindIs(project, statement, 0, "ObjectLiteral")) {
+        return LowerLinkedLocal(project, state, statement, id, false)
+    }
+    init = LinkedNullNode(project, 1, LinkedNullChild(project, 1, statement, 0))
+    if (init.edge_count != 0) { return LowerLinkedLocal(project, state, statement, id, false) }
+    if (depth != 0 || LinkedNullBinding(state.slots, statement.text) != 0) {
+        RejectLayout("linked_dictionary_scope", "expected a fresh function-local dictionary", DeclarationSpan(statement))?
+    }
+    ty = LinkedBuiltin("object", DeclarationSpan(init))
+    ty.declaration_kind = "LocalIntMap"
+    slot = AddLinkedNullSlot(project, state, statement.text.clone(), "l" + str(id), ty, false)?
+    slot.state.slots[slot.value.slot - 1].live = true
+    return ok(slot.state)
+}
+
+fn dictionarySlot(&state: LinkedNullState, &root: Node): int {
+    if (root.kind != "Variable" || root.edge_count != 0) { return 0 }
+    slot = LinkedNullBinding(state.slots, root.text)
+    if (slot == 0 || state.slots[slot - 1].value.ty.declaration_kind != "LocalIntMap") { return 0 }
+    return slot
+}
+
+// Only non-consuming string operands are currently admitted. Never borrow
+// a pointer into a temporary owner past mutation; put snapshots a new key.
+fn dictionaryOperand(&project: LinkedNullProject, state: LinkedNullState, id: int, key: bool): LinkedNullExpression! {
+    source = LinkedNullNode(project, 1, id)
+    // A live field of an owned record is observed only for this map
+    // operation. Lookup retains nothing. Insertion copies the key before
+    // growth. A borrowed root never receives a member path.
+    member = key && source.kind == "Field" && source.edge_count == 1 &&
+        LinkedChildKindIs(project, source, 0, "Variable")
+    if (key && source.kind == "Call" && source.edge_count == 1) {
+        method = LinkedNullNode(project, 1, LinkedNullChild(project, 1, source, 0))
+        if (method.kind != "Field" || method.text != "clone" || method.edge_count != 1 ||
+            !LinkedChildKindIs(project, method, 0, "Variable")) {
+            RejectLayout("linked_dictionary_operand", "expected an explicit local key clone", DeclarationSpan(source))?
+        }
+    } else if (!member && (source.edge_count != 0 ||
+        (source.kind != "Variable" && source.kind != "String" && source.kind != "Int"))) {
+        RejectLayout("linked_dictionary_operand", "expected a scalar literal or live local", DeclarationSpan(source))?
+    }
+    value = LowerLinkedNullRead(project, state, id, 0)?
+    if (member) {
+        RequireLinkedMove(value.state, value.value)?
+    } else if (key && value.value.borrowed) {
+        RejectLayout("linked_view_escape", "a borrowed key needs an explicit clone", DeclarationSpan(source))?
+    }
+    if ((key && !LinkedStringResult(value.value.ty)) || (!key && !LinkedIntResult(value.value.ty))
+        || LinkedMemberUnavailable(value.state, value.value, true)) {
+        RejectLayout("linked_dictionary_type", "expected a live str key and int payload", DeclarationSpan(source))?
+    }
+    return ok(value)
+}
+
+fn SetDictionaryTarget(&project: LinkedNullProject, state: LinkedNullState, &statement: Node,
+                       id: int, depth: int): LinkedNullState! {
+    target = LinkedNullNode(project, 1, LinkedNullChild(project, 1, statement, 0))
+    if (target.kind != "Index" || target.edge_count != 2) {
+        return LowerLinkedTargetSet(project, state, statement, id, depth)
+    }
+    root = LinkedNullNode(project, 1, LinkedNullChild(project, 1, target, 0))
+    slot = dictionarySlot(state, root)
+    if (slot == 0) { return LowerLinkedTargetSet(project, state, statement, id, depth) }
+    RequireLinkedMutableName(root.text, DeclarationSpan(root))?
+    owner = state.slots[slot - 1].value.clone()
+    // Check that an uncaptured, intact owner is available. No move follows.
+    RequireLinkedMove(state, owner)?
+    value = LinkedNullChild(project, 1, statement, 1)
+    source = LinkedNullNode(project, 1, value)
+    if (source.kind == "Call") {
+        if (source.edge_count != 1) {
+            RejectLayout("linked_dictionary_length", "expected a no-argument length method", DeclarationSpan(source))?
+        }
+        field = LinkedNullNode(project, 1, LinkedNullChild(project, 1, source, 0))
+        if (field.kind != "Field" || field.text != "len" || field.edge_count != 1 ||
+            !LinkedChildKindIs(project, field, 0, "Variable")) {
+            RejectLayout("linked_dictionary_length", "expected a local length receiver", DeclarationSpan(source))?
+        }
+    }
+    rhs = LowerLinkedNullValue(project, state, value, 0)?
+    if (!LinkedIntResult(rhs.value.ty)) {
+        RejectLayout("linked_dictionary_value", "dictionary assignment requires int", DeclarationSpan(statement))?
+    }
+    stored = "dict_rhs_" + str(id)
+    rhs.state.code += "    const int64_t " + stored.clone() + " = " + rhs.value.text + ";\n"
+    key = dictionaryOperand(project, rhs.state, LinkedNullChild(project, 1, target, 1), true)?
+    RequireLinkedMove(key.state, owner)?
+    key.state.code += "    if (!ku_ob_put(&" + owner.text + ", " + key.value.text + ", " + stored
+        + ")) { out_of_memory = true; goto cleanup; }\n"
+    return ok(key.state)
+}
+
+// Keep the dynamic result of a raw lookup out of local int bindings. Only
+// the exact checked conversion, or a scalar equality test, may expose it.
+fn dictionaryLookup(&project: LinkedNullProject, &state: LinkedNullState, id: int): int {
+    call = LinkedNullNode(project, 1, id)
+    if (call.kind != "Call" || call.edge_count != 3) { return 0 }
+    field = LinkedNullNode(project, 1, LinkedNullChild(project, 1, call, 0))
+    if (field.kind != "Field" || field.text != "get_or" || field.edge_count != 1) { return 0 }
+    root = LinkedNullNode(project, 1, LinkedNullChild(project, 1, field, 0))
+    if (dictionarySlot(state, root) == 0) { return 0 }
+    return id
+}
+
+fn dictionaryChecked(&project: LinkedNullProject, &state: LinkedNullState, &unwrap: Node): int {
+    if (unwrap.kind != "TryUnwrap" || unwrap.edge_count != 1) { return 0 }
+    cast = LinkedNullNode(project, 1, LinkedNullChild(project, 1, unwrap, 0))
+    if (cast.kind != "Call" || cast.edge_count != 1) { return 0 }
+    method = LinkedNullNode(project, 1, LinkedNullChild(project, 1, cast, 0))
+    if (method.kind != "Field" || method.text != "as_int" || method.edge_count != 1) { return 0 }
+    return dictionaryLookup(project, state, LinkedNullChild(project, 1, method, 0))
+}
+
+fn dictionaryRead(&project: LinkedNullProject, state: LinkedNullState, id: int, checked: bool): LinkedNullExpression! {
+    call = LinkedNullNode(project, 1, id)
+    if (checked && state.plain_value_result && state.catch_slot == 0) {
+        RejectLayout("linked_value_failure", "a checked call needs a catch before returning a plain value", DeclarationSpan(call))?
+    }
+    field = LinkedNullNode(project, 1, LinkedNullChild(project, 1, call, 0))
+    root = LinkedNullNode(project, 1, LinkedNullChild(project, 1, field, 0))
+    slot = dictionarySlot(state, root)
+    if (slot == 0) { RejectLayout("linked_dictionary_slot", "expected a local dictionary", DeclarationSpan(root))? }
+    owner = state.slots[slot - 1].value.clone()
+    if (LinkedMemberUnavailable(state, owner, true)) {
+        RejectLayout("linked_dictionary_moved", "cannot read moved dictionary", DeclarationSpan(root))?
+    }
+    key = dictionaryOperand(project, state, LinkedNullChild(project, 1, call, 1), true)?
+    fallback = dictionaryOperand(project, key.state, LinkedNullChild(project, 1, call, 2), false)?
+    // A miss preserves the int fallback, a hit reads only int entries, and
+    // the owner never escapes. as_int() cannot fail in this specialization.
+    // Do not invent a catch edge or suppress any real failure in an operand.
+    result = "dict_read_" + str(id)
+    fallback.state.code += "    int64_t " + result.clone() + " = " + fallback.value.text + ";\n"
+        + "    (void)ku_ob_get(&" + owner.text + ", " + key.value.text + ", &" + result.clone() + ");\n"
+    return ok(LinkedReadonlyExpression(fallback.state, LinkedBuiltin("int", DeclarationSpan(call)), result))
+}
+
+fn DictionaryPredicate(&project: LinkedNullProject, state: LinkedNullState, id: int, depth: int): LinkedNullExpression! {
+    if (depth >= 32) { return LowerLinkedNullRead(project, state, id, depth) }
+    if (project.supplied[0].named.parsed.arena.nodes[id - 1].kind != "Binary") {
+        if (depth > 0) { return LowerLinkedNullRead(project, state, id, depth) }
+        return LowerLinkedPredicate(project, state, id)
+    }
+    node = LinkedNullNode(project, 1, id)
+    if (node.edge_count == 2 && (node.text == "||" || node.text == "&&")) {
+        // Keep the scalar reader for functions that have no local dictionary.
+        if (depth == 0) {
+            found_map = false
+            for i in state.slots.len() {
+                if (state.slots[i].value.ty.declaration_kind == "LocalIntMap") { found_map = true }
+            }
+            if (!found_map) { return LowerLinkedPredicate(project, state, id) }
+        }
+        // Same lazy evaluation as readLinkedBinary: emit the entire RHS in
+        // the taken branch, including any key, fallback or bounds checks.
+        a = DictionaryPredicate(project, state, LinkedNullChild(project, 1, node, 0), depth + 1)?
+        result = "b" + str(id)
+        a.state.code += EmitLinkedLogicalBranch(result, a.value.text, node.text == "||")
+        b = DictionaryPredicate(project, a.state, LinkedNullChild(project, 1, node, 1), depth + 1)?
+        if (a.value.ty.declaration_kind != "Builtin" || a.value.ty.name != "bool"
+            || b.value.ty.declaration_kind != "Builtin" || b.value.ty.name != "bool") {
+            RejectLayout("linked_binary_type", "expected boolean operands in logical predicate", DeclarationSpan(node))?
+        }
+        b.state.code += "    " + result.clone() + " = " + b.value.text + ";\n    }\n"
+        return ok(LinkedReadonlyExpression(b.state, LinkedBuiltin("bool", DeclarationSpan(node)), result))
+    }
+    if (node.edge_count != 2 || (node.text != "==" && node.text != "!=")) {
+        if (depth > 0) { return LowerLinkedNullRead(project, state, id, depth) }
+        return LowerLinkedPredicate(project, state, id)
+    }
+    source = LinkedNullChild(project, 1, node, 0)
+    left = LinkedNullNode(project, 1, source)
+    checked = left.kind == "TryUnwrap"
+    found = 0
+    if (checked) { found = dictionaryChecked(project, state, left) }
+    else { found = dictionaryLookup(project, state, source) }
+    if (found == 0) {
+        if (depth > 0) { return LowerLinkedNullRead(project, state, id, depth) }
+        return LowerLinkedPredicate(project, state, id)
+    }
+    payload = dictionaryRead(project, state, found, checked)?
+    other = dictionaryOperand(project, payload.state, LinkedNullChild(project, 1, node, 1), false)?
+    compare = "(" + payload.value.text + " " + node.text.clone() + " " + other.value.text + ")"
+    return ok(LinkedReadonlyExpression(other.state, LinkedBuiltin("bool", DeclarationSpan(node)), compare))
+}
+
+fn ArrayOwnerAt(&state: LinkedNullState, slot: int): bool {
+    return LinkedNullIntArrayOwner(state.slots[slot - 1].value.ty)
+        || LinkedNullOwnedArray(state.slots[slot - 1].value.ty)
+        || state.slots[slot - 1].value.ty.declaration_kind == "OwnedStringArray"
+}

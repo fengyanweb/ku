@@ -1,0 +1,117 @@
+// Generate a complete translation unit from a single checked declaration
+// tree. The static pack contains no per-program layouts, values or task ids.
+import { Op } from "./numeric.ku"
+import { TaskProgramFacts } from "./http_async.ku"
+import { ClientResult, ClientType } from "./http_async_types.ku"
+import { TaskOrdinal, TaskOutput } from "./task_abi.ku"
+import { MakeFrame } from "./frame_driver.ku"
+import { HostShape, HostDeclarations } from "./host_declarations.ku"
+import { PortTemplate } from "./port_trust.ku"
+import { PortCount } from "./port_receipts.ku"
+import { PortRecords } from "./port_layout.ku"
+import { PortTask, PortEmit } from "./port_factory.ku"
+
+fn hostHeader(&shape:HostShape,&profile:str):str! {
+    layout=""
+    if (shape.custom>0) layout=" && !defined(KU_TASK_RECORD_OUTCOMES)"
+    c=PortTemplate(profile.clone()+"-host.h.in")?
+    if (shape.objects!=c.contains("ku_task_json_")) fail "task host object profile"
+    c=c.replace("@OUTCOME_DECLARATIONS@",shape.declarations.clone())
+    c=c.replace("@TASK_PROTOTYPES@",shape.prototypes.clone())
+    c=c.replace("@RECORD_OUTCOME_UNION@",shape.members.clone())
+    c=c.replace("@RECORD_OUTCOME_DROP@",shape.drops.clone())
+    c=c.replace("@RECORD_OUTCOME_EMPTY@",shape.checks.clone())
+    c=c.replace("@RECORD_OUTCOME_FAILURE@",shape.failures.clone())
+    c=c.replace("@RECORD_OUTCOME_LAYOUT@",layout)
+    if (c.contains("@")) fail "unresolved task host"
+    return ok(c)
+}
+
+fn before(&ops:[Op],&shape:HostShape,&profile:str):str! {
+    key="base.h"
+    if (shape.network) key="network.h"
+    c=PortTemplate(key)?+"\n"+PortRecords(ops)?
+    if (shape.network) c+="\n"+PortTemplate("client.h")?
+    c+="\n"+PortTemplate("resources.h")?+"\n"+PortTemplate("kernel.h")?
+    if (shape.network) c+="\n"+PortTemplate("transport.h")?
+    c+="\n"+hostHeader(shape,profile)?+"\n"+PortTemplate(profile.clone()+"-adapter.h")?
+    return ok(c)
+}
+
+fn after(&shape:HostShape,&profile:str):str! {
+    dispatch=PortTemplate("dispatch.h.in")?
+    dispatch=dispatch.replace("@MAX_KINDS@",str(shape.custom+8))
+    dispatch=dispatch.replace("@DISPATCH_CASES@",shape.cases.clone())
+    root=PortTemplate(profile.clone()+"-root.h.in")?
+    root=root.replace("@ENTRY@",str(shape.entry)).replace("@INSTANCES@",shape.instances.clone())
+    if (root.contains("@") || dispatch.contains("@")) fail "unresolved task entry"
+    return ok("\n"+dispatch+"\n"+root)
+}
+
+fn PortProgram(&ops:[Op]):str! {
+    shape=HostDeclarations(ops)?
+    if (shape.count<1 || shape.count>64 || shape.entry<0 || shape.entry>=shape.count)
+        fail "task program size"
+    profile="timer"
+    if (shape.objects) profile="json"
+    if (shape.network) profile="http"
+    facts=TaskProgramFacts(ops)?
+    start=before(ops,shape,profile)?
+    front=""
+    factories=""
+    custom:[str]=[]
+    count=0
+    network=false
+    for task in ops[ops.len()-1].args.clone() {
+        if (ops[task].kind!="AsyncFunction") continue
+        owner=TaskOrdinal(ops,task)?
+        if (owner!=count) fail "task ordinal drift"
+        count+=1
+        params:[str]=[]
+        for i in ops[task].args.len()-1 {
+            arg=ops[task].args[i]
+            ty=ClientType(ops,ops[arg].args[0],task)?
+            params=params.push(ty)
+        }
+        blocking=false
+        for k in facts.len() {
+            if (facts[k].task==task && facts[k].action=="http.request.object") {
+                blocking=true
+                network=true
+            }
+        }
+        result=ClientResult(ops,task)?
+        if (owner==shape.entry && (result!="null" || params.len()!=0)) fail "invalid task entry ABI"
+        output=TaskOutput(ops,task)?
+        kind=0
+        if (result=="int") kind=1
+        else if (result=="bool") kind=2
+        else if (result=="null") kind=3
+        else if (result=="str") kind=4
+        else {
+            if (output.member!="record___ku_task_record_"+result.clone() ||
+                output.kind!="KU_TASK_OUTCOME_KIND___ku_task_record_"+result.clone()) fail "task outcome record"
+            for j in custom.len() {
+                if (custom[j]==result) kind=j+9
+            }
+            if (kind==0) {
+                kind=custom.len()+9
+                custom=custom.push(result.clone())
+            }
+        }
+        if (kind<9 && output.kind!=str(kind)+"u") fail "task outcome scalar"
+        item=PortTask{owner:owner,kind:kind,member:output.member,ty:result,params:params,blocking:blocking}
+        image=MakeFrame(ops,facts,task)?
+        factory=PortEmit(ops,item,image)?
+        front+="\n"+factory.front
+        factories+="\n"+factory.body
+        if (start.byte_len()+front.byte_len()+factories.byte_len()>16777216) fail "native output limit"
+    }
+    if (network!=shape.network || count!=shape.count || custom.len()!=shape.custom)
+        fail "task program shape mismatch"
+    c=start+front+factories+after(shape,profile)?
+    if (c.byte_len()>16777216 || PortCount(c,"int main(void) {")!=1 ||
+        PortCount(c,"typedef struct KuTaskInstance_")!=count ||
+        PortCount(c,"#define KU_FRAME_RETURN")!=count) fail "native program incomplete"
+    return ok(c)
+}

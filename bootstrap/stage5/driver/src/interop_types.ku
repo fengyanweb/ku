@@ -1,0 +1,189 @@
+// Only the local, typed C ABI. Keep unsupported declarations closed instead
+// of guessing a pointer lifetime, integer width or C calling convention.
+import { fs, string } from "std"
+import { Split, Count, Identifier } from "./common.ku"
+import { Run, Lines } from "./host.ku"
+import { DeclarationText, DeclarationDocument } from "./interop_table.ku"
+
+struct NativeSignature {
+    name: str
+    target: str
+    result: str
+    args: [str]
+    release: str
+    address: int
+    length: int
+}
+
+fn IntegerRange(&ty: str): str {
+    if (ty == "int" || ty == "signed int") return "INT"
+    if (ty == "long") return "LONG"
+    if (ty == "long long") return "LLONG"
+    if (ty == "short") return "SHRT"
+    if (ty == "signed char" || ty == "int8_t") return "INT8"
+    if (ty == "unsigned char" || ty == "uint8_t") return "UINT8"
+    if (ty == "unsigned int") return "UINT"
+    if (ty == "unsigned long") return "ULONG"
+    if (ty == "unsigned long long") return "ULLONG"
+    if (ty == "unsigned short") return "USHRT"
+    if (ty == "int16_t") return "INT16"
+    if (ty == "int32_t") return "INT32"
+    if (ty == "int64_t") return "INT64"
+    if (ty == "uint16_t") return "UINT16"
+    if (ty == "uint32_t") return "UINT32"
+    if (ty == "uint64_t") return "UINT64"
+    if (ty == "size_t") return "SIZE"
+    if (ty == "ptrdiff_t") return "PTRDIFF"
+    if (ty == "intptr_t") return "INTPTR"
+    if (ty == "uintptr_t") return "UINTPTR"
+    return ""
+}
+
+fn NativeType(&ty: str): str! {
+    if (ty == "void") return ok("null")
+    if (ty == "_Bool" || ty == "bool") return ok("bool")
+    if (IntegerRange(ty) != "") return ok("int")
+    if (ty == "const char *" || ty == "char *" || ty == "const unsigned char *"
+    || ty == "const void *" || ty == "const uint8_t *") return ok("str")
+    fail "unsupported type in local C binding: " + ty.clone()
+}
+
+// Match the Rust compiler's target declaration inspection. The frontend
+// parses a private snapshot and never executes project code in this step.
+fn declarations(folder: str, header: str, dump: str): KuValue! {
+    file = folder.clone()+"/"+header
+    Run(["clang","-x","c","-std=c11","-O2","-fsyntax-only","-fno-color-diagnostics",
+    "-Xclang","-ast-dump","-I",folder.clone(),file.clone()],folder,dump,30)?
+    found = {}
+    aliases = {}
+    typedefs: [DeclarationText] = []
+    functions: [DeclarationText] = []
+    inHeader = false
+    offset = 0
+    chunk = Lines(dump,offset)?
+    while (chunk != "") {
+        offset += chunk.byte_len()
+        if (offset > 8388608) fail "native declaration data exceeds 8 MiB"
+        for line in Split(chunk,"\n") {
+            if (!line.starts_with("|-") && !line.starts_with("`-")) continue
+            parts = Split(line,"<")
+            if (parts.len() < 2) continue
+            loc = parts[1].clone()
+            if (!loc.starts_with("line:") && !loc.starts_with("col:")) inHeader = loc.starts_with(file.clone()+":")
+            alias = line.starts_with("|-TypedefDecl ") || line.starts_with("`-TypedefDecl ")
+            if (!alias && (!inHeader || (!line.starts_with("|-FunctionDecl ") && !line.starts_with("`-FunctionDecl ")))) continue
+            quoted = Split(line,"'")
+            if (quoted.len()<3 || line.contains("__attribute__") || line.ends_with(" static")) continue
+            left = quoted[0].trim()
+            prefix = Split(left," ")
+            symbol = prefix[prefix.len()-1].clone()
+            Identifier(symbol)?
+            if (alias) {
+                aliasSlot = aliases.get_or(symbol, 0).as_int()?
+                if (aliasSlot == 0) {
+                    aliasRow = DeclarationText { name: symbol.clone(), spelling: quoted[1].clone() }
+                    typedefs = typedefs.push(aliasRow)
+                    aliases[symbol] = typedefs.len()
+                } else {
+                    typedefs[aliasSlot - 1].spelling = quoted[1].clone()
+                }
+                continue
+            }
+            slot = found.get_or(symbol, 0).as_int()?
+            if (slot == 0) {
+                fnRow = DeclarationText { name: symbol.clone(), spelling: quoted[1].clone() }
+                functions = functions.push(fnRow)
+                found[symbol] = functions.len()
+            } else {
+                if (functions[slot - 1].spelling != "" && functions[slot - 1].spelling != quoted[1]) {
+                    fail "conflicting C binding declarations"
+                }
+                if (functions[slot - 1].spelling == "") { functions[slot - 1].spelling = quoted[1].clone() }
+            }
+        }
+        chunk = Lines(dump,offset)?
+    }
+    fs.remove_file(dump)?
+    return ok(json.decode(DeclarationDocument(typedefs, functions)?)?)
+}
+
+fn indexOf(raw: str): int! {
+    for i in 32 {
+        if (str(i) == raw) return ok(i)
+    }
+    fail "expected a zero-based native buffer index"
+}
+
+// Clang emits canonical primitive spellings but preserves typedef names
+// in FunctionDecl. Resolve integer aliases only; never erase pointer qualifiers.
+fn canonical(ty: str, aliases: KuValue): str! {
+    current = ty.clone()
+    for i in 32 {
+        if (IntegerRange(current)!="") return ok(current)
+        if (current.contains(" ") || current=="void" || current=="bool" || current=="_Bool") return ok(ty)
+        next = aliases[current]?.as_str()?
+        if (next=="") return ok(ty)
+        current = next
+    }
+    fail "native integer alias limit exceeded"
+}
+
+fn readOne(row: KuValue, declarations: KuValue): NativeSignature! {
+    decls = declarations["functions"]?
+    aliases = declarations["aliases"]?
+    name = row["api"]?.as_str()?
+    symbol = row["target"]?.as_str()?
+    release = row["release"]?.as_str()?
+    buffer = row["buffer"]?.as_str()?
+    borrow = row["borrow"]?.as_str()?
+    raw = decls[symbol]?.as_str()?
+    parts = Split(raw,"(")
+    if (parts.len()!=2 || !parts[1].ends_with(")") || parts[1].len() <= 1) fail "expected a C prototype for "+name
+    result = canonical(parts[0].trim(),aliases.clone())?
+    abi = NativeType(result)?
+    if (abi == "str") {
+        if (result == "char *" && release.starts_with("owned_cstr:")) {
+            release = string.slice(release.clone(),11,release.len())?
+            Identifier(release)?
+            if (decls[release]? != "void (char *)") fail "expected a void(char *) destructor"
+        } else if (result == "const char *" && release == "borrowed_cstr") {
+            release = ""
+        } else fail "explicit C result string ownership is required"
+    } else if (release != "") fail "release directive requires a string result"
+    a = -1
+    n = -1
+    if (buffer != "") {
+        pair = Split(buffer,":")
+        if (pair.len()!=2) fail "expected a C buffer index pair"
+        a = indexOf(pair[0].clone())?
+        n = indexOf(pair[1].clone())?
+        if (a==n) fail "expected different C buffer indices"
+    }
+    args: [str] = []
+    types = string.slice(parts[1].clone(),0,parts[1].len()-1)?
+    if (types != "void") {
+        for word in Split(types,",") {
+            ty = canonical(word.trim(),aliases.clone())?
+            if (ty == "void" || args.len()>=32) fail "invalid C parameter list"
+            value = NativeType(ty)?
+            if (args.len()==a) {
+                if (value != "str" || !ty.starts_with("const ")) fail "expected a const C input buffer"
+            } else if (value=="str" && (ty!="const char *" || borrow!="cstr")) fail "explicit cstr borrow required"
+            args = args.push(ty)
+        }
+    }
+    if (a>=0 && (a>=args.len() || n>=args.len() || IntegerRange(args[n])=="")) fail "expected a C buffer and integer length"
+    return ok(NativeSignature{name:name,target:symbol,result:result,args:args,release:release,address:a,length:n})
+}
+
+fn ReadNative(&folder: str, meta: KuValue, dump: str): [NativeSignature]! {
+    decls = declarations(folder.clone(),meta["header"]?.as_str()?,dump)?
+    signatures: [NativeSignature] = []
+    ops = meta["ops"]?
+    for i in Count(ops,"[")? {
+        item = ops[i]?
+        sig = readOne(item,decls.clone())?
+        signatures = signatures.push(sig)
+    }
+    return ok(signatures)
+}

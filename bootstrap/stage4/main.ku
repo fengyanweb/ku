@@ -1,0 +1,30 @@
+import { cli, fs } from "std"
+import { ParseProgram } from "../stage3/parser.ku"
+import { CollectDeclarations } from "./declarations.ku"
+
+// fs.read resolves relative paths against the entry file. A command-line
+// argument belongs to the caller, even after moving the native executable.
+fn inputPath(path: str): str! {
+    if (path == "") { return err("expected a source file path") }
+    if (path.starts_with("/")) { return ok(path) }
+    cwd = fs.cwd()?
+    if (!cwd.starts_with("/")) {
+        if (path.starts_with("\\") || path.contains(":\\") || path.contains(":/")) { return ok(path) }
+        if (path.contains(":")) { return err("expected a full drive path") }
+    }
+    return ok(cwd + "/" + path)
+}
+
+// ku run bootstrap/stage4/main.ku -- FILE.ku
+// Print JSON only after the complete declaration pass succeeds.
+fn main(): null! {
+    args = cli.args()?
+    if (args.len() != 1) { return err("expected one Stage 3 source file") }
+    path = inputPath(args[0].clone())?
+    if (!fs.is_file(path.clone())) { return err(path + ": expected an accessible regular file") }
+    source = fs.read(path)?
+    program = ParseProgram(source)?
+    declarations = CollectDeclarations(program)?
+    println(json.encode(declarations)?)
+    return ok(null)
+}

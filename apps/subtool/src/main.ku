@@ -1,0 +1,161 @@
+import { fs, cli } from "std"
+import { Transform, TransformPair, Dropped } from "@subtitles/api"
+
+fn help() {
+    println("subtool check FILE | extract FILE -o TEXT")
+    println("        search FILE KEYWORD | stats FILE | conflicts FILE")
+    println("        shift FILE --time ±MS -o OUT | convert FILE --to srt|vtt -o OUT")
+    println("        merge FIRST SECOND --offset MS -o OUT | bilingual FIRST SECOND -o OUT")
+    println("        split FILE --at HH:MM:SS.mmm --out-dir DIR")
+    println("        batch convert DIR --to srt|vtt --out-dir DIR")
+    println("毫秒偏移可为负数，跨零截断，全在零前则移除。双语时间须逐条一致。已有文件不覆盖。")
+}
+
+// std.fs resolves project assets from the entry. User-supplied paths instead
+// belong to the caller, including when the executable moves to another folder.
+fn absolute(&cwd: str, value: str): str! {
+    if (value == "") fail "empty path"
+    if (value.starts_with("/")) return ok(value)
+    if (!cwd.starts_with("/")) {
+        if (value.starts_with("\\") || value.contains(":\\") || value.contains(":/")) return ok(value)
+        if (value.contains(":")) fail "use a full drive path"
+    }
+    return ok(cwd + "/" + value)
+}
+
+fn basename(&path: str, windows: bool): str! {
+    chars = path.clone().chars()
+    start = 0
+    for i in chars.len() {
+        if (chars[i] == "/" || (windows && chars[i] == "\\")) start = i + 1
+    }
+    return path.clone().slice(start, chars.len())
+}
+
+fn readFile(&path: str): str! {
+    if (!fs.is_file(path.clone())) fail path + ": expected an accessible regular file"
+    data = ""
+    try {
+        data = fs.read(path.clone())?
+    } catch (e) {
+        fail path + ": " + e.message
+    }
+    return ok(data)
+}
+
+fn convertFile(&path: str, &target: str, &format: str): null! {
+    output = Transform(readFile(path)?, "convert", format.clone(), "")?
+    fs.write_new(target.clone(), output)?
+    return ok(null)
+}
+
+fn batch(&cwd: str, &args: [str]): null! {
+    if (args.len() != 7 || args[1] != "convert" || args[3] != "--to" || args[5] != "--out-dir") {
+        fail "usage: subtool batch convert DIR --to srt|vtt --out-dir DIR"
+    }
+    format = args[4].clone()
+    if (format != "srt" && format != "vtt") fail "expected srt or vtt"
+    suffix = ".vtt"
+    if (format == "vtt") suffix = ".srt"
+    source = absolute(cwd, args[2].clone())?
+    dst = absolute(cwd, args[6].clone())?
+    paths = fs.read_dir(source)?
+    fs.mkdir(dst)?
+    done = 0
+    errors = ""
+    for i in paths.len() {
+        path = paths[i].clone()
+        name = basename(path, !cwd.starts_with("/"))?
+        if (name.lower().ends_with(suffix) && name.len() > 4 && fs.is_file(path.clone())) {
+            target = dst + "/" + name.slice(0, name.len() - 4)? + "." + format
+            try {
+                convertFile(path, target, format)?
+                println("OK " + target)
+                done += 1
+            } catch (problem) {
+                errors += path + ": " + problem.message + "\n"
+            }
+        }
+    }
+    if (errors != "") fail errors
+    if (done == 0) fail "no matching files in input directory"
+    return ok(null)
+}
+
+fn process(&cwd: str, &args: [str]): null! {
+    n = args.len()
+    job = args[0].clone()
+    if (job == "batch") return batch(cwd, args)
+    if (n < 2) fail "missing input file; use subtool --help"
+    path = absolute(cwd, args[1].clone())?
+    if (job == "check" && n == 2) {
+        println(Transform(readFile(path)?, "check", "", "")?)
+        return ok(null)
+    }
+    if (job == "search" || job == "stats" || job == "conflicts") {
+        keyword = ""
+        if (job == "search") {
+            if (n != 3) fail "usage: subtool search FILE KEYWORD"
+            keyword = args[2].clone()
+        } else if (n != 2) {
+            fail "usage: subtool " + job + " FILE"
+        }
+        println(Transform(readFile(path)?, job, keyword, "")?)
+        return ok(null)
+    }
+    if (job == "split" && n == 6 && args[2] == "--at" && args[4] == "--out-dir") {
+        dir = absolute(cwd, args[5].clone())?
+        src = readFile(path)?
+        left = Transform(src.clone(), "split-left", args[3].clone(), "")?
+        right = Transform(src, "split-right", args[3].clone(), "")?
+        ext = ".srt"
+        if (left.starts_with("WEBVTT")) ext = ".vtt"
+        fs.mkdir(dir)?
+        fs.write_pair(dir + "/left" + ext, left, dir + "/right" + ext, right)?
+        return ok(null)
+    }
+    if (n < 4 || args[n-2] != "-o") fail "expected -o OUTPUT; see subtool --help"
+    target = absolute(cwd, args[n-1].clone())?
+    other = ""
+    arg = ""
+    if (job == "merge" && n == 7 && args[3] == "--offset") {
+        other = readFile(absolute(cwd, args[2].clone())?)?
+        arg = args[4].clone()
+    } else if (job == "bilingual" && n == 5) {
+        other = readFile(absolute(cwd, args[2].clone())?)?
+    } else if (job == "convert" && n == 6 && args[2] == "--to") {
+        return convertFile(path, target, args[3].clone())
+    } else if (job == "shift" && n == 6 && args[2] == "--time") {
+        arg = args[3].clone()
+    } else if (job != "extract" || n != 4) {
+        fail "invalid arguments; use subtool --help"
+    }
+    text = readFile(path)?
+    if (job == "merge" || job == "bilingual") {
+        pair = TransformPair(text, job, arg, other, args[1].clone(), args[2].clone())?
+        fs.write_new(target, pair)?
+        return ok(null)
+    }
+    removed = 0
+    if (job == "shift" && arg.starts_with("-")) removed = Dropped(text.clone(), arg.clone())?
+    body = Transform(text, job.clone(), arg, other)?
+    fs.write_new(target, body)?
+    if (job == "shift") println("removed: " + str(removed))
+    return ok(null)
+}
+
+fn main(): null! {
+    args = cli.args()?
+    if (args.len() == 0 || args[0] == "--help") {
+        help()
+        return ok(null)
+    }
+    try {
+        process(fs.cwd()?, args)?
+    } catch (problem) {
+        if (args[0] == "merge" || args[0] == "bilingual") fail problem.message
+        if (args.len() > 1) fail args[1].clone() + ": " + problem.message
+        fail problem.message
+    }
+    return ok(null)
+}

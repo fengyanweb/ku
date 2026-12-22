@@ -1,0 +1,75 @@
+--- a/bootstrap/semantics/type_names.ku
++++ b/bootstrap/semantics/type_names.ku
+@@ -377,13 +377,12 @@
+     parameters: [TypeNameBinding] = []
+     if (id == 18) {
+-        view = RetagTypeNameBinding(input.clone(), "BuiltinArray")
++        view = RetagTypeNameBinding(input, "BuiltinArray")
+         parameters = parameters.push(view)
+         return parameters
+     }
+     if (id == 13) {
+-        parameters = parameters.push(input.clone())
+-        parameters = parameters.push(input.clone())
+-    }
+-    if (id == 10 || id == 12 || id == 13) { parameters = parameters.push(input.clone()) }
++        for pair in 2 { parameters = parameters.push(input.clone()) }
++    }
++    if (id == 10 || id == 12 || id == 13 || id == 26) { parameters = parameters.push(input.clone()) }
+     if (id != 8 && id != 9) { parameters = parameters.push(input) }
+     return parameters
+@@ -394,5 +393,5 @@
+     if (id == 3) { return "bytes" }
+     if (id == 4) { return "int" }
+-    if (id >= 10 && id <= 13 || id == 23 || id == 24) { return "null" }
++    if (id >= 10 && id <= 13 || id == 23 || id == 24 || id == 26) { return "null" }
+     return "str"
+ }
+@@ -419,4 +418,5 @@
+     if (id == 23) { fs_name = "remove_file" }
+     if (id == 24) { fs_name = "remove_empty_dir" }
++    if (id == 26) { fs_name = "copy_new" }
+     if (fs_name != "") {
+         fs_symbol = "ku_linked_dep_fs_" + fs_name.clone()
+--- a/bootstrap/semantics/struct_projection_c.ku
++++ b/bootstrap/semantics/struct_projection_c.ku
+@@ -322,4 +322,5 @@
+     if (name == "remove_file") { return 23 }
+     if (name == "remove_empty_dir") { return 24 }
++    if (name == "copy_new") { return 26 }
+     return 0
+ }
+--- a/bootstrap/semantics/scalar_result_null.ku
++++ b/bootstrap/semantics/scalar_result_null.ku
+@@ -313,5 +313,5 @@
+     expression = "(" + input.value.text + ").is_null"
+     if (node.text == "!=") { expression = "!" + expression }
+-    ty = TypeNameBinding { use_node: 0, name: "bool", declaration_kind: "Builtin", module_index: 0, declaration_node: 0, span: at }
++    ty = LinkedBuiltin("bool", at)
+     return ok(LinkedReadonlyExpression(input.state, ty, expression))
+ }
+@@ -392,11 +392,17 @@
+     // operations outside the no-escape list. An explicit clone owns its result.
+     id = callee.node
+-    if (callee.unit == 0 && ((id >= 2 && id <= 4) || id == 16 || id == 17 || id == 19 || id >= 21 && id <= 25)) {
+-        input = LinkedNullChild(project, 1, call, 1)
+-        root = ProjectionPlaceRoot(project.supplied[0].named.parsed.arena.nodes,
+-                                   project.supplied[0].named.parsed.arena.edges, input)
+-        slot = LinkedNullBinding(state.slots, root)
+-        if (slot != 0 && state.slots[slot - 1].value.borrowed) {
+-            RejectLinkedBuiltinBorrow(callee.node, DeclarationSpan(LinkedNullNode(project, 1, input)))?
++    if (callee.unit == 0 && ((id >= 2 && id <= 4) || id == 16 || id == 17 || id == 19 || id >= 21 && id <= 26)) {
++        // copy_new checks both path owners. Index parameters of the
++        // other builtins are not paths.
++        inputs = 1
++        if (id == 26) { inputs = 2 }
++        for i in inputs {
++            input = LinkedNullChild(project, 1, call, i + 1)
++            root = ProjectionPlaceRoot(project.supplied[0].named.parsed.arena.nodes,
++                                       project.supplied[0].named.parsed.arena.edges, input)
++            slot = LinkedNullBinding(state.slots, root)
++            if (slot != 0 && state.slots[slot - 1].value.borrowed) {
++                RejectLinkedBuiltinBorrow(id, DeclarationSpan(LinkedNullNode(project, 1, input)))?
++            }
+         }
+     }

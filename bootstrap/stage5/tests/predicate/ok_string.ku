@@ -1,0 +1,10 @@
+fn Echo(input: str): str! {
+    return ok(input)
+}
+
+fn main(): null! {
+    original = "字幕"
+    if (Echo(original.clone())? != original) { fail "changed" }
+    if (original.clone() == "other") { fail "equal" }
+    return ok(null)
+}

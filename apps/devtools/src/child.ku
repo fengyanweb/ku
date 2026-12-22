@@ -1,0 +1,7 @@
+import { cli } from "std"
+
+fn main(): null! {
+    args = cli.args()?
+    println(json.encode(args)?)
+    return ok(null)
+}

@@ -6,18 +6,18 @@ exports.stdSignature = stdSignature;
 exports.typeMembers = typeMembers;
 const signatures = new Map();
 const shapes = new Map();
-function define(name, parameters, returns, documentation, source) {
+function define(name, parameters, returns, documentation, source, typeParameters) {
     const params = parameters.map(([name, type, optional]) => ({ name, type, ...(optional ? { optional } : {}) }));
     const signature = { label: `${name}(${params.map((p) => `${p.name}${p.optional ? "?" : ""}: ${p.type}`).join(", ")}): ${returns}`,
-        parameters: params, returns, documentation, source };
+        parameters: params, returns, documentation, source, ...(typeParameters ? { typeParameters } : {}) };
     signatures.set(name, [...(signatures.get(name) ?? []), signature]);
     return signature;
 }
 function fields(type, entries) {
     shapes.set(type, entries.map(([name, type]) => ({ name, type, kind: "field" })));
 }
-function method(type, name, params, returns, documentation, source) {
-    const signature = define(`${type}.${name}`, params, returns, documentation, source);
+function method(type, name, params, returns, documentation, source, typeParameters) {
+    const signature = define(`${type}.${name}`, params, returns, documentation, source, typeParameters);
     const members = shapes.get(type) ?? [];
     members.push({ name, type: `fn(${signature.parameters.map((p) => p.type).join(", ")}): ${returns}`, kind: "method", signature });
     shapes.set(type, members);
@@ -27,6 +27,18 @@ const ARRAY = "src/stdlib/array.rs; src/stdlib/metadata.rs";
 const HTTP = "src/stdlib/http.rs; src/checker/mod.rs";
 const PG = "src/stdlib/pg/mod.rs; src/stdlib/pg/typed.rs; src/stdlib/metadata.rs";
 const META = "src/stdlib/metadata.rs";
+const MATH = "src/stdlib/math.rs";
+// Keep these groups aligned with stdlib::math::arity. Only float arguments
+// are accepted, including for min, max and rounding.
+for (const name of ["pi", "e"])
+    define(`math.${name}`, [], "float", "Binary64 mathematical constant.", MATH);
+for (const name of ["abs", "sqrt", "exp", "ln", "log10", "sin", "cos", "tan", "asin", "acos", "atan", "floor", "ceil", "trunc", "round", "is_finite", "is_nan"]) {
+    define(`math.${name}`, [["x", "float"]], name.startsWith("is_") ? "bool" : "float", "Binary64 operation. Trigonometric angles use radians.", MATH);
+}
+for (const name of ["pow", "atan2", "hypot", "min", "max"]) {
+    const args = name === "atan2" ? [["y", "float"], ["x", "float"]] : [["x", "float"], ["y", "float"]];
+    define(`math.${name}`, args, "float", "Binary64 operation on two floats.", MATH);
+}
 fields("Time", [["kind", "str"], ["millis", "int"]]);
 fields("Duration", [["kind", "str"], ["millis", "int"]]);
 fields("Date", [["kind", "str"], ["year", "int"], ["month", "int"], ["day", "int"]]);
@@ -46,7 +58,7 @@ define("time.datetime", [["year", "int"], ["month", "int"], ["day", "int"], ["ho
 define("time.duration", [["value", "int"], ["unit", "str", true]], "Duration!", "Nonnegative duration. Units: ms (default), s, m, h, d.", TIME);
 define("time.format", [["value", "Time"]], "str", "Format with the default layout. This overload is not Result.", TIME);
 define("time.format", [["value", "Time"], ["layout", "str"], ["zone", "str", true]], "str!", "Format with layout tokens yyyy/MM/dd/HH/mm/ss/SSS; explicit layout/zone may fail.", TIME);
-define("time.parse", [["text", "str"], ["layout", "str", true], ["zone", "str", true]], "Time!", "Parse time using the default or supplied layout and optional time zone.", TIME);
+define("time.parse", [["text", "str"], ["layout", "str", true], ["zone", "str", true]], "Time!", "Parse a complete instant using a layout and optional time zone. In this SDK, yyyy-MM-dd alone is incomplete (invalid_format); for a due date, supply UTC midnight.\n\n```ku\ntime.parse(\"2026-12-31 00:00:00\", \"yyyy-MM-dd HH:mm:ss\", \"UTC\")?\n```", TIME);
 for (const name of ["add", "sub"])
     define(`time.${name}`, [["value", "Time"], ["duration", "Duration"]], "Time", "Return a new Time; inputs remain readable.", TIME);
 define("time.diff", [["later", "Time"], ["earlier", "Time"]], "Duration", "Signed duration between two Time values.", TIME);
@@ -67,10 +79,10 @@ const arrayMethods = [
     ["concat", [["other", "[T]"]], "[T]", "Return both arrays concatenated without consuming either input."],
 ];
 for (const [name, params, returns, docs] of arrayMethods) {
-    define(`array.${name}`, [["values", "[T]"], ...params], returns, docs, ARRAY);
+    define(`array.${name}`, [["values", "[T]"], ...params], returns, docs, ARRAY, ["T"]);
     method("Array", name, params, returns, docs, ARRAY);
 }
-method("Array", "map", [["mapper", "fn(T): U"]], "[U]", "Map each element. Receiver method only; array.map is not a module function.", "src/checker/mod.rs; src/runtime/interpreter.rs");
+method("Array", "map", [["mapper", "fn(T): U"]], "[U]", "Map each element. Receiver method only. array.map is not a module function.", "src/checker/mod.rs", ["U"]);
 for (const name of ["len", "byte_len", "chars", "trim", "lower", "upper", "contains", "starts_with", "ends_with", "replace", "slice"]) {
     const params = name === "replace" ? [["from", "str"], ["to", "str"]]
         : name === "slice" ? [["start", "int"], ["end", "int"]]
@@ -80,6 +92,18 @@ for (const name of ["len", "byte_len", "chars", "trim", "lower", "upper", "conta
     method("str", name, params, returns, "String receiver method.", META);
 }
 method("str", "clone", [], "str", "Explicit owned copy of a string.", "src/checker/mod.rs");
+for (const [name, params, returns, docs] of [
+    ["split", [["separator", "str"]], "[str]", "Split on a literal separator and keep empty fields."],
+    ["lines", [], "[str]", "Split on LF or CRLF without adding a final empty line for a trailing newline."],
+    ["index_of", [["needle", "str"]], "int", "Unicode scalar index of the first match, or -1 when absent."],
+    ["parse_int", [], "int!", "Parse a signed decimal integer. Invalid text and values outside the 64-bit range return an error."],
+    ["parse_float", [], "float!", "Parse a finite decimal float. Invalid or non-finite input returns an error."],
+]) {
+    define(`string.${name}`, [["value", "str"], ...params], returns, docs, META);
+    method("str", name, params, returns, docs, META);
+}
+define("array.join", [["values", "[str]"], ["separator", "str"]], "str", "Join strings with a literal separator.", ARRAY);
+method("[str]", "join", [["separator", "str"]], "str", "Join strings with a literal separator.", ARRAY);
 method("Array", "clone", [], "[T]", "Explicit owned copy of an array without Task values.", "src/checker/mod.rs");
 fields("Error", [["domain", "str"], ["code", "str"], ["message", "str"]]);
 fields("HttpRequest", [["method", "str"], ["path", "str"], ["params", "StringMap"], ["query", "StringMap"], ["headers", "StringMap"], ["body", "str"]]);
@@ -146,6 +170,22 @@ for (const [name, params, returns] of [
     ["exists", [["path", "str"]], "bool"], ["read_dir", [["path", "str"]], "[str]!"],
 ])
     define(`fs.${name}`, params, returns, "File-system helper.", META);
+define("cli.args", [], "[str]!", "Program arguments in order, excluding the executable. With ku run, put them after --. Requires the development SDK.", META);
+define("cli.env", [["name", "str"]], "str!", "Read one process variable in synchronous CLI setup. A missing key returns an error.", META);
+define("fs.cwd", [], "str!", "Current working directory of this process.", META);
+define("fs.is_file", [["path", "str"]], "bool", "Test for a regular file. Does not follow a symbolic link in the last path component.", META);
+define("fs.is_dir", [["path", "str"]], "bool", "Test for a directory.", META);
+define("fs.size", [["path", "str"]], "int!", "Size in bytes of a regular file. A final symlink is rejected.", META);
+define("fs.modified_unix", [["path", "str"]], "int!", "Regular file modification time in whole Unix seconds, rounded down.", META);
+for (const name of ["temp_file", "temp_dir"])
+    define(`fs.${name}`, [["parent", "str"]], "str!", "Create a temporary entry under an existing directory. Clean it up on both success and failure.", META);
+define("fs.remove_file", [["path", "str"]], "null!", "Remove a regular file.", META);
+define("fs.remove_empty_dir", [["path", "str"]], "null!", "Remove an empty directory.", META);
+for (const name of ["copy_new", "move_new"])
+    define(`fs.${name}`, [["source", "str"], ["destination", "str"]], "null!", "The destination must not exist.", META);
+define("fs.mkdir", [["path", "str"]], "null!", "Create a single directory or accept an existing directory.", META);
+define("fs.write_new", [["path", "str"], ["text", "str"]], "null!", "Write a new file without replacing an existing target.", META);
+define("fs.write_pair", [["path", "str"], ["text", "str"], ["second_path", "str"], ["second_text", "str"]], "null!", "Write two new files; both destinations must be free.", META);
 define("bytes.from_str", [["text", "str"]], "Bytes!", "Encode a string as owned UTF-8 bytes.", META);
 define("bytes.from_array", [["values", "[int]"]], "Bytes!", "Construct bytes from integers in the 0..255 range.", META);
 method("Bytes", "len", [], "int", "Number of bytes.", META);
@@ -214,7 +254,7 @@ function typeMembers(type) {
     if (!array)
         return members;
     const substitute = (text) => text.replace(/\bT\b/g, array[1]);
-    return members.map((member) => ({ ...member, type: substitute(member.type), ...(member.signature ? {
+    return [...members, ...(shapes.get(type.trim()) ?? [])].map((member) => ({ ...member, type: substitute(member.type), ...(member.signature ? {
             signature: { ...member.signature, label: substitute(member.signature.label), returns: substitute(member.signature.returns),
                 parameters: member.signature.parameters.map((parameter) => ({ ...parameter, type: substitute(parameter.type) })) },
         } : {}) }));

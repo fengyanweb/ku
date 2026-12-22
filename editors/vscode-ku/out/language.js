@@ -87,6 +87,7 @@ function activate(context) {
             invalidateDocumentDiagnostics(doc);
             if (config(doc.uri).get("checkOnSave", true) || config(doc.uri).get("checkOnChange", false)) {
                 void scheduleCheck(doc, 0);
+                refreshDirectImporters(doc);
             }
         }
         void refreshEditorContext(doc);
@@ -124,7 +125,7 @@ function activate(context) {
     }), vscode.window.onDidChangeActiveTextEditor(() => {
         void refreshStatus();
         void refreshEditorContext();
-    }), vscode.languages.registerCompletionItemProvider(KU_MODE, new KuCompletionProvider(), ".", "\"", "'", "/", "@"), vscode.languages.registerHoverProvider(KU_MODE, new KuHoverProvider()), vscode.languages.registerSignatureHelpProvider(KU_MODE, new KuSignatureProvider(), "(", ","), vscode.languages.registerDefinitionProvider(KU_MODE, new KuDefinitionProvider()), vscode.languages.registerDocumentSymbolProvider(KU_MODE, new KuSymbolProvider()), vscode.languages.registerCodeActionsProvider(KU_MODE, new KuCodeActionProvider(), {
+    }), vscode.languages.registerCompletionItemProvider(KU_MODE, new KuCompletionProvider(), ".", "\"", "'", "/", "@"), vscode.languages.registerHoverProvider(KU_MODE, new KuHoverProvider()), vscode.languages.registerSignatureHelpProvider(KU_MODE, new KuSignatureProvider(), "(", ","), vscode.languages.registerDefinitionProvider(KU_MODE, new KuDefinitionProvider()), vscode.languages.registerReferenceProvider(KU_MODE, new KuReferenceProvider()), vscode.languages.registerRenameProvider(KU_MODE, new KuRenameProvider()), vscode.languages.registerDocumentSymbolProvider(KU_MODE, new KuSymbolProvider()), vscode.languages.registerCodeActionsProvider(KU_MODE, new KuCodeActionProvider(), {
         providedCodeActionKinds: [vscode.CodeActionKind.QuickFix],
     }), vscode.languages.registerDocumentFormattingEditProvider(KU_MODE, new KuFormatter()));
     for (const doc of vscode.workspace.textDocuments) {
@@ -186,7 +187,9 @@ function invalidateDocumentDiagnostics(document) {
     if (document.isDirty || document.isClosed)
         cancelRootCheck(key);
     for (const [root, entries] of [...diagnosticsByRoot]) {
-        if (root === key || entries.some((entry) => entry.uri.toString() === key)) {
+        if (root === key || entries.some((entry) => entry.uri.toString() === key
+            || entry.relatedUris?.some((related) => related.toString() === key)
+            || entry.diagnostic.relatedInformation?.some((related) => related.location.uri.toString() === key))) {
             replaceDiagnostics(root, []);
         }
     }
@@ -222,6 +225,34 @@ async function scheduleCheck(document, delayMs) {
         checkTimers.delete(key);
         void runCheck(document, false);
     }, delayMs));
+}
+// A saved module can break (or fix) an otherwise unchanged caller. Limit the
+// refresh to open, clean, direct source importers. A check never saves a file.
+function refreshDirectImporters(saved) {
+    if (!allowTools(false))
+        return;
+    const target = fileIdentity(saved.uri.fsPath);
+    for (const doc of vscode.workspace.textDocuments) {
+        if (doc === saved || !isKu(doc) || doc.isDirty || doc.isClosed)
+            continue;
+        const settings = config(doc.uri);
+        if (!settings.get("checkOnSave", true) && !settings.get("checkOnChange", false))
+            continue;
+        for (const entry of (0, imports_1.parseImports)(doc)) {
+            if ((0, imports_1.isStdImport)(entry.path) || entry.path.startsWith("@"))
+                continue;
+            if (!completionIsCode(doc, entry.range.start))
+                continue;
+            const imported = (0, imports_1.resolveImportUri)(doc, entry.path);
+            if (imported && fileIdentity(imported.fsPath) === target) {
+                const key = doc.uri.toString();
+                replaceDiagnostics(key, []);
+                if (!pendingChecks.has(key) && !activeChecks.has(key))
+                    void scheduleCheck(doc, 0);
+                break;
+            }
+        }
+    }
 }
 async function checkActiveFile(reveal, uri) {
     const document = await kuDocumentFromCommand(uri);
@@ -317,6 +348,10 @@ async function runCheckJob(request, signal) {
         return;
     }
     diagnostics = diagnostics.filter((entry) => !vscode.workspace.textDocuments.some((doc) => doc.isDirty && doc.uri.toString() === entry.uri.toString()));
+    for (const entry of diagnostics) {
+        if (entry.diagnostic.relatedInformation)
+            entry.diagnostic.relatedInformation = entry.diagnostic.relatedInformation.filter((related) => !vscode.workspace.textDocuments.some((doc) => doc.isDirty && doc.uri.toString() === related.location.uri.toString()));
+    }
     output.clear();
     output.appendLine(`cwd: ${terminalCwd(document.uri)}`);
     output.appendLine(`> ${command}`);
@@ -326,6 +361,14 @@ async function runCheckJob(request, signal) {
     if (reveal) {
         output.show(true);
     }
+}
+const MAX_RELATED_INFORMATION = 32;
+function relatedInformation(record) {
+    if (!Array.isArray(record.relatedInformation))
+        return [];
+    return record.relatedInformation.slice(0, MAX_RELATED_INFORMATION).filter((value) => !!value && typeof value.message === "string" && typeof value.file === "string"
+        && isPositiveInteger(value.line) && isPositiveInteger(value.column)
+        && isPositiveInteger(value.endLine) && isPositiveInteger(value.endColumn));
 }
 function parseDiagnostics(text, document, sources) {
     return (parseJsonDiagnosticEntries(text, document, sources) ?? parseTextDiagnosticEntries(text, document, sources))
@@ -380,9 +423,24 @@ function parseJsonDiagnosticEntries(text, document, sources) {
         const diagnostic = new vscode.Diagnostic(new vscode.Range(startLine, startColumn, endLine, endLine === startLine ? Math.max(startColumn, endColumn) : endColumn), message, diagnosticSeverity(record.level));
         diagnostic.source = "ku check";
         diagnostic.code = record.code;
+        const related = relatedInformation(record);
+        if (related.length)
+            diagnostic.relatedInformation = related.map((fact) => {
+                const target = diagnosticUri(fact.file, document);
+                const firstLine = fact.line - 1, lastLine = Math.max(firstLine, fact.endLine - 1);
+                const firstSource = diagnosticLine(target, document, fact.line, sources);
+                const lastSource = diagnosticLine(target, document, lastLine + 1, sources);
+                const firstColumn = firstSource === undefined ? 0 : (0, diagnosticModel_1.scalarColumnToUtf16)(firstSource, fact.column);
+                const lastColumn = lastSource === undefined ? 0 : (0, diagnosticModel_1.scalarColumnToUtf16)(lastSource, fact.endColumn);
+                const range = new vscode.Range(firstLine, firstColumn, lastLine, firstLine === lastLine ? Math.max(firstColumn, lastColumn) : lastColumn);
+                const message = firstSource === undefined || lastSource === undefined
+                    ? `${fact.message}\nnote: source unavailable; related column could not be mapped to UTF-16` : fact.message;
+                return new vscode.DiagnosticRelatedInformation(new vscode.Location(target, range), message);
+            });
         return {
             uri,
             diagnostic,
+            relatedUris: diagnostic.relatedInformation?.map((related) => related.location.uri),
         };
     });
 }
@@ -442,6 +500,15 @@ async function loadDiagnosticSources(entries, document) {
         const key = diagnosticSourceKey(entry.uri.fsPath);
         if (!files.has(key) && files.size < diagnosticModel_1.MAX_DIAGNOSTIC_SOURCE_FILES)
             files.set(key, entry.uri.fsPath);
+    }
+    // Main locations get the same bounded budget first; related sources share
+    // that budget and never introduce an unbounded second reader.
+    for (const entry of entries) {
+        for (const related of entry.diagnostic?.relatedInformation ?? []) {
+            const file = related.location.uri.fsPath, key = diagnosticSourceKey(file);
+            if (!files.has(key) && files.size < diagnosticModel_1.MAX_DIAGNOSTIC_SOURCE_FILES)
+                files.set(key, file);
+        }
     }
     const pending = [];
     for (const [key, file] of files) {
@@ -540,7 +607,9 @@ function replaceDiagnostics(rootKey, entries) {
                 const diagnostic = entry.diagnostic;
                 const identity = JSON.stringify([diagnostic.range.start.line, diagnostic.range.start.character,
                     diagnostic.range.end.line, diagnostic.range.end.character, diagnostic.severity,
-                    diagnostic.code, diagnostic.message]);
+                    diagnostic.code, diagnostic.message, diagnostic.relatedInformation?.map((related) => [related.location.uri.toString(),
+                        related.location.range.start.line, related.location.range.start.character,
+                        related.location.range.end.line, related.location.range.end.character, related.message])]);
                 unique.set(identity, diagnostic);
             }
         }
@@ -684,20 +753,57 @@ async function executeKuTask(uri, name, exe, args, cwd) {
     }
 }
 async function showVersion() {
-    const exe = await findKuExecutable(vscode.window.activeTextEditor?.document.uri);
+    const uri = vscode.window.activeTextEditor?.document.uri;
+    const exe = await findKuExecutable(uri);
     if (!exe) {
         return;
     }
-    const result = await execFile(exe, ["version"], workspaceFolder(vscode.window.activeTextEditor?.document.uri));
+    if (!allowTools(false))
+        return;
+    const result = await execFile(exe, ["version"], workspaceFolder(uri));
     if (result.code !== 0) {
         void vscode.window.showErrorMessage(`无法读取 Ku 版本：${result.stderr}`);
         return;
     }
     const version = (result.stdout || result.stderr).trim();
-    output.appendLine(`CLI: ${exe}\n${version}\nExtension: ${KU_VERSION}`);
-    const action = await vscode.window.showInformationMessage(`${version} · 插件 ${KU_VERSION}\n${exe}`, "选择可执行文件", "查看输出");
+    let resolved = exe;
+    try {
+        resolved = fs.realpathSync.native(exe);
+    }
+    catch { /* Keep the selected path if its link changed. */ }
+    let identity = {};
+    // Identity is useful for two SDKs with the same version. Probe it only on
+    // this explicit command; older CLIs keep their successful version display.
+    if (allowTools(false)) {
+        const probe = await execFile(exe, ["doctor", "--build-identity"], workspaceFolder(uri), 3000);
+        if (probe.code === 0) {
+            try {
+                const value = JSON.parse(probe.stdout);
+                if (value && typeof value === "object") {
+                    const record = value;
+                    const digest = (key) => typeof record[key] === "string" && /^[a-f0-9]{64}$/i.test(record[key]) ? record[key] : undefined;
+                    identity = { source: digest("build_source_sha256"), build: digest("build_identity_sha256"),
+                        commit: typeof record.source_commit === "string" && /^[a-f0-9]{40,64}$/i.test(record.source_commit) ? record.source_commit : undefined,
+                        executable: typeof record.executable === "string" ? record.executable : undefined };
+                }
+            }
+            catch { /* An unsupported/non-JSON identity response is optional. */ }
+        }
+    }
+    output.appendLine(`CLI: ${exe}\nResolved CLI: ${resolved}\n${version}\nExtension: ${KU_VERSION}`);
+    if (identity.executable)
+        output.appendLine(`Build executable: ${identity.executable}`);
+    if (identity.source)
+        output.appendLine(`Build source SHA-256: ${identity.source}`);
+    if (identity.build)
+        output.appendLine(`Build identity SHA-256: ${identity.build}`);
+    if (identity.commit)
+        output.appendLine(`Source commit: ${identity.commit}`);
+    if (!identity.source)
+        output.appendLine("Build source identity: unavailable from this CLI.");
+    const action = await vscode.window.showInformationMessage(`${version} · 插件 ${KU_VERSION}${identity.source ? `\n源码 ${identity.source.slice(0, 12)}` : ""}\n${resolved}`, "选择可执行文件", "查看输出");
     if (action === "选择可执行文件")
-        await selectKuExecutable(vscode.window.activeTextEditor?.document.uri);
+        await selectKuExecutable(uri);
     if (action === "查看输出")
         output.show(true);
     await refreshStatus();
@@ -1011,22 +1117,30 @@ const documentModels = new WeakMap();
 const importedModels = new Map();
 const symbolOrigins = new WeakMap();
 const resolvingModules = new Set();
+const queryModules = new Map();
+const queryTypes = new Map();
 function sourceModel(source, uri) {
-    const lines = source.split(/\r\n|\n|\r/);
-    const starts = [0, ...[...source.matchAll(/\r\n|\n|\r/g)].map((match) => match.index + match[0].length)];
-    const imports = (0, imports_1.parseImports)({ lineCount: lines.length, lineAt: (line) => ({ text: lines[line] }) })
-        .filter((entry) => codePrefix(source.slice(0, starts[entry.pathRange.start.line] + entry.pathRange.start.character - 1)));
-    return (0, semanticModel_1.analyzeSource)(source, { resolveExternal: (qualifiedName) => {
-            const imp = [...imports].sort((a, b) => b.path.length - a.path.length)
-                .find((entry) => qualifiedName === entry.path || qualifiedName.startsWith(`${entry.path}.`));
-            if (!imp || imp.path === "std" || imp.path.startsWith("std."))
-                return undefined;
-            const imported = (0, imports_1.readImportModule)(uri, imp.path);
+    return (0, semanticModel_1.analyzeSource)(source, { resolveImport: (modulePath, name) => {
+            // Multiple symbols in one synchronous provider request can share the
+            // bounded source read. Revalidate locks and saved files on the next turn.
+            const requestKey = JSON.stringify([uri.toString(), modulePath]);
+            let imported = queryModules.get(requestKey);
+            if (!imported) {
+                if (queryModules.size >= 32)
+                    return undefined;
+                if (!queryModules.size)
+                    queueMicrotask(() => { queryModules.clear(); queryTypes.clear(); });
+                imported = (0, imports_1.readImportModule)(uri, modulePath);
+                queryModules.set(requestKey, imported);
+            }
             if (!imported.uri || imported.source === undefined)
                 return undefined;
             const key = imported.uri.toString();
             if (resolvingModules.has(key))
                 return undefined;
+            const typeKey = JSON.stringify([key, name]);
+            if (queryTypes.has(typeKey))
+                return queryTypes.get(typeKey);
             resolvingModules.add(key);
             try {
                 let cached = importedModels.get(key);
@@ -1036,15 +1150,18 @@ function sourceModel(source, uri) {
                     if (importedModels.size > 32)
                         importedModels.delete(importedModels.keys().next().value);
                 }
-                const exported = (name) => imported.exports.some((entry) => entry.name === name)
-                    ? cached.model.resolve(name, imported.source.length) : undefined;
-                const name = qualifiedName.slice(imp.path.length).replace(/^\./, "");
+                if (name && !imported.exports.some((entry) => entry.name === name))
+                    return undefined;
+                const end = imported.source.length;
+                const exported = (name) => cached.model.resolve(name, end);
                 const type = name ? exported(name)?.type : { kind: "object", members: new Map(imported.exports.flatMap((entry) => {
                         const symbol = exported(entry.name);
                         return symbol ? [[entry.name, symbol]] : [];
                     })) };
-                if (type)
+                if (type) {
                     markOrigin(type, imported.uri, imported.source, new Set(), 0);
+                    queryTypes.set(typeKey, type);
+                }
                 return type;
             }
             finally {
@@ -1075,6 +1192,12 @@ function semanticModel(document) {
     }
     return cached.model;
 }
+function registeredSignatures(type, expression) {
+    const entries = (0, metadataModel_1.stdSignatures)(type.qualifiedName ?? type.name?.split("(")[0] ?? expression);
+    // Preserve overloads, but don't replace a receiver-specific signature
+    // (e.g. Array.map(fn(int): U)) with its unspecialized registration.
+    return type.signature && entries.length === 1 ? [type.signature] : entries;
+}
 function describeType(type, depth = 0) {
     if (depth > 4)
         return type.name ?? "unknown";
@@ -1101,12 +1224,14 @@ function semanticCompletion(symbol, range) {
     return item;
 }
 class KuCompletionProvider {
-    async provideCompletionItems(document, position) {
+    async provideCompletionItems(document, position, token) {
         const linePrefix = document.lineAt(position).text.slice(0, position.character);
         const items = [];
         const importContext = (0, imports_1.importPathContext)(linePrefix);
         if (importContext && !importContext.closed && completionIsCode(document, new vscode.Position(position.line, importContext.start - 1))) {
-            return await importPathCompletions(document, position, linePrefix);
+            const version = document.version;
+            const paths = await importPathCompletions(document, position, linePrefix, token);
+            return token.isCancellationRequested || version !== document.version ? [] : paths;
         }
         if (!completionIsCode(document, position))
             return [];
@@ -1181,7 +1306,7 @@ function codePrefix(source) {
     }
     return state === "code";
 }
-async function importPathCompletions(document, position, linePrefix) {
+async function importPathCompletions(document, position, linePrefix, token) {
     const context = (0, imports_1.importPathContext)(linePrefix);
     if (!context || context.closed)
         return [];
@@ -1205,12 +1330,27 @@ async function importPathCompletions(document, position, linePrefix) {
     const slash = current.lastIndexOf("/");
     const directory = current.slice(0, slash + 1);
     const prefix = current.slice(slash + 1).replace(/\.ku$/, "");
-    const dir = path.resolve(path.dirname(document.uri.fsPath), directory || ".");
     try {
-        for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
-            const label = entry.isDirectory() ? `${entry.name}/` : entry.name.replace(/\.ku$/, "");
+        const dir = (0, imports_1.localImportTarget)(document.uri.fsPath, directory, true);
+        if (!dir)
+            return items;
+        const self = fileIdentity(document.uri.fsPath);
+        const handle = await fs.promises.opendir(dir.target);
+        let count = 0;
+        // The async iterator closes the directory even on early return.
+        for await (const entry of handle) {
+            if (token.isCancellationRequested || ++count > packageModel_1.MAX_INVENTORY_ENTRIES)
+                break;
+            if (dir.project && !(0, packageModel_1.portableRelative)(entry.name))
+                continue;
+            if (!entry.isDirectory() && (!entry.isFile() || !/\.ku$/i.test(entry.name)))
+                continue;
+            if (diagnosticSourceKey(path.join(dir.target, entry.name)) === self)
+                continue;
+            const stem = entry.name.replace(/\.ku$/, "");
+            const label = entry.isDirectory() ? `${entry.name}/` : path.extname(stem) ? entry.name : stem;
             const startsWith = process.platform === "win32" ? label.toLowerCase().startsWith(prefix.toLowerCase()) : label.startsWith(prefix);
-            if (!startsWith || (!entry.isDirectory() && !entry.name.endsWith(".ku")))
+            if (!startsWith)
                 continue;
             const item = new vscode.CompletionItem(label, entry.isDirectory() ? vscode.CompletionItemKind.Folder : vscode.CompletionItemKind.File);
             const inserted = `${directory}${label}`.replace(/\\/g, "\\\\").replace(new RegExp(context.quote, "g"), `\\${context.quote}`);
@@ -1273,7 +1413,7 @@ function expressionAtWord(document, range) {
 class KuHoverProvider {
     provideHover(document, position) {
         for (const imp of (0, imports_1.parseImports)(document)) {
-            if (!imp.pathRange.contains(position) || imp.path.startsWith("std")
+            if (!imp.pathRange.contains(position) || (0, imports_1.isStdImport)(imp.path)
                 || !completionIsCode(document, new vscode.Position(imp.pathRange.start.line, imp.pathRange.start.character - 1)))
                 continue;
             const imported = (0, imports_1.readImportModule)(document, imp.path);
@@ -1289,8 +1429,7 @@ class KuHoverProvider {
         const expression = expressionAtWord(document, range);
         const type = semanticModel(document).resolveExpression(expression, document.offsetAt(position));
         if (type.kind !== "unknown") {
-            const key = type.qualifiedName ?? type.name?.split("(")[0] ?? expression;
-            const registered = type.kind === "function" ? (0, metadataModel_1.stdSignatures)(key) : [];
+            const registered = type.kind === "function" ? registeredSignatures(type, expression) : [];
             const signature = registered.length ? registered.map((entry) => entry.label).join("\n") : `${expression}: ${describeType(type)}`;
             const markdown = new vscode.MarkdownString();
             markdown.appendCodeblock(signature, "ku");
@@ -1347,8 +1486,8 @@ class KuDefinitionProvider {
         if (local && local.kind !== "module")
             return symbolLocation(document, local);
         for (const imp of imports) {
-            const name = imp.kind === "named" ? imp.names.find((entry) => entry.local === word)?.source
-                : imp.module === word ? undefined : imp.kind === "glob" ? word : undefined;
+            // Glob symbols already resolved above, including the ambiguity check.
+            const name = imp.kind === "named" ? imp.names.find((entry) => entry.local === word)?.source : undefined;
             if (!name && imp.module !== word)
                 continue;
             const imported = (0, imports_1.readImportModule)(document, imp.path);
@@ -1361,6 +1500,43 @@ class KuDefinitionProvider {
                 return sourceLocation(imported.uri, imported.source, declaration.start);
         }
         return undefined;
+    }
+}
+function localBindingAt(document, position, newName) {
+    const range = document.getWordRangeAtPosition(position, /[A-Za-z_][A-Za-z0-9_]*/);
+    if (!range)
+        return undefined;
+    const match = semanticModel(document).localReferences(document.offsetAt(range.start), newName);
+    if (!match)
+        return undefined;
+    const span = (token) => new vscode.Range(document.positionAt(token.start), document.positionAt(token.end));
+    return { range, declaration: span(match.declaration), uses: match.uses.map(span) };
+}
+class KuReferenceProvider {
+    provideReferences(document, position, context) {
+        const binding = localBindingAt(document, position);
+        if (!binding)
+            return undefined;
+        const ranges = context.includeDeclaration ? [binding.declaration, ...binding.uses] : binding.uses;
+        return ranges.map((range) => new vscode.Location(document.uri, range));
+    }
+}
+class KuRenameProvider {
+    prepareRename(document, position) {
+        return localBindingAt(document, position)?.range;
+    }
+    provideRenameEdits(document, position, newName) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(newName) || newName.startsWith("__ku_interop_bound_")
+            || [...completionModel_1.keywords, ...completionModel_1.builtins, ...completionModel_1.types, "let", "mut", "switch", "as", "_"].includes(newName)) {
+            throw new Error("Choose a non-reserved Ku identifier.");
+        }
+        const binding = localBindingAt(document, position, newName);
+        if (!binding)
+            throw new Error("Cannot establish an unambiguous local binding. Check for name conflicts or unsupported references.");
+        const edit = new vscode.WorkspaceEdit();
+        for (const range of [binding.declaration, ...binding.uses])
+            edit.replace(document.uri, range, newName);
+        return edit;
     }
 }
 class KuSignatureProvider {
@@ -1411,7 +1587,7 @@ class KuSignatureProvider {
                 stack[stack.length - 1].commas++;
         }
         const frame = [...stack].reverse().find((entry) => entry.char === "(");
-        if (!frame)
+        if (!frame || state !== "code")
             return undefined;
         const callee = (0, semanticModel_1.expressionBefore)(source, frame.index)?.text;
         if (!callee)
@@ -1419,7 +1595,7 @@ class KuSignatureProvider {
         const type = semanticModel(document).resolveExpression(callee, document.offsetAt(position));
         if (type.kind !== "function")
             return undefined;
-        const registered = (0, metadataModel_1.stdSignatures)(type.qualifiedName ?? type.name?.split("(")[0] ?? callee);
+        const registered = registeredSignatures(type, callee);
         const help = new vscode.SignatureHelp();
         help.signatures = registered.length ? registered.map((entry) => {
             const signature = new vscode.SignatureInformation(entry.label, entry.documentation);
@@ -1465,45 +1641,74 @@ class KuSymbolProvider {
 }
 class KuCodeActionProvider {
     provideCodeActions(document, _range, context) {
+        if (document.isDirty || document.isClosed)
+            return [];
+        const current = diagnosticCollection.get(document.uri) ?? [];
         const actions = [];
         for (const diagnostic of context.diagnostics) {
-            if (diagnostic.message.includes("std module 'http' must be imported")) {
-                actions.push(insertImportAction(document, "std.http"));
-            }
-            if (diagnostic.message.includes("std module 'fs' must be imported")) {
-                actions.push(insertImportAction(document, "std.fs"));
-            }
-            if (diagnostic.message.includes("std module 'config' must be imported")) {
-                actions.push(insertImportAction(document, "std.config"));
-            }
-            if (diagnostic.message.includes("std module 'task' must be imported")) {
-                actions.push(insertImportAction(document, "std.task"));
-            }
-            if (diagnostic.message.includes("let")) {
-                const action = new vscode.CodeAction("Ku: remove let keyword", vscode.CodeActionKind.QuickFix);
+            // Other extensions can contribute diagnostics to the same code action
+            // request. Only act on Ku's still-current, saved-source diagnostics.
+            const { range, code, message } = diagnostic;
+            if (diagnostic.source !== "ku check" || !current.some((entry) => entry.code === code && entry.message === message && entry.range.isEqual(range)))
+                continue;
+            if (!document.validateRange(range).isEqual(range) || !completionIsCode(document, range.start))
+                continue;
+            const text = document.getText(range);
+            const replace = (title, target, replacement) => {
+                const action = new vscode.CodeAction(`Ku: ${title}`, vscode.CodeActionKind.QuickFix);
+                action.diagnostics = [diagnostic];
                 action.edit = new vscode.WorkspaceEdit();
-                const line = document.lineAt(diagnostic.range.start.line);
-                const idx = line.text.indexOf("let ");
-                if (idx >= 0) {
-                    action.edit.delete(document.uri, new vscode.Range(line.lineNumber, idx, line.lineNumber, idx + 4));
-                    actions.push(action);
-                }
-            }
-            if (diagnostic.message.includes("switch")) {
-                const action = new vscode.CodeAction("Ku: replace switch with match", vscode.CodeActionKind.QuickFix);
-                action.edit = new vscode.WorkspaceEdit();
-                action.edit.replace(document.uri, diagnostic.range, "match");
+                action.edit.replace(document.uri, target, replacement);
                 actions.push(action);
+            };
+            const [problem, ...details] = message.split("\n");
+            const missing = /^std module '([a-z]+)' must be imported before use$/.exec(problem)?.[1];
+            if (missing && (!code || code === "E0605") && completionModel_1.stdRootModules.includes(missing)
+                && (text === missing || text.startsWith(missing + "."))) {
+                const eol = document.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
+                const statement = `import "std.${missing}"`;
+                replace(`add ${statement}`, new vscode.Range(0, 0, 0, 0), statement + eol);
+            }
+            else if ((!code || code === "E0105") && problem.startsWith("'let' is not supported") && text === "let") {
+                const space = /^[ \t]+/.exec(document.lineAt(range.end).text.slice(range.end.character));
+                if (space)
+                    replace("remove let keyword", new vscode.Range(range.start, range.end.translate(0, space[0].length)), "");
+            }
+            else if ((!code || code === "E0104") && problem.startsWith("switch is not supported") && text === "switch") {
+                replace("replace switch with match", range, "match");
+            }
+            const field = (0, diagnosticModel_1.suggestedFieldReplacement)(code, message, text);
+            if (field) {
+                const start = range.end.translate(0, -field.expected.length);
+                if (completionIsCode(document, start))
+                    replace(`replace ${field.expected} with ${field.replacement}`, new vscode.Range(start, range.end), field.replacement);
+            }
+            if (code !== "E0600" && code !== "E0601")
+                continue;
+            const suggestions = details.filter((line) => line.startsWith("help: did you mean "));
+            if (suggestions.length !== 1)
+                continue;
+            const std = /^help: did you mean standard module 'std\.([a-z]+)'\?$/.exec(suggestions[0])?.[1];
+            if (code === "E0601" && std && completionModel_1.stdRootModules.includes(std) && /^[A-Za-z_]\w*$/.test(text)
+                && problem === `unknown std module '${text}'`) {
+                replace(`replace ${text} with ${std}`, range, std);
+                continue;
+            }
+            const entry = (0, imports_1.parseImports)(document).find((imp) => range.contains(imp.pathRange));
+            if (!entry || document.getText(entry.pathRange) !== entry.path)
+                continue;
+            if (code === "E0601" && std && completionModel_1.stdRootModules.includes(std) && problem === `unknown std module '${entry.path}'`) {
+                replace(`replace ${entry.path} with std.${std}`, entry.pathRange, `std.${std}`);
+            }
+            const candidate = /^help: did you mean import path '([^'"\\\x00-\x1f]+)'\? A matching module file exists beside the requested path$/.exec(suggestions[0])?.[1];
+            if (code === "E0600" && candidate && problem.startsWith("failed to resolve import '")
+                && !entry.path.startsWith("@") && !candidate.startsWith("@") && candidate !== entry.path
+                && path.posix.dirname(entry.path) === path.posix.dirname(candidate) && (0, imports_1.resolveImportUri)(document, candidate)) {
+                replace(`replace ${entry.path} with ${candidate}`, entry.pathRange, candidate);
             }
         }
         return actions;
     }
-}
-function insertImportAction(document, module) {
-    const action = new vscode.CodeAction(`Ku: add import "${module}"`, vscode.CodeActionKind.QuickFix);
-    action.edit = new vscode.WorkspaceEdit();
-    action.edit.insert(document.uri, new vscode.Position(0, 0), `import "${module}"\n`);
-    return action;
 }
 class KuFormatter {
     provideDocumentFormattingEdits(document, options) {

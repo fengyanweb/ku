@@ -25,6 +25,7 @@ pub(crate) fn calculate(
                 | "CARGO_CFG_PANIC"
                 | "CARGO_ENCODED_RUSTFLAGS"
                 | "RUSTFLAGS"
+                | "KU_DISTRIBUTION_BUILD"
                 | "CARGO_CFG_TARGET_ARCH"
                 | "CARGO_CFG_TARGET_OS"
                 | "CARGO_CFG_TARGET_ENV"

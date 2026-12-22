@@ -1,6 +1,6 @@
 import { Token } from "../stage1/token.ku"
 import { Span, SpanFromToken } from "../stage2/span.ku"
-import { MakeDiagnostic, DiagnosticCanonical } from "../stage2/diagnostic.ku"
+import { RejectAt as diagnosticAt, RejectAtPoint as diagnosticAtPoint } from "./diagnostics.ku"
 import { Node, ParseOutput } from "../stage2/ast.ku"
 import { ParseWithContext } from "../stage2/parser.ku"
 import { ParseContext } from "../stage2/context.ku"
@@ -23,18 +23,13 @@ fn SpanFromNode(node: Node): Span {
     }
 }
 
-// Pure Stage 3 helpers live outside parser.ku so each self-hosted source file
-// remains below Stage 1's fixed per-file token ceiling.
+// Keep the original stage-3 helper API for parser and statement readers.
 fn RejectAt(token: Token, code: str, message: str): null! {
-    diagnostic = MakeDiagnostic("error", "bootstrap.parser.stage3", code.clone(), message, "<source>", SpanFromToken(token))
-    canonical = DiagnosticCanonical(diagnostic)
-    fail { domain: "bootstrap.parser.stage3", code: code, message: canonical }
+    return diagnosticAt(token, code, message)
 }
 
 fn RejectAtPoint(code: str, message: str): null! {
-    point = Token { kind: "Eof", lexeme: "", int_value: 0, line: 1, column: 1, offset: 0, end_line: 1, end_column: 1, end_offset: 0 }
-    RejectAt(point, code, message)?
-    return ok(null)
+    return diagnosticAtPoint(code, message)
 }
 
 fn ParseExpressionAt(source: str, origin: Token, boundary: Token): ParseOutput! {

@@ -219,7 +219,7 @@ impl Connection {
         params: &[Option<CString>],
         deadline: Instant,
         check: &mut impl FnMut() -> Result<(), Error>,
-    ) -> Result<Tabular, Error> {
+    ) -> Result<Result<Tabular, Error>, Error> {
         check_deadline(deadline, QUERY_TIMEOUT, check)?;
         let mut values = Vec::new();
         values
@@ -236,7 +236,7 @@ impl Connection {
             Rows::default(),
             deadline,
             check,
-        )?
+        )
     }
 
     pub(super) fn execute_typed(

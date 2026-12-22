@@ -1,0 +1,151 @@
+// Declared IR only. The compiler core keeps its existing control parser.
+// Synthesize delimiters at the two edges of a single statement, without
+// changing user offsets, and let the parser read each complete branch.
+import { Token } from "./stage1/token.ku"
+import { ParseOutput, ValidateParseOutput, Arena, Node } from "./stage2/ast.ku"
+import { ReadControlHeader } from "./stage3/statement_links.ku"
+import { ReadExpressionEnd, AssignmentOperator, IsControlStatement } from "./stage3/body_support.ku"
+import { RejectAt } from "./stage3/support.ku"
+import { ParseScannedTokens } from "./stage3/parser.ku"
+import { NeedsEnumFlow, EnumFlow } from "./flow_enums.ku"
+
+fn delimiter(&original: Token, kind: str, text: str): Token {
+    token = original.clone()
+    token.kind = kind
+    token.lexeme = text
+    token.int_value = 0
+    return token
+}
+
+fn singleEnd(&tokens: [Token], start: int, last: int): int! {
+    k = tokens[start].kind.clone()
+    if (k == "Break" || k == "Continue") { return ok(start + 1) }
+    if (k == "Fail" || k == "Panic" || k == "Return" || k == "Print") {
+        if (k == "Return" && tokens[start + 1].kind == "Semicolon") { return ok(start + 1) }
+        return ReadExpressionEnd(tokens, start + 1, last, "inline_if_value")
+    }
+    end = ReadExpressionEnd(tokens, start, last, "inline_if_target")?
+    op = AssignmentOperator(tokens[end].kind)
+    if (op == "") { return ok(end) }
+    return ReadExpressionEnd(tokens, end + 1, last, "inline_if_value")
+}
+
+fn braceArms(&tokens: [Token]): [Token]! {
+    result: [Token] = []
+    last = tokens.len() - 1
+    i = 0
+    pending = true
+    while (pending) {
+        begin = 0
+        finish = 0
+        if (i < last) {
+            alternate = tokens[i].kind == "Else"
+            if (alternate) {
+                begin = i + 1
+            } else if (tokens[i].kind == "If" && tokens[i + 1].kind == "LParen") {
+                header = ReadControlHeader(tokens, i, last, 0)?
+                begin = header.body_open
+            }
+            if (begin > 0 && begin < last && tokens[begin].kind != "LBrace" &&
+                !IsControlStatement(tokens[begin].kind)) {
+                end = singleEnd(tokens, begin, last)?
+                next = end
+                if (tokens[end].kind == "Semicolon") { next = next + 1 }
+                if (end > begin && (alternate || tokens[next].kind == "Else")) {
+                    finish = next
+                }
+            }
+        }
+        if (finish > begin) {
+            if (result.len() > 4094 - (finish - i)) { fail "inline control token budget exceeded" }
+            cursor = i
+            while (cursor < finish) {
+                if (cursor == begin) { result = result.push(delimiter(tokens[begin], "LBrace", "{")) }
+                token = tokens[cursor].clone()
+                result = result.push(token)
+                cursor = cursor + 1
+            }
+            result = result.push(delimiter(tokens[finish - 1], "RBrace", "}"))
+            i = finish
+        } else {
+            if (result.len() >= 4096) { fail "inline control token budget exceeded" }
+            token = tokens[i].clone()
+            result = result.push(token)
+            i = i + 1
+        }
+        pending = i <= last
+    }
+    return ok(result)
+}
+
+// An increment is a statement, never a value. A non-spellable operand
+// keeps Stage 3 from collapsing a lexical += 1 to a plain assignment.
+fn expandSteps(&tokens: [Token]): [Token]! {
+    stream: [Token] = []
+    for i in tokens.len() {
+        token = tokens[i].clone()
+        plus = token.kind == "PlusPlus"
+        if (stream.len() >= 4096) { fail "postfix token budget exceeded" }
+        if (plus || token.kind == "MinusMinus") {
+            if (i == 0 || (tokens[i-1].kind != "Ident" && tokens[i-1].kind != "RBracket")) {
+                RejectAt(token.clone(), "invalid_assignment_target", "expected a postfix target")?
+            }
+            if (stream.len() >= 4095) { fail "postfix token budget exceeded" }
+            if (plus) { stream = stream.push(delimiter(token, "PlusEqual", "+=")) }
+            else { stream = stream.push(delimiter(token, "MinusEqual", "-=")) }
+            stream = stream.push(delimiter(token, "Ident", "#step"))
+        } else {
+            stream = stream.push(token)
+        }
+    }
+    return ok(stream)
+}
+
+fn restoreSteps(parsed: ParseOutput, count: int): ParseOutput! {
+    raw = parsed.arena
+    nodes = raw.nodes
+    edges = raw.edges
+    result: [Node] = []
+    changed = 0
+    for i in nodes.len() {
+        node = nodes[i].clone()
+        if (node.kind == "Variable" && node.text == "#step") {
+            if (i + 1 >= nodes.len() || nodes[i + 1].kind != "CompoundAssign" ||
+                nodes[i + 1].edge_count != 2 || edges[nodes[i + 1].first_edge + 1] != i + 1) {
+                fail "postfix update must be a complete statement"
+            }
+            // Stage0 attributes its implicit literal 1 to the entire update.
+            node.kind = "Int"
+            node.text = ""
+            node.int_value = 1
+            node.offset = nodes[i + 1].offset
+            node.line = nodes[i + 1].line
+            node.column = nodes[i + 1].column
+            changed = changed + 1
+        }
+        result = result.push(node)
+    }
+    if (changed != count) { fail "unresolved postfix statement" }
+    root = result.len()
+    return ValidateParseOutput(ParseOutput { arena: Arena { nodes: result, edges: edges }, root: root })
+}
+
+fn readDeclarations(tokens: [Token], size: int): ParseOutput! {
+    if (NeedsEnumFlow(tokens)) { return EnumFlow(tokens, size) }
+    return ParseScannedTokens(tokens, size, true)
+}
+
+fn ControlFlow(tokens: [Token], size: int): ParseOutput! {
+    steps = 0
+    arms = false
+    for i in tokens.len() {
+        if (tokens[i].kind == "PlusPlus" || tokens[i].kind == "MinusMinus") { steps = steps + 1 }
+        if (tokens[i].kind == "Else") { arms = true }
+    }
+    stream = tokens
+    if (steps > 0) { stream = expandSteps(stream)? }
+    if (arms) { stream = braceArms(stream)? }
+    parsed = readDeclarations(stream, size)?
+    if (steps == 0) { return ok(parsed) }
+    return restoreSteps(parsed, steps)
+}

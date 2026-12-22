@@ -1,0 +1,64 @@
+// One checked, owned record result plus the built-in scalar and HTTP kinds.
+// PortTemplate verifies the same sealed template for both HTTP profiles.
+import { Op } from "./numeric.ku"
+import { TaskOutput } from "./task_abi.ku"
+import { PortWalk } from "./port_walk.ku"
+import { PortTemplate } from "./port_trust.ku"
+import { ObjectLayout } from "./object_shape.ku"
+
+fn PgHost(&ops:[Op],task:int,&prototypes:str):str! {
+    if (task<0 || task>=ops.len() || prototypes=="" || prototypes.contains("@")) fail "invalid PG task header"
+    shape=ObjectLayout(ops,task)?
+    record=shape.record
+    row=TaskOutput(ops,task)?
+    if (row.kind!="KU_TASK_OUTCOME_KIND___ku_task_record_"+ops[record].text.clone() ||
+        row.member!="record___ku_task_record_"+ops[record].text.clone()) fail "invalid PG record outcome"
+    name=row.kind.clone()
+    field=row.member.clone()
+    slot="output->value."+field.clone()
+    empty=PortWalk(ops,ops[record].text,slot.clone()+".value","empty",0,0,64)?
+    prefix="    case "+name.clone()+": "
+    checks=prefix.clone()+"if ("+slot.clone()+".ok || !("+empty.text+")) return 0; error=&"+slot.clone()+".error; break;\n"
+    drops=prefix.clone()+"ku_result_drop_"+row.suffix.clone()+"(&"+slot.clone()+"); break;\n"
+    failures=prefix+slot+".error=error; break;\n"
+    code=PortTemplate("http-host.h.in")?
+    code=code.replace("@OUTCOME_DECLARATIONS@","#define KU_TASK_RECORD_OUTCOMES 1\nenum { "+name+"=9u };\n")
+    code=code.replace("@RECORD_OUTCOME_UNION@","          KuResult_"+row.suffix+" "+field+";\n")
+    code=code.replace("@RECORD_OUTCOME_LAYOUT@"," && !defined(KU_TASK_RECORD_OUTCOMES)")
+    code=code.replace("@RECORD_OUTCOME_DROP@",drops)
+    code=code.replace("@RECORD_OUTCOME_EMPTY@",checks)
+    code=code.replace("@RECORD_OUTCOME_FAILURE@",failures)
+    code=code.replace("@TASK_PROTOTYPES@",prototypes.clone())
+    code=code.replace("request={output,parent};","request={output,parent,0u,0u};")
+    // Keep the original runtime statements. Separate the unconditional
+    // switch break from the guarded return under strict C11 diagnostics.
+    code=code.replace("json string\")};break;","json string\")};\n      break;")
+    if (code.contains("@")) fail "PG unresolved outcome"
+    return ok(code+"\n#include <pg-ops.h>\n")
+}
+
+fn PgDispatch(&cases:str):str! {
+    if (cases=="" || cases.contains("@")) fail "invalid PG callback cases"
+    dispatch=PortTemplate("dispatch.h.in")?
+    dispatch=dispatch.replace("@MAX_KINDS@","9").replace("@DISPATCH_CASES@",cases.clone())
+    if (dispatch.contains("@")) fail "PG unresolved dispatch"
+    return ok(dispatch)
+}
+
+// Register factory identities only. The checked service pass supplies field
+// masks from the handlers, never from order, request paths, or API names.
+fn PgBridge(&handlers:[int],&masks:[int]):str! {
+    if (handlers.len()==0 || handlers.len()>768 || handlers.len()!=masks.len()) fail "invalid PG handler list"
+    source="#define KU_STAGE_PG_ROUTES(X)"
+    limit=handlers.len()
+    for i in limit {
+        proc=handlers[i]
+        fields=masks[i]
+        if (proc<0 || fields<0 || fields>63) fail "invalid PG request layout"
+        for j in i {
+            if (handlers[j]==proc) fail "duplicate PG task declaration"
+        }
+        source+=" X("+str(proc)+","+str(fields)+")"
+    }
+    return ok(source+"\n#include <pg-bridge.h>\n")
+}

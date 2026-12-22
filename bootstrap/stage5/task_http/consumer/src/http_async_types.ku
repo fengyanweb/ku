@@ -1,0 +1,179 @@
+// Facts refer to zero-based indices in one unmerged ProductTree. The
+// enclosing task, lexical scope and propagated-error edge are distinct.
+// No fact is permission to issue a request, poll a Task or erase an await.
+import { Op, Immutable } from "./numeric.ku"
+import { Lookup, Members, CopyType, TypeAt } from "./products_types.ku"
+import { ClientReserved } from "./http_async_names.ku"
+
+struct ClientFact {
+    task:int
+    scope:int
+    handler:int
+    node:int
+    source:int
+    action:str
+    type_name:str
+}
+
+struct ClientLocal {
+    binding:int
+    ty:str
+    consumed:bool
+    locked:bool
+    excluded:[str]
+}
+
+struct ClientState {
+    task:int
+    scope:int
+    handler:int
+    ty:str
+    locals:[ClientLocal]
+    facts:[ClientFact]
+}
+
+fn ClientNote(seed:ClientState,node:int,source:int,action:str,ty:str):ClientState! {
+    s=seed
+    if (s.facts.len()>=4096) fail "task http fact limit"
+    row=ClientFact{task:s.task,scope:s.scope,handler:s.handler,node:node,source:source,
+        action:action,type_name:ty.clone()}
+    s.facts=s.facts.push(row)
+    s.ty=ty
+    return ok(s)
+}
+
+fn ClientIndex(&s:ClientState,&ops:[Op],&name:str):int {
+    for i in s.locals.len() {
+        if (ops[s.locals[i].binding].text==name) return i
+    }
+    return -1
+}
+
+fn ClientName(&name:str):bool {
+    return !ClientReserved(name) && name!="KuError" && name!="KuValue" &&
+        name!="str" && name!="int" && name!="bool" && name!="null" && name!="float"
+}
+
+fn ClientBind(seed:ClientState,&ops:[Op],i:int,source:int,ty:str,excluded:[str]):ClientState! {
+    s=seed
+    name=ops[i].text.clone()
+    if (!ClientName(name) || ClientIndex(s,ops,name)>=0 || Lookup(ops,name)>=0)
+        fail "task http duplicate or reserved binding"
+    if (s.locals.len()>=128) fail "task http local limit"
+    cell=ClientLocal{binding:i,ty:ty.clone(),consumed:false,locked:false,excluded:excluded}
+    s.locals=s.locals.push(cell)
+    if (ops[i].kind=="ObjectDestructureRest") return ClientNote(s,i,source,"rest","rest("+ty+")")
+    return ClientNote(s,i,source,"bind",ty)
+}
+
+// This closed subset uses nonrecursive nominal records and at most one
+// nullable wrapper per field. Reject an invalid shape before TypeAt recurses.
+fn ClientType(&ops:[Op],node:int,limit:int):str! {
+    choices=[node]
+    if (ops[node].kind=="TypeUnion") {
+        choices=ops[node].args.clone()
+        if (choices.len()!=2 || (ops[choices[0]].text=="null")== (ops[choices[1]].text=="null"))
+            fail "task http expected nullable type"
+    }
+    for i in choices {
+        if (ops[i].kind!="TypeName" || ops[i].args.len()!=0) fail "task http expected scalar or record"
+        name=ops[i].text.clone()
+        if (name=="int" || name=="str" || name=="bool" || name=="null") continue
+        at=Lookup(ops,name)
+        if (at<0 || at>=limit || ops[at].kind!="Struct") fail "task http expected earlier record"
+    }
+    return TypeAt(ops,node,"","")
+}
+
+fn ClientResult(&ops:[Op],task:int):str! {
+    n=ops[task].args.len()
+    if (ops[task].kind!="AsyncFunction" || n==0) fail "task http requires async result"
+    ret=ops[task].args[n-1]
+    if (ops[ret].kind!="TypeResult" || ops[ret].args.len()!=1) fail "task http requires checked result"
+    return ClientType(ops,ops[ret].args[0],task)
+}
+
+fn ClientMember(&ops:[Op],&ty:str,&key:str):str! {
+    if (ty=="KuError" && key=="message") return ok("str")
+    if (ty=="HttpResponse") {
+        if (key=="status") return ok("int")
+        if (key=="body") return ok("str")
+    }
+    decl=Lookup(ops,ty)
+    if (decl>=0 && ops[decl].kind=="Struct") {
+        for field in ops[decl].args.clone() {
+            if (ops[field].text==key) return ClientType(ops,ops[field].args[0],decl)
+        }
+    }
+    fail "task http unknown field"
+}
+
+fn projectedType(&ops:[Op],&ty:str,site:int):str! {
+    base=""
+    nullable=false
+    for part in Members(ty) {
+        if (part=="null") nullable=true
+        else base=part
+    }
+    if (nullable && ops[site].kind!="OptionalField") fail "task http unchecked nullable receiver"
+    field=ClientMember(ops,base,ops[site].text)?
+    if (nullable) {
+        for t in Members(field) {
+            if (t=="null") return ok(field)
+        }
+        field+="|null"
+    }
+    return ok(field)
+}
+
+// Read only static paths. A consumed field blocks that subtree and whole
+// record moves, while unrelated siblings remain available after suspension.
+fn ClientPlace(seed:ClientState,&ops:[Op],site:int,take:bool):ClientState! {
+    s=seed
+    root=site
+    path:[int]=[]
+    while (ops[root].kind=="Field" || ops[root].kind=="OptionalField") {
+        if (path.len()>=16 || ops[root].args.len()!=1) fail "task http invalid field path"
+        path=path.push(root)
+        root=ops[root].args[0]
+    }
+    if (ops[root].kind!="Variable" || ops[root].args.len()!=0) fail "task http expected local"
+    slot=ClientIndex(s,ops,ops[root].text)
+    if (slot<0 || s.locals[slot].consumed) fail "task http unknown or moved local"
+    binding=s.locals[slot].binding
+    ty=s.locals[slot].ty.clone()
+    first=""
+    if (path.len()>0) first=ops[path[path.len()-1]].text.clone()
+    for gone in s.locals[slot].excluded.clone() {
+        if (first=="" || first==gone) fail "task http removed or moved field"
+    }
+    if (ops[binding].kind=="ObjectDestructureRest" && path.len()==0) fail "task http rest requires field"
+    if (ops[s.scope].kind=="FunctionExpr") {
+        if (ty=="fn():bool" || ty=="#config" || ty=="KuError" || ty=="HttpResponse" ||
+            (ops[binding].kind!="ObjectDestructureRest" && s.locals[slot].excluded.len()>0))
+            fail "task http unsupported capture"
+        s.locals[slot].locked=true
+        capture=ty.clone()
+        if (ops[binding].kind=="ObjectDestructureRest") capture="rest("+ty.clone()+")"
+        s=ClientNote(s,root,binding,"capture",capture)?
+    }
+    for k in path.len() {
+        p=path[path.len()-1-k]
+        ty=projectedType(ops,ty,p)?
+        if (p!=site) s=ClientNote(s,p,binding,"project",ty.clone())?
+    }
+    action="read"
+    if (take && !CopyType(ty)) {
+        if (s.locals[slot].locked || ops[s.scope].kind=="FunctionExpr") fail "task http move from capture"
+        if (path.len()==0) s.locals[slot].consumed=true
+        else {
+            if (path.len()!=1 || ops[site].kind!="Field" || ty.contains("|") ||
+                s.locals[slot].ty=="HttpResponse" || s.locals[slot].ty=="KuError" ||
+                (ops[binding].kind!="Parameter" && Immutable(ops[binding])))
+                fail "task http projection requires clone"
+            s.locals[slot].excluded=s.locals[slot].excluded.clone().push(first)
+        }
+        action="take"
+    }
+    return ClientNote(s,site,binding,action,ty)
+}

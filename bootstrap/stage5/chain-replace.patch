@@ -1,0 +1,112 @@
+--- a/bootstrap/semantics/struct_string_calls.ku
++++ b/bootstrap/semantics/struct_string_calls.ku
+@@ -1,2 +1,3 @@
++import { LinkedStringReplaceApplies } from "./scalar_program_c.ku"
+ import { ResolveLinkedCall } from "./scalar_result_null.ku"
+ import { LinkedIntSnapshotCall } from "./guarded_string_parts.ku"
+@@ -250,16 +251,4 @@
+ }
+
+-fn LinkedStringReplaceApplies(&project: LinkedNullProject, &state: LinkedNullState, &target: Node): bool {
+-    // The ordinary cleanup label handles string_failure in both plain
+-    // and checked functions. This method borrows all three strings.
+-    if (target.kind != "Field" || target.text != "replace" || target.edge_count != 1) {
+-        return false
+-    }
+-    receiver = LinkedNullNode(project, 1, LinkedNullChild(project, 1, target, 0))
+-    if (receiver.kind != "Variable") { return false }
+-    slot = LinkedNullBinding(state.slots, receiver.text)
+-    return slot > 0 && LinkedStringResult(state.slots[slot - 1].value.ty)
+-}
+-
+ struct LinkedMemberPlace {
+     place: LinkedNullExpression
+@@ -284,4 +273,22 @@
+ }
+
++// Each link owns a fresh slot until the enclosing statement retires.
++// Re-enter only the checked replacement method. Ordinary operands use
++// the same readonly, depth-limited expression path as before.
++fn replaceInput(&project: LinkedNullProject, state: LinkedNullState, id: int, depth: int): LinkedNullExpression! {
++    node = LinkedNullNode(project, 1, id)
++    if (depth < 32 && node.kind == "Call" && node.edge_count > 0) {
++        target = LinkedNullNode(project, 1, LinkedNullChild(project, 1, node, 0))
++        if (LinkedStringReplaceApplies(project, state, target)) {
++            return LowerLinkedStringReplace(project, state, node, target, id, depth)
++        }
++    }
++    item = LowerLinkedNullRead(project, state, id, depth)?
++    if (!LinkedStringResult(item.value.ty)) RejectLayout("linked_replace_type", "string.replace requires three string values", DeclarationSpan(node))?
++    if (item.value.borrowed && item.value.slot > 0 && item.state.slots[item.value.slot - 1].source_parameter)
++        RejectLayout("linked_replace_borrow", "clone the borrowed argument before string.replace", DeclarationSpan(node))?
++    return ok(item)
++}
++
+ fn LowerLinkedStringReplace(&project: LinkedNullProject, state: LinkedNullState, &call: Node,
+                             &target: Node, id: int, depth: int): LinkedNullExpression! {
+@@ -289,10 +296,7 @@
+         RejectLayout("linked_replace_shape", "string.replace requires a string receiver and two arguments", DeclarationSpan(call))?
+     }
+-    first = LowerLinkedNullRead(project, state, LinkedNullChild(project, 1, target, 0), depth + 1)?
+-    second = LowerLinkedNullRead(project, first.state, LinkedNullChild(project, 1, call, 1), depth + 1)?
+-    third = LowerLinkedNullRead(project, second.state, LinkedNullChild(project, 1, call, 2), depth + 1)?
+-    if (!LinkedStringResult(first.value.ty) || !LinkedStringResult(second.value.ty) || !LinkedStringResult(third.value.ty)) {
+-        RejectLayout("linked_replace_type", "string.replace requires three string values", DeclarationSpan(call))?
+-    }
++    first = replaceInput(project, state, LinkedNullChild(project, 1, target, 0), depth + 1)?
++    second = replaceInput(project, first.state, LinkedNullChild(project, 1, call, 1), depth + 1)?
++    third = replaceInput(project, second.state, LinkedNullChild(project, 1, call, 2), depth + 1)?
+     output = AddLinkedNullSlot(project, third.state, "", "t" + str(id), LinkedBuiltin("str", DeclarationSpan(call)), false)?
+     output.state.uses_replace = true
+@@ -304,10 +308,4 @@
+ }
+
+-fn linkedStringPredicateParameterMode(&parameter: TypeNameBinding): int {
+-    if (LinkedStringResult(parameter)) { return 1 }
+-    if (LinkedNullView(parameter) || LinkedCopyResult(parameter)) { return 0 }
+-    return 0 - 1
+-}
+-
+ fn LinkedOwnedStringPredicate(&project: LinkedNullProject, &state: LinkedNullState, &call: Node): bool! {
+     if (call.kind != "Call" || call.edge_count < 2 || call.edge_count > 9) { return ok(false) }
+@@ -322,7 +320,6 @@
+     index = 0
+     while (index < count) {
+-        mode = linkedStringPredicateParameterMode(callee.parameters[index])
+-        if (mode < 0) { return ok(false) }
+-        if (mode == 1) { owns_string = true }
++        if (LinkedStringResult(callee.parameters[index])) owns_string = true
++        else if (!LinkedNullView(callee.parameters[index]) && !LinkedCopyResult(callee.parameters[index])) return ok(false)
+         index = index + 1
+     }
+--- a/bootstrap/semantics/scalar_program_c.ku
++++ b/bootstrap/semantics/scalar_program_c.ku
+@@ -225,4 +225,17 @@
+ // An unbound variable may be an imported namespace, so leave such calls to
+ // normal dependency resolution. The read path checks arity, type and liveness.
++fn LinkedStringReplaceApplies(&project: LinkedNullProject, &state: LinkedNullState, &target: Node): bool {
++    // The ordinary cleanup label handles string_failure in both plain
++    // and checked functions. This method borrows all three strings.
++    if (target.kind != "Field" || target.text != "replace" || target.edge_count != 1) {
++        return false
++    }
++    receiver = LinkedNullNode(project, 1, LinkedNullChild(project, 1, target, 0))
++    if (receiver.kind == "Call") return true
++    if (receiver.kind != "Variable") return false
++    slot = LinkedNullBinding(state.slots, receiver.text)
++    return slot > 0 && LinkedStringResult(state.slots[slot - 1].value.ty)
++}
++
+ fn LinkedReadMethod(&project: LinkedNullProject, &state: LinkedNullState, &call: Node, &target: Node): bool {
+     if (target.kind != "Field" || target.edge_count != 1) { return false }
+--- a/bootstrap/semantics/linked_null_values_c.ku
++++ b/bootstrap/semantics/linked_null_values_c.ku
+@@ -1,6 +1,6 @@
+ import { ArrayStorageType } from "./scalar_int_operands.ku"
+ import { LinkedCheckedSource, LinkedJsonArgument, EmitLinkedJson } from "./linked_json_values.ku"
+-import { LinkedReadMethod, ResolveLinkedChecked, LinkedOwnedElements, RequireArrayOwner } from "./scalar_program_c.ku"
+-import { LinkedCharacterSource, LinkedStringReplaceApplies, LowerLinkedStringReplace, MaterializeLinkedCharacters } from "./struct_string_calls.ku"
++import { LinkedStringReplaceApplies, LinkedReadMethod, ResolveLinkedChecked, LinkedOwnedElements, RequireArrayOwner } from "./scalar_program_c.ku"
++import { LinkedCharacterSource, LowerLinkedStringReplace, MaterializeLinkedCharacters } from "./struct_string_calls.ku"
+ import { AppendLinkedArrayElement, EmitLinkedClone, PrepareLinkedScopedCallbackArgument } from "./linked_array_fields_c.ku"
+ import { CheckLinkedScopedCallback, EmitLinkedPlainInvocation, EmitLinkedScopedCallbackCall, IsLinkedBuiltinLenCall, LinkedScopedCallbackFunction, PublishLinkedCheckedValue, LinkedNullResultType } from "./link_plan_json_c.ku"

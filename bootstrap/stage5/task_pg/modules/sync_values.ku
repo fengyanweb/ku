@@ -1,0 +1,78 @@
+// A row read yields an owned string. A successful field insertion consumes
+// that owner. Keep exactly one KuValue slot per active tree depth and clean
+// every live prefix on failure. No site-specific field names are emitted.
+import { Op } from "./numeric.ku"
+import { PgBytes, PgStatic } from "./pg_operands.ku"
+import { PgDefinition } from "./pg_tree.ku"
+import { SyncAtom } from "./sync_shape.ku"
+
+struct SyncValue {
+    code:str
+    slots:int
+}
+
+fn syncSource(&ops:[Op],&up:[int],&reads:[int],node:int):int! {
+    binding=PgDefinition(ops,up,node)
+    found=false
+    for i in reads.len() {
+        if (reads[i]==binding) found=true
+    }
+    if (!found) fail "pg sync unresolved JSON value"
+    for i in node-binding-1 {
+        prev=binding+i+1
+        if (ops[prev].kind=="Variable" && ops[prev].text==ops[node].text &&
+            PgDefinition(ops,up,prev)==binding) fail "pg sync repeated owner"
+    }
+    return ok(binding)
+}
+
+fn SyncObject(&ops:[Op],&up:[int],&reads:[int],node:int,depth:int):SyncValue! {
+    if (depth>32) fail "pg sync JSON depth"
+    dst="values["+str(depth)+"]"
+    text=""
+    if (SyncAtom(ops[node],"Variable",0)) {
+        input=syncSource(ops,up,reads,node)?
+        text=dst+"=ku_v_str(ku_string_move(&v"+str(input)+"));\n"
+        return ok(SyncValue{code:text,slots:1})
+    }
+    if (SyncAtom(ops[node],"String",0)) {
+        text=PgBytes(node,ops[node].text)?
+        text+=dst+"=ku_v_str("+PgStatic(node)+");\n"
+        return ok(SyncValue{code:text,slots:1})
+    }
+    if (SyncAtom(ops[node],"Int",0) && ops[node].value>=0) {
+        text=dst+"=ku_v_int(INT64_C("+str(ops[node].value)+"));\n"
+        return ok(SyncValue{code:text,slots:1})
+    }
+    if (SyncAtom(ops[node],"Bool",0) && (ops[node].text=="true" || ops[node].text=="false")) {
+        lit="0"
+        if (ops[node].text=="true") lit="1"
+        text=dst+"=ku_v_bool("+lit+");\n"
+        return ok(SyncValue{code:text,slots:1})
+    }
+    if (SyncAtom(ops[node],"Null",0)) {
+        return ok(SyncValue{code:dst+"=ku_v_null();\n",slots:1})
+    }
+    if (ops[node].kind!="ObjectLiteral" || ops[node].body.len()!=0 || ops[node].other.len()!=0)
+        fail "pg sync unsupported JSON expression"
+    slots=1
+    text="{ KuObject *fields=NULL;\nif (!ku_object_try_new(0,&fields)) goto unavailable;\n"
+    text+=dst+"=ku_v_object(fields);\n"
+    child="values["+str(depth+1)+"]"
+    for i in ops[node].args.len() {
+        field=ops[node].args[i]
+        if (!SyncAtom(ops[field],"ObjectLiteralField",1)) fail "pg sync expected static field"
+        for j in i {
+            prev=ops[node].args[j]
+            if (ops[prev].text==ops[field].text) fail "pg sync duplicate JSON field"
+        }
+        part=SyncObject(ops,up,reads,ops[field].args[0],depth+1)?
+        if (slots<=part.slots) slots=part.slots+1
+        text+="{\n"+part.code
+        text+=PgBytes(field,ops[field].text)?
+        text+="KuString key="+PgStatic(field)+";\n"
+        text+="if (!ku_object_try_set_owned(fields,&key,&"+child.clone()+")) { ku_string_drop(&key); goto unavailable; }\n}\n"
+        if (text.byte_len()>900000) fail "pg sync response code limit"
+    }
+    return ok(SyncValue{code:text+"}\n",slots:slots})
+}

@@ -1,0 +1,400 @@
+import { cli, fs, string } from "std"
+import { NormalizePath } from "../../apps/kit/src/path.ku"
+import { FirstCursor, LexPage, GraphPage, GraphCharacters, Lookahead } from "../stage1/lexer.ku"
+import { Token } from "../stage1/token.ku"
+import { ReadImport } from "../stage3/imports.ku"
+import { CheckStage, StageSource, Edit, ApplyEdits } from "./packages/stage.ku"
+import { NativeSnapshot, LockedSnapshot, ReadLockedSpec, StageLockedC, Descriptor, BindingScope } from "./packages/interop.ku"
+import { LocalPackage, LockedPackages } from "./packages/manifest.ku"
+import { Scope, CheckTraversal, AliasPath, RelativeName } from "./packages/resolve.ku"
+import { LockedTree, DropLockedTree } from "./packages/tree.ku"
+
+// Keep logical names independent of cwd and the physical staging directory.
+// The native compiler consumes slash-separated, entry-first manifests.
+fn checkPath(&text: str): null! {
+    if (text == "" || text.byte_len() > 512 || text.starts_with("/") || text.contains("//")) {
+        fail "expected a relative module path of at most 512 bytes"
+    }
+    if (text.contains("\\") || text.contains(":") || text.contains("\n") || text.contains("\r") || text.contains("\t")) {
+        fail "invalid module path"
+    }
+    return ok(null)
+}
+
+fn dependency(parent: str, request: str): str! {
+    checkPath(request)?
+    if (!request.starts_with("./") && !request.starts_with("../")) {
+        fail "expected a relative file import"
+    }
+    chars = request.chars()
+    start = chars.len()
+    while (start > 0 && chars[start - 1] != "/") { start -= 1 }
+    if (start == chars.len()) fail "empty module name"
+    tail = string.slice(request.clone(), start, chars.len())?
+    if (tail == "." || tail == "..") fail "expected a module file"
+    path = parent + request
+    extension = string.slice(tail.clone(), 1, tail.len())?
+    if (!extension.contains(".")) { path += ".ku" }
+    result = NormalizePath(path, false)?
+    checkPath(result)?
+    if (result.starts_with("../") || !result.ends_with(".ku")) {
+        fail "imports must resolve to .ku files inside the project root"
+    }
+    return ok(result)
+}
+
+struct ModuleRead {
+    targets: [str]
+    source: str
+    declared: [str]
+    required: [str]
+}
+
+// Resolve only regular files under a trusted, stable root. is_dir/is_file
+// deliberately reject links at each component, including the leaf.
+fn readImports(&root: str, &path: str, &packages: [LocalPackage]): ModuleRead! {
+    scope = Scope(packages,path)?
+    prefix = root.clone() + "/"
+    parent = ""
+    leaf = ""
+    for ch in path.clone().chars() {
+        if (ch == "/") {
+            parent += leaf
+            if (!fs.is_dir(prefix.clone() + parent.clone())) fail "not a regular directory"
+            parent += "/"
+            leaf = ""
+        } else { leaf += ch }
+    }
+    full = prefix + path.clone()
+    if (!fs.is_file(full.clone())) fail "expected a regular module file"
+    source = fs.read(full)?
+    chars = GraphCharacters(source.clone())?
+    edits: [Edit] = []
+    declared: [str] = []
+    required: [str] = []
+    aliases = {}
+    imports: [str] = []
+    count = 0
+    depth = 0
+    page = LexPage { tokens:[], cursor:FirstCursor(), complete:false }
+    more = true
+    while (more) {
+        page = GraphPage(chars, page.cursor, page.tokens)?
+        more = !page.complete
+        // Bind this page once. Repeated indexing through the aggregate
+        // would make the initial native compiler materialize a token array per read.
+        tokens = page.tokens
+        page = LexPage { tokens:[], cursor:page.cursor, complete:page.complete }
+        pos = 0
+        end = tokens.len() - 1
+        // ReadImport inspects at most 265 tokens starting at the keyword.
+        limit = end
+        if (more) limit -= 264
+        scanning = pos < limit
+        while (scanning) {
+            if (tokens[pos].kind != "Import") {
+                if (packages.len() > 0 && depth == 0 && (tokens[pos].kind == "Fn" || tokens[pos].kind == "Struct" || tokens[pos].kind == "Enum") && tokens[pos+1].kind == "Ident") {
+                    symbol = path.clone()+":"+tokens[pos+1].lexeme.clone()
+                    declared = declared.push(symbol)
+                }
+                if (tokens[pos].kind == "LBrace") { depth += 1 }
+                if (tokens[pos].kind == "RBrace") { depth -= 1 }
+                pos += 1
+            } else {
+                if (depth != 0) fail "imports must be top-level"
+                count += 1
+                if (count > 64) fail "module exceeds 64 imports"
+                window: [Token] = []
+                while (pos < end && window.len() < 265) {
+                    is_path = tokens[pos].kind == "String"
+                    current = tokens[pos].clone()
+                    window = window.push(current)
+                    pos += 1
+                    if (is_path) break
+                }
+                eof = tokens[end].clone()
+                window = window.push(eof)
+                parsed = ReadImport(window)?
+                if (parsed.path.lexeme != "std" && !parsed.path.lexeme.starts_with("std.")) {
+                    try {
+                        request = parsed.path.lexeme.clone()
+                        checkPath(request)?
+                        resolved = ""
+                        if (request.starts_with("@")) {
+                            pathInPackage = AliasPath(packages,scope,request)?
+                            resolved = dependency("", "./"+pathInPackage)?
+                            rewrite = RelativeName(parent,resolved)
+                            checkPath(rewrite)?
+                            edit = Edit {start:parsed.path.offset, end:parsed.path.end_offset, path:rewrite}
+                            edits = edits.push(edit)
+                            for item in parsed.names {
+                                name = item.source.lexeme
+                                first = string.slice(name.clone(),0,1)?
+                                if (!"ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(first)) fail "private package symbol " + name
+                                symbol = resolved.clone()+":"+name.clone()
+                                required = required.push(symbol)
+                                bound = name
+                                if (item.has_alias) bound = item.alias.lexeme
+                                if (aliases.get_or(bound,0).as_int()? != 0) fail "duplicate package alias " + bound
+                                aliases[bound] = 1
+                            }
+                        } else {
+                            CheckTraversal(root,scope,parent,request)?
+                            resolved = dependency(parent.clone(), request)?
+                            if (!resolved.starts_with(scope)) fail "relative import outside package"
+                        }
+                        imports = imports.push(resolved)
+                    } catch (err) {
+                        fail str(parsed.start.line) + ":" + str(parsed.start.column) + " " + err.message
+                    }
+                }
+            }
+            scanning = pos < limit
+        }
+        page = LexPage { tokens:Lookahead(tokens, pos)?, cursor:page.cursor, complete:page.complete }
+    }
+    copy = ApplyEdits(source,edits)?
+    return ok(ModuleRead {targets:imports, source:copy, declared:declared, required:required})
+}
+
+// One adjacency list per file, flattened as [starts[i], starts[i+1]).
+// The DFS consumes one edge or pops one vertex per iteration. A back-edge
+// points to an active ancestor. Edges to already-finished siblings are legal.
+fn rejectCycles(&names: [str], &starts: [int], &edges: [int]): null! {
+    states: [int] = []
+    stack: [int] = []
+    next: [int] = []
+    for index in names.len() {
+        states = states.push(0)
+        stack = stack.push(0)
+        current = starts[index]
+        next = next.push(current)
+    }
+    states[0] = 1
+    depth = 1
+    active = true
+    while (active) {
+        vertex = stack[depth - 1]
+        if (next[vertex] == starts[vertex + 1]) {
+            states[vertex] = 2
+            depth -= 1
+        } else {
+            target = edges[next[vertex]]
+            next[vertex] = next[vertex] + 1
+            if (states[target] == 1) {
+                fail "circular import from " + names[vertex].clone() + " to " + names[target].clone()
+            }
+            if (states[target] == 0) {
+                states[target] = 1
+                stack[depth] = target
+                depth += 1
+            }
+        }
+        active = depth > 0
+    }
+    return ok(null)
+}
+
+fn ModuleOrder(root: str, entry: str): [str]! {
+    return discover(root, entry, "", false)
+}
+
+fn discover(root: str, entry: str, stage: str, bridges: bool): [str]! {
+    checkPath(entry)?
+    if (!entry.ends_with(".ku") || entry.starts_with("../")) {
+        fail "expected a normalized project-relative .ku entry"
+    }
+    normalized = NormalizePath(entry.clone(), false)?
+    if (normalized != entry) {
+        fail "expected a normalized project-relative .ku entry"
+    }
+    packages = LockedPackages(root,bridges)?
+    if (packages.len() > 0 && !entry.starts_with(packages[0].prefix)) fail "entry outside package source root"
+    contents: [str] = []
+    declared = {}
+    required: [str] = []
+    ids = {}
+    ids[entry] = 1
+    bytes = entry.byte_len() + 1
+    names = [entry]
+    starts = [0]
+    edges: [int] = []
+    index = 0
+    while (index < names.len()) {
+        path = names[index].clone()
+        try {
+            found = readImports(root, path, packages)?
+            if (stage != "") contents = contents.push(found.source)
+            for symbol in found.declared { declared[symbol] = 1 }
+            for symbol in found.required { required = required.push(symbol) }
+            for target in found.targets {
+                slot = ids.get_or(target, 0).as_int()?
+                if (slot == 0) {
+                    bytes = bytes + (target.byte_len() + 1)
+                    if (names.len() >= 64 || bytes > 32768) fail "project exceeds manifest limits"
+                    slot = names.len() + 1
+                    ids[target] = slot
+                    names = names.push(target)
+                }
+                edges = edges.push(slot - 1)
+            }
+        } catch (err) {
+            fail path + ": " + err.message
+        }
+        limit = edges.len()
+        starts = starts.push(limit)
+        index += 1
+    }
+    rejectCycles(names, starts, edges)?
+    for symbol in required {
+        if (declared.get_or(symbol,0).as_int()? == 0) fail "missing package symbol "+symbol
+    }
+    // Legacy scans still expose no foreign dependencies. The stage5
+    // launcher requests a sealed bridge only for an imported dependency.
+    reached:[int] = []
+    if (bridges) {
+        for i in packages.len() {
+            if (packages[i].bridgeDigest == "") continue
+            for j in names.len() {
+                if (!names[j].starts_with(packages[i].prefix)) continue
+                if (packages[0].nativeRoot) fail "only one native package is supported"
+                reached = reached.push(i)
+                break
+            }
+        }
+    }
+    if (reached.len()>1) {
+        publishing = false
+        try {
+            marker = stageLockedGroup(root,stage,packages,reached,names,contents)?
+            publishing = true
+            for i in names.len() { StageSource(stage,names[i],contents[i].clone())? }
+            StageSource(stage,".ku-interop.json",marker)?
+        } catch (problem) {
+            undoLockedGroup(stage,reached.len(),names,publishing)?
+            fail problem.message
+        }
+        return ok(names)
+    }
+    if (reached.len()==1) {
+        selected = reached[0]
+        LockedSnapshot(root,packages[selected].prefix,packages[selected].bridgeDigest,names,contents,stage)?
+    } else if (packages.len() > 0 && packages[0].nativeRoot) {
+        NativeSnapshot(root,packages[0].prefix,names,contents,stage)?
+    }
+    // A rejected graph never publishes even a partial source snapshot.
+    if (stage != "") {
+        for i in names.len() { StageSource(stage,names[i],contents[i].clone())? }
+    }
+    return ok(names)
+}
+
+fn main(): null! {
+    args = cli.args()?
+    root = fs.cwd()?
+    stage = ""
+    bridges = args.len() == 3 && args[1] == "--stage-interop"
+    if (args.len() == 3 && (args[1] == "--stage" || bridges)) {
+        stage = args[2].clone()
+        CheckStage(root, stage)?
+    } else if (args.len() != 1) fail "expected ENTRY [--stage|--stage-interop EMPTY_DIRECTORY]"
+    names = discover(root, args[0].clone(), stage, bridges)?
+    for name in names { println(name) }
+    return ok(null)
+}
+
+// Group only reached direct native packages, in the canonical lock order.
+// The index is a commit marker. The staged modules keep their original
+// project paths and the per-package metadata has the single-slot shape.
+struct LockedGroupSlot {
+    directory: str
+    prefix: str
+    digest: str
+    paths: [str]
+    spec: Descriptor
+}
+
+fn stageLockedGroup(&root:str,&stage:str,&packages:[LocalPackage],&selected:[int],
+                    &names:[str],&contents:[str]):str! {
+    if (stage=="" || selected.len()<2 || selected.len()>16 || selected.len()>names.len()
+        || packages[0].nativeRoot) fail "invalid native package group"
+    owners:[int] = []
+    seen = {}
+    for name in names.clone() {
+        lower = name.lower()
+        if (lower.starts_with(".ku-interop") || lower=="modules.txt" || lower.starts_with("modules.txt/"))
+            fail "reserved interop staging path"
+        if (seen.get_or(lower,0)!=0) fail "ambiguous staged module identity"
+        seen[lower] = 1
+        owners = owners.push(0)
+    }
+    slots:[LockedGroupSlot] = []
+    modules:[str] = []
+    total = 0
+    for index in selected.len() {
+        pkg = packages[selected[index]].clone()
+        if (pkg.bridgeDigest=="" || pkg.nativeRoot || !pkg.prefix.ends_with("/src/") || pkg.prefix.len()<=5)
+            fail "invalid locked native package root"
+        dir = stage.clone()+"/.ku-interop-"+str(index)
+        if (fs.exists(dir.clone())) fail "duplicate interop staging slot"
+        fs.mkdir(dir.clone())?
+        base = string.slice(pkg.prefix.clone(),0,pkg.prefix.len()-5)?
+        paths = LockedTree(root.clone()+"/"+base,dir,pkg.bridgeDigest)?
+        // Parse only the verified private copy. Rust and other foreign
+        // descriptors are deliberately outside the multi-native contract.
+        spec = ReadLockedSpec(dir.clone()+"/.ku-interop-pkg/src/",str(index)+"_")?
+        total += spec.files.len()
+        if (spec.bridge!="") total += 1
+        if (total>768) fail "native group exceeds the 768-provider build limit"
+        adapter = pkg.prefix.clone()+spec.adapter.clone()
+        found = false
+        for j in names.len() {
+            if (names[j]!=adapter) continue
+            if (found || owners[j]!=0) fail "ambiguous native adapter identity"
+            owners[j] = index+1
+            found = true
+        }
+        if (!found) fail "no imported C package adapter"
+        modules = modules.push(adapter)
+        slot = LockedGroupSlot {directory:dir,prefix:pkg.prefix,digest:pkg.bridgeDigest,paths:paths,spec:spec}
+        slots = slots.push(slot)
+    }
+    // Only another independently sealed and reached adapter may own an
+    // intrinsic outside this slot. Validate every slot before publishing.
+    for index in slots.len() {
+        scope = BindingScope {owners:owners.clone(),tag:str(index)+"_"}
+        StageLockedC(slots[index].directory.clone()+"/.ku-interop-pkg/src/",
+            slots[index].prefix,slots[index].digest,names,contents,slots[index].paths,
+            slots[index].directory,slots[index].spec,scope)?
+    }
+    return ok("{\"multi\":"+json.encode(modules)?+"}")
+}
+
+// CheckStage requires an empty directory. Keep that directory itself and
+// remove only the slot trees and project paths created by this group.
+fn undoLockedGroup(&stage:str,count:int,&names:[str],published:bool):null! {
+    if (published) {
+        marker = stage.clone()+"/.ku-interop.json"
+        if (fs.is_file(marker.clone())) fs.remove_file(marker)?
+        for name in names.clone() {
+            path = stage.clone()+"/"+name.clone()
+            if (fs.is_file(path.clone())) fs.remove_file(path)?
+            chars = name.clone().chars()
+            for i in chars.len() {
+                edge = chars.len()-i-1
+                if (chars[edge]!="/") continue
+                prefix = stage.clone()+"/"+string.slice(name.clone(),0,edge)?
+                if (!fs.is_dir(prefix.clone())) continue
+                rest = fs.read_dir(prefix.clone())?
+                if (rest.len()==0) fs.remove_empty_dir(prefix)?
+            }
+        }
+    }
+    for index in count {
+        dir = stage.clone()+"/.ku-interop-"+str(index)
+        tree = dir.clone()+"/.ku-interop-pkg"
+        if (fs.is_dir(tree.clone())) DropLockedTree(tree,0)?
+        if (fs.is_dir(dir.clone())) DropLockedTree(dir,0)?
+    }
+    return ok(null)
+}

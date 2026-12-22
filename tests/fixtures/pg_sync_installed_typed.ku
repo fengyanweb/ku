@@ -1,0 +1,55 @@
+import pg from "std.pg"
+import "std.fs"
+
+fn main(): null! {
+    client = pg.client({conninfo: fs.read("db.conn")?, max_connections: 1, max_waiters: 2})?
+    row = client.query_one_typed(
+        "SELECT $1::int4 AS id, $2::bool AS enabled, $3::text AS label, $4::text AS optional_label",
+        [17, true, "中文🙂 ' \\", null],
+        ["int4", "bool", "text", "text?"],
+        ["int4", "bool", "text", "text?"]
+    )?
+    baseline = client.query("SELECT current_setting('work_mem'), pg_backend_pid()::text", [])?
+    setting = "128kB"
+    if (baseline.value(0, 0)? == "128kB") { setting = "256kB" }
+    empty = client.query_one_typed(
+        "SELECT set_config('work_mem', $1, false), $2::text",
+        [setting.clone(), ""], ["text", "text?"], ["text", "text?"]
+    )?
+    after = client.query("SELECT current_setting('work_mem'), pg_backend_pid()::text", [])?
+    if (baseline.value(0, 0)? != after.value(0, 0)? || baseline.value(0, 1)? != after.value(0, 1)?) {
+        fail "typed query must reset and return the same connection"
+    }
+    mismatch = false
+    try {
+        invalid = client.query_one_typed(
+            "INSERT INTO ku_sync_typed_probe (number) VALUES ($1::int4) RETURNING number, set_config('work_mem', $2, false)",
+            [17, setting.clone()], ["int4", "text"], ["text", "text"]
+        )?
+    } catch (err) {
+        if (err.domain != "pg" || err.code != "typed_value_error") { fail err }
+        mismatch = true
+    }
+    if (!mismatch) { fail "declared text must reject actual int4" }
+    after_error = client.query("SELECT current_setting('work_mem'), pg_backend_pid()::text", [])?
+    if (baseline.value(0, 0)? != after_error.value(0, 0)? || baseline.value(0, 1)? != after_error.value(0, 1)?) {
+        fail "typed shape error must also reset and return the same connection"
+    }
+    recovered = client.query_one_typed(
+        "SELECT $1::int4, $2::int8, $3::bool, $4::varchar FROM pg_sleep(0.25)",
+        [0, -9223372036854775807, false, "恢复🙂"], ["int4", "int8", "bool", "varchar"],
+        ["int4", "int8", "bool", "varchar"]
+    )?
+    client.close()
+    if (row.rows() != 1 || row.cols() != 4 || row.value_int(0, 0)? != 17 || !row.value_bool(0, 1)?
+        || row.value(0, 2)? != "中文🙂 ' \\" || !row.is_null(0, 3)?) {
+        fail "typed row fields after pool close"
+    }
+    if (empty.value(0, 0)? != setting || empty.is_null(0, 1)? || empty.value(0, 1)? != ""
+        || recovered.value_int(0, 0)? != 0 || recovered.value_int(0, 1)? != -9223372036854775807
+        || recovered.value_bool(0, 2)? || recovered.value(0, 3)? != "恢复🙂") {
+        fail "typed result after pool close"
+    }
+    println("typed-pg-ok")
+    return ok(null)
+}

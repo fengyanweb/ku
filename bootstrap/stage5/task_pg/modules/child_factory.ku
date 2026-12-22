@@ -1,0 +1,42 @@
+// A source-tree ID selects the generated JSON helper. A separate declaration
+// ordinal selects the Task ABI. The externally shared outcome registry owns
+// result kinds 9 and above. No function names or fields are supplied by tests.
+import { Op } from "./numeric.ku"
+import { ObjectLayout } from "./object_shape.ku"
+import { ObjectTaskCode } from "./object_frame.ku"
+import { TaskOrdinal, TaskOutput } from "./task_abi.ku"
+import { PortTask, PortEmit } from "./port_factory.ku"
+import { ChildImage } from "./child_driver.ku"
+
+struct ChildFactory {
+    front:str
+    body:str
+    declaration:str
+    dispatch:str
+    ordinal:int
+}
+
+fn ObjectFactory(&ops:[Op],task:int,kind:int):ChildFactory! {
+    shape=ObjectLayout(ops,task)?
+    owner=TaskOrdinal(ops,task)?
+    output=TaskOutput(ops,task)?
+    result=ops[shape.record].text.clone()
+    if (kind<9 || kind>72 || output.kind!="KU_TASK_OUTCOME_KIND___ku_task_record_"+result.clone() ||
+        output.member!="record___ku_task_record_"+result.clone()) fail "child result registration"
+    image=ChildImage(ops,task,owner,result)?
+    item=PortTask{owner:owner,kind:kind,member:output.member,ty:result,params:["str"],blocking:false}
+    bound=PortEmit(ops,item,image)?
+    id=str(owner)
+    fnName="ku_task_"+id.clone()
+    guard="_Static_assert("+output.kind+"=="+str(kind)+"u,\"record outcome kind drift\");\n"
+    decl="static uint32_t "+fnName.clone()+"_start_hosted(const KuTaskAdapterHostV1 *host,KuString *argument,KuTaskValueV1 *out);\n"
+    entry="static inline uint32_t ku_stage_object_"+str(task)+"_start_hosted(const KuTaskAdapterHostV1 *host,KuString *argument,KuTaskValueV1 *out) {\n"
+    entry+="  return "+fnName.clone()+"_start_hosted(host,argument,out);\n}\n"
+    check="  case "+id+": if (value->result_kind!="+str(kind)+"u || control->context!=(void*)control"
+    check+=" || control->operations.resume!="+fnName.clone()+"_resume || control->operations.take_payload!="+fnName+"_take_payload) return KU_TASK_DRIVER_INVALID_ARGUMENT; break;\n"
+    front=guard+ObjectTaskCode(ops,task)?+"\n"+bound.front
+    // Set both ownership-receipt fields explicitly for strict C consumers.
+    template=bound.body
+    body=template.replace("request={output,NULL};","request={output,NULL,0u,0u};")+"\n"+entry
+    return ok(ChildFactory{front:front,body:body,declaration:decl,dispatch:check,ordinal:owner})
+}

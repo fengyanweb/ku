@@ -74,7 +74,7 @@ pub(super) fn layouts(program: &Program) -> super::super::IrLayoutTable {
 /// private Task layouts used by frames, signatures or their nested fields.
 pub(super) fn retain_used_layouts(layouts: &mut super::super::IrLayoutTable, tasks: &TaskProgram) {
     fn name(mut ty: &IrType) -> Option<&str> {
-        while let IrType::Nullable(inner) | IrType::Result(inner) = ty {
+        while let IrType::Nullable(inner) | IrType::Result(inner) | IrType::Array(inner) = ty {
             ty = inner;
         }
         match ty {
@@ -710,6 +710,9 @@ pub(super) fn payload(ty: &TypeName, layouts: &super::super::IrLayoutTable) -> O
         }
     }
     if let TypeName::Union(parts) = ty {
+        if let Some(sum) = sums::payload(parts) {
+            return Some(sum);
+        }
         if parts.len() == 2 && parts.iter().any(|part| matches!(part, TypeName::Null)) {
             let inner = parts.iter().find(|part| !matches!(part, TypeName::Null))?;
             return Some(super::super::nullable::nullable_type(payload(
@@ -775,13 +778,89 @@ impl FunctionLowerer<'_> {
         span: Span,
         depth: usize,
     ) -> KuResult<Option<SlotId>> {
-        let (base, path) = field_path(target, name, optional, span)?;
+        let (base, mut path) = field_path(target, name, optional, span)?;
         let source = match &base.kind {
             ExprKind::Variable(name) => {
-                let Some((slot, _)) = self.local_record(name) else {
+                let Some((slot, ty)) = self.local_record(name) else {
                     return Ok(None);
                 };
+                // A checked null test narrows the *receiver*. Keep the
+                // verifier's guarded access, then take only the extra tag
+                // introduced by that access, never a nullable field's tag.
+                // This transfers the projected value, not its record owner.
+                if let IrType::Nullable(payload) = ty {
+                    if !path[0].1 && self.nullable_facts.get(&slot) == Some(&true) {
+                        let projected = self.record_projection_type(payload, &path, span)?;
+                        path[0].1 = true;
+                        let field = self.record_field_slot(slot, path, span, false, false)?;
+                        let (Some(src), RecordProjection::Field(ty)) = (field, projected) else {
+                            return Ok(field);
+                        };
+                        if self.function.slots[src.0].ty == value_slot(ty.clone()) {
+                            return Ok(field);
+                        }
+                        let dst = self.slot(value_slot(ty))?;
+                        self.emit(TaskOp::Collection {
+                            dst,
+                            source: Some(src),
+                            other: None,
+                            operation: TaskCollectionOperation::NullableTake,
+                        })?;
+                        return Ok(Some(dst));
+                    }
+                }
                 slot
+            }
+            ExprKind::Index { target, index } => {
+                let ExprKind::Variable(binding) = &target.kind else {
+                    return Ok(None);
+                };
+                let Some(array) = self.local(binding) else {
+                    return Ok(None);
+                };
+                let TaskSlotType::Value {
+                    ty: IrType::Array(item),
+                    borrowed: false,
+                } = &self.function.slots[array.0].ty
+                else {
+                    return Ok(None);
+                };
+                if !task::record_type(item) {
+                    return Ok(None);
+                }
+                let ty = TaskSlotType::Value {
+                    ty: (**item).clone(),
+                    borrowed: true,
+                };
+                // The index may not invalidate the owner. Project only one field,
+                // never a snapshot of the vector or the complete element.
+                self.budget.expression(depth + path.len(), base.span)?;
+                self.budget
+                    .expression(depth + path.len() + 1, target.span)?;
+                if !self.pure_array_index(index)? {
+                    return Err(unsupported(
+                        "evaluate this index before reading a Task record field",
+                        index.span,
+                    ));
+                }
+                let index = self.expression(index, depth + path.len() + 1)?;
+                if self.function.slots[index.0].ty != value_slot(IrType::Int) {
+                    return Err(unsupported("a non-int Task array index", span));
+                }
+                let view = self.slot(ty)?;
+                self.emit(TaskOp::ArrayRead {
+                    dst: view,
+                    array,
+                    index,
+                })?;
+                let result = self.record_field_slot(view, path, span, false, false)?;
+                self.emit(TaskOp::Collection {
+                    dst: view,
+                    source: Some(view),
+                    other: None,
+                    operation: TaskCollectionOperation::NullableViewEnd,
+                })?;
+                return Ok(result);
             }
             ExprKind::StructLiteral { .. } => self.expression(base, depth + path.len())?,
             _ if optional => self.expression(base, depth + path.len())?,

@@ -1,0 +1,120 @@
+diff --git a/bootstrap/semantics/scalar_program_c.ku b/bootstrap/semantics/scalar_program_c.ku
+--- a/bootstrap/semantics/scalar_program_c.ku
++++ b/bootstrap/semantics/scalar_program_c.ku
+@@ -5,7 +5,7 @@
+ import { Span } from "../stage2/span.ku"
+ import { Node } from "../stage2/ast.ku"
+ import { DeclarationSpan, TopLevelName } from "./names.ku"
+-import { TypeNameBinding, ScalarReturnType, ProjectionBuiltinLinkFor, RetagTypeNameBinding } from "./type_names.ku"
++import { TypeNameBinding, ScalarReturnType, ProjectionBuiltinLinkFor, RetagTypeNameBinding, StandardJsonView } from "./type_names.ku"
+ import { LowerIntExpression, ScalarIntImport } from "./scalar_int_calls.ku"
+ import { EmitScalarIntString, ScalarIntClause, ScalarIntFunction, ScalarIntInstruction, ScalarIntParameter, ScalarStringPart } from "./scalar_int_emit.ku"
+ import { LowerScalarBool, RejectScalarInt } from "./scalar_int_operands.ku"
+@@ -338,19 +338,27 @@
+ }
+
+
+-// A checked value method has an implicit first argument. Keep namespace
+-// calls (including imported functions named slice) on the ordinary resolver.
+-// LowerLinkedArguments will validate the receiver and both bounds, in order.
++// Keep project namespaces on the ordinary resolver. The JSON operation
++// has an explicit stable view; only the slice method has an implicit input.
++// LowerLinkedArguments still checks live bindings and tracks each loan.
+ fn ResolveLinkedChecked(&project: LinkedNullProject, &state: LinkedNullState, &call: Node, &target: Node): LinkedNullFunction! {
+-    if (target.kind == "Field" && target.edge_count == 1 && target.text == "slice") {
++    if (target.kind == "Field" && target.edge_count == 1 && (target.text == "slice" || target.text == "encode")) {
+         input = LinkedNullChild(project, 1, target, 0)
+         receiver = LinkedNullNode(project, 1, input)
+         method = receiver.kind != "Variable" || LinkedNullBinding(state.slots, receiver.text) != 0
+-        implicit = !method && receiver.text == "string" && call.edge_count == 4 &&
+-            LinkedLocalAppendIndex(state, receiver.text) == 0 && FindLinkedLocalRead(state.local_readers, receiver.text) == 0 &&
++        unshadowed = !method && LinkedLocalAppendIndex(state, receiver.text) == 0
++            && FindLinkedLocalRead(state.local_readers, receiver.text) == 0
++        provider = 0
++        if (target.text == "encode" && unshadowed && receiver.edge_count == 0 && receiver.text == "json" && call.edge_count == 2) {
++            argument = LinkedNullNode(project, 1, LinkedNullChild(project, 1, call, 1))
++            source = LinkedNullBinding(state.slots, argument.text)
++            if (source > 0 && StandardJsonView(project.supplied[0].named.names.declarations,
++                project.binding.modules[0].imports, argument, state.slots[source - 1].value.ty)) { provider = 18 }
++        }
++        implicit = unshadowed && receiver.text == "string" && call.edge_count == 4 &&
+             LinkedBuiltinNameAvailable(project.supplied[0].named.names.declarations,
+                                        project.binding.modules[0].imports, state.slots, receiver.text)
+-        if ((method && call.edge_count == 3) || implicit) {
++        if (target.text == "slice" && ((method && call.edge_count == 3) || implicit)) {
+             if (implicit) { input = LinkedNullChild(project, 1, call, 1) }
+             root = ProjectionPlaceRoot(project.supplied[0].named.parsed.arena.nodes,
+                                        project.supplied[0].named.parsed.arena.edges, input)
+@@ -358,15 +366,18 @@
+             if (slot != 0 && state.slots[slot - 1].value.borrowed) {
+                 RejectLinkedBuiltinBorrow(2, DeclarationSpan(LinkedNullNode(project, 1, input)))?
+             }
+-            operation = ProjectionBuiltinLinkFor(2)
++            provider = 2
++        }
++        if (provider != 0) {
++            operation = ProjectionBuiltinLinkFor(provider)
+             index = 0
+             while (index < project.supplied.len()) {
+                 if (project.supplied[index].path == operation.path) {
+-                    RejectLayout("linked_builtin_collision", "a source module occupies the builtin string provider path", DeclarationSpan(target))?
++                    RejectLayout("linked_builtin_collision", "a source module occupies the builtin " + operation.namespace.clone() + " provider path", DeclarationSpan(target))?
+                 }
+                 index = index + 1
+             }
+-            return LinkedBuiltinSignature(2, DeclarationSpan(target))
++            return LinkedBuiltinSignature(provider, DeclarationSpan(target))
+         }
+     }
+     return ResolveLinkedCall(project, state, call, target, true)
+diff --git a/bootstrap/semantics/type_names.ku b/bootstrap/semantics/type_names.ku
+--- a/bootstrap/semantics/type_names.ku
++++ b/bootstrap/semantics/type_names.ku
+@@ -383,6 +383,11 @@
+ // reuses the same view carrier, then supplies its integer index.
+ fn ProjectionBuiltinInputs(id: int, input: TypeNameBinding): [TypeNameBinding] {
+     parameters: [TypeNameBinding] = []
++    if (id == 18) {
++        view = RetagTypeNameBinding(input.clone(), "BuiltinArray")
++        parameters = parameters.push(view)
++        return parameters
++    }
+     if (id == 13) {
+         parameters = parameters.push(input.clone())
+         parameters = parameters.push(input.clone())
+@@ -393,6 +398,9 @@
+ }
+
+ fn ProjectionBuiltinLinkFor(id: int): ProjectionBuiltinLink {
++    if (id == 18) {
++        return ProjectionBuiltinLink { name: "encode", namespace: "json", path: "std/json.ku", symbol: "ku_linked_dep_json_encode" }
++    }
+     if (id == 16) {
+         return ProjectionBuiltinLink { name: "is_file", namespace: "fs", path: "std/fs.ku", symbol: "ku_linked_dep_fs_is_file" }
+     }
+@@ -444,3 +452,25 @@
+     symbol = "ku_linked_dep_bytes_" + name.clone()
+     return ProjectionBuiltinLink { name: name, namespace: "bytes", path: "std/bytes.ku", symbol: symbol }
+ }
++
++// Only a named [str] View uses the linked encoder. Owned arrays and other
++// JSON payloads retain their existing lowering and diagnostics.
++fn StandardJsonView(&names: [TopLevelName], &imports: [ImportBinding], &argument: Node, &ty: TypeNameBinding): bool {
++    if (argument.kind != "Variable" || argument.edge_count != 0 || ty.declaration_kind != "BuiltinArray" || ty.name != "str") {
++        return false
++    }
++    return StandardJsonName(names, imports, "json")
++}
++
++fn StandardJsonName(&names: [TopLevelName], &imports: [ImportBinding], &name: str): bool {
++    if (name == "json" && ModuleBuiltinNameAvailable(names, imports, name)) { return true }
++    index = 0
++    while (index < imports.len()) {
++        if (imports[index].local_name == name) {
++            return imports[index].module_index == 0 && imports[index].target_node == 0 && imports[index].source_name == "json" &&
++                (imports[index].path == "std" || imports[index].path == "std.json")
++        }
++        index = index + 1
++    }
++    return false
++}

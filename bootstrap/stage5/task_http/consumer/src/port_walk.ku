@@ -1,0 +1,95 @@
+// Keep the result discriminant and each nullable test outside the protected
+// leaf. No read of an inactive error/value or absent nested record is legal.
+import { Op } from "./numeric.ku"
+import { Lookup } from "./products_types.ku"
+import { ClientMember } from "./http_async_types.ku"
+import { FrameName, FrameBare } from "./frame_slots.ku"
+
+struct PortVisit {
+    text:str
+    left:int
+    strings:int
+}
+
+fn emptyString(&place:str):str {
+    p="!("+place.clone()+")."
+    return p.clone()+"ptr && "+p.clone()+"len && "+p.clone()+"capacity && "+p+"storage"
+}
+
+fn overlap(&value:str,region:str):str {
+    return "ku_task_adapter_string_overlaps("+value.clone()+","+region.clone()+",sizeof(*"+region+"))"
+}
+
+fn leaf(&mode:str,&value:str,size:int):str! {
+    if (mode=="empty") return ok(emptyString(value))
+    if (mode=="input") {
+        c="  checked=ku_task_adapter_string_charge("+value.clone()+",charge);\n"
+        c+="  if (checked!=KU_TASK_DRIVER_OK) return checked;\n"
+        c+="  ranges[used]=ku_task_adapter_string_buffer("+value.clone()+");\n"
+        c+="  checked=ku_task_adapter_buffer_excludes(ranges[used],headers,"+str(size)+"u,extra,count,driver);\n"
+        c+="  if (checked!=KU_TASK_DRIVER_OK) return checked;\n  ++used;\n"
+        return ok(c)
+    }
+    if (mode=="bytes" || mode=="payload_charge") {
+        status="status"
+        if (mode=="payload_charge") status="checked"
+        return ok("  "+status.clone()+"=ku_task_adapter_string_charge("+value.clone()+",&"+mode.clone()
+            +"); if("+status.clone()+"!=KU_TASK_DRIVER_OK) return "+status+";\n")
+    }
+    bad="KU_TASK_CONTROL_INVALID_ARGUMENT"
+    terms=""
+    if (mode=="output") {
+        bad="KU_TASK_FRAME_INVALID_ARGUMENT"
+        terms=overlap(value,"output")
+    } else if (mode=="request") terms=overlap(value,"request")
+    else if (mode=="payload") terms=overlap(value,"outcome")+" || "+overlap(value,"request->parent")
+    else fail "unknown task alias operation"
+    return ok("  if ("+terms+") return "+bad+";\n")
+}
+
+fn PortWalk(&ops:[Op],&ty:str,expr:str,&mode:str,size:int,depth:int,budget:int):PortVisit! {
+    if (depth>24 || budget<0) fail "native record traversal budget"
+    if (ty=="str") return ok(PortVisit{text:leaf(mode,expr,size)?,left:budget,strings:1})
+    path="("+expr+")"
+    if (ty=="int" || ty=="null" || ty=="bool") {
+        c=""
+        if (mode=="empty") c=path+"==0"
+        return ok(PortVisit{text:c,left:budget,strings:0})
+    }
+    if (ty.contains("|")) {
+        inner=PortWalk(ops,FrameBare(ty)?,path.clone()+".value",mode,size,depth+1,budget)?
+        c=""
+        if (mode=="empty") c="("+path+".is_null || ("+inner.text+"))"
+        else if (inner.text!="") c="  if (!"+path+".is_null) {\n"+inner.text+"  }\n"
+        return ok(PortVisit{text:c,left:inner.left,strings:inner.strings})
+    }
+    at=Lookup(ops,ty)
+    if (at<0 || ops[at].kind!="Struct" || ops[at].args.len()<1) fail "unknown task layout"
+    remaining=budget
+    count=0
+    code=""
+    for field in ops[at].args.clone() {
+        key=FrameName(ops[field].text)?
+        t=ClientMember(ops,ty,key)?
+        item=PortWalk(ops,t,path.clone()+"."+key,mode,size,depth+1,remaining-1)?
+        count+=item.strings
+        remaining=item.left
+        if (mode=="empty") {
+            if (code!="") code+=" && "
+            code+="("+item.text+")"
+        } else code+=item.text
+    }
+    return ok(PortVisit{text:code,left:remaining,strings:count})
+}
+
+fn PortActive(&ops:[Op],&ty:str,place:str,&mode:str):str! {
+    p="("+place+")"
+    body=PortWalk(ops,ty,p.clone()+".value",mode,0,0,64)?
+    err=p.clone()+".error."
+    if (mode=="empty") {
+        return ok("!"+p+".ok && ("+body.text+") && "+emptyString(err.clone()+"domain")
+            +" && "+emptyString(err.clone()+"code")+" && "+emptyString(err+"message"))
+    }
+    errors=leaf(mode,err.clone()+"domain",0)?+leaf(mode,err.clone()+"code",0)?+leaf(mode,err+"message",0)?
+    return ok("  if ("+p+".ok) {\n"+body.text+"  } else {\n"+errors+"  }\n")
+}

@@ -1,0 +1,35 @@
+import { Report } from "report"
+
+fn rejects(text: str, args: [str], reason: str): null! {
+    try {
+        _result = Report(text, args)?
+    } catch (problem) {
+        if (!problem.message.contains(reason)) fail problem.message
+        return ok(null)
+    }
+    fail "expected error containing " + reason
+}
+
+fn main(): null! {
+    data = "组,数,备注\r\n甲,10,\"a,b\"\r\n乙,,空白\r\n甲,2,\"X\"\"Y\nZ\"\r\n甲,2.0,同分"
+    subset = Report(data.clone(), ["_", "--select", "备注", "--select", "数", "--where", "组", "甲", "--min", "数", "2", "--max", "数", "8", "--sort", "数", "--desc"])?
+    if (subset.text != "备注,数\r\n\"X\"\"Y\nZ\",2\r\n同分,2.0\r\n") fail "filter/project/stable order"
+    detail = Report(data.clone(), ["_", "--format", "json", "--select", "备注", "--sort", "数", "--desc"])?
+    if (!detail.text.starts_with("[{\"备注\":\"a,b\"}") || !detail.text.ends_with("{\"备注\":\"空白\"}]\n")) fail "JSON or missing placement"
+    grouped = Report(data, ["_", "--group", "组", "--value", "数", "--sort", "count", "--format", "json"])?
+    if (!grouped.text.starts_with("[{\"group\":\"乙\",\"count\":0,\"missing\":1,\"sum\":0,\"mean\":null")) fail "empty group"
+    if (!grouped.text.contains("\"group\":\"甲\",\"count\":3,\"missing\":0,\"sum\":14")) fail "group aggregate"
+    empty = Report("x\n", ["_", "--value", "x"])?
+    if (!empty.text.contains("\"\",0,0,0,\"\"")) fail "header only"
+    rejects("", ["_"], "header")?
+    rejects("x,x", ["_"], "duplicate")?
+    rejects("x,y\na,1\nb", ["_"], "record 3")?
+    rejects("x\n\"open", ["_"], "unterminated")?
+    rejects("x\n1\nabc", ["_", "--value", "x"], "record 3, column x")?
+    rejects("x,y\n1,2", ["_", "--group", "x"], "--value")?
+    rejects("x,y\n1,2", ["_", "--select", "x", "--select", "x"], "duplicate")?
+    rejects("x,y\n1,2", ["_", "--sort", "z"], "unknown column")?
+    rejects("x,y\n1,2", ["_", "--min", "x", "4", "--max", "x", "1"], "minimum")?
+    println("csv-report ok")
+    return ok(null)
+}

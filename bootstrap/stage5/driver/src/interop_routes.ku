@@ -1,0 +1,58 @@
+// ku-graph is the only writer of these markers. Module paths identify
+// declarations, never folders. Derive every directory from a bounded slot.
+import { fs } from "std"
+import { Count, Fields } from "./common.ku"
+
+struct NativeRoute {
+    module_path:str
+    base:str
+    scope:str
+    part:str
+}
+
+fn NativeRoutes(&root:str):[NativeRoute]! {
+    paths:[NativeRoute]=[]
+    marker=root.clone()+".json"
+    if (!fs.is_file(marker.clone())) return ok(paths)
+    raw=fs.read(marker)?
+    meta=json.decode(raw.clone())?
+    if (!raw.starts_with("{\"multi\":")) {
+        single=NativeRoute{module_path:meta["module"]?.as_str()?,base:root.clone(),scope:"",part:""}
+        paths=paths.push(single)
+        return ok(paths)
+    }
+    Fields(meta,1)?
+    files=meta["multi"]?
+    n=Count(files,"[")?
+    if (n<2 || n>16) fail "invalid native route count"
+    seen={}
+    for i in n {
+        path=files[i]?.as_str()?
+        if (path=="" || seen.get_or(path,0)!=0) fail "ambiguous native package"
+        seen[path.clone()]=1
+        part="p"+str(i)+"/"
+        base=root.clone()+"-"+str(i)+"/.ku-interop"
+        entry=json.decode(fs.read(base.clone()+".json")?)?
+        if (entry["module"]?!=path || !fs.is_file(base.clone()+"-c.json")) fail "unbound native package"
+        paths=paths.push(NativeRoute{module_path:path,base:base,scope:str(i)+"_",part:part})
+    }
+    return ok(paths)
+}
+
+fn PublishSystemFlags(&dest:str, &sides:[str]):null! {
+    seen={}
+    system:[str]=[]
+    for side in sides.clone() {
+        details=json.decode(fs.read(side)?)?
+        libs=details["system"]?
+        for i in Count(libs,"[")? {
+            name=libs[i]?.as_str()?
+            if (name!="dl" && name!="pthread" && name!="m") fail "unapproved C system library"
+            if (seen.get_or(name,0)!=0) continue
+            seen[name.clone()]=1
+            system=system.push(name)
+        }
+    }
+    record="{\"multi\":true,\"system\":"+json.encode(system)?+"}"
+    return fs.write_new(dest.clone()+"/ku-c.json",record)
+}

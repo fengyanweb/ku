@@ -176,6 +176,7 @@ impl Control {
                 Instant::now() + Duration::from_secs(2),
                 &mut || Ok(()),
             )
+            .expect("complete disposable private PG exchange")
             .expect("execute disposable private PG control statement")
     }
 
@@ -265,6 +266,18 @@ fn scenario(conninfo: &str, cancel: bool) {
     };
     let expected_setting = read(&initial, "value", 1);
     let runtime = TaskRuntime::with_limits(3, 8, 3, 8, 8);
+    // A completed SQL error must be returned to the caller. Its drained,
+    // idle session must be reset exactly once before the holder reuses it.
+    {
+        let fail = start(&runtime, plan(&client, "SELECT 1 / 0", &[], None));
+        let outcome = fail.outcome.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            outcome,
+            errors::err("pg", "query_error", "PostgreSQL query failed")
+        );
+        assert_eq!(fail.sends.counts(), (1, 1));
+        fail.task.await_result().unwrap();
+    }
     let holder_sql = format!(
         "SELECT pg_backend_pid(), pg_advisory_xact_lock(2404,{key})::text, \
          set_config('work_mem', CASE WHEN current_setting('work_mem')='128kB' THEN '256kB' ELSE '128kB' END, false)"

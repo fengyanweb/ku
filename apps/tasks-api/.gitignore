@@ -1,0 +1,5 @@
+.ku/
+db.conn
+http.addr
+tasks-api
+__pycache__/

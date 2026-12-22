@@ -1,0 +1,234 @@
+import { fs, cli } from "std"
+import { ReadCsv, WriteCsv, CsvRow } from "@kit/csv"
+import { ParseDecimal } from "@stats/decimal"
+import { Order } from "@stats/stats"
+import { ReadRecords } from "@fileblock/read"
+import { Begin, Stage, Push, Replay, Next, Close } from "@tape/sort"
+import { Options, Parse, Metrics } from "options"
+import { Bucket, Initial, Observe, Values, ReplayMetrics } from "stats"
+
+fn absolute(&cwd: str, path: str): str! {
+    if (path == "") fail "empty path"
+    if (path.starts_with("/")) return ok(path)
+    if (!cwd.starts_with("/")) {
+        if (path.starts_with("\\") || path.contains(":\\") || path.contains(":/")) return ok(path)
+        if (path.contains(":")) fail "expected full drive path"
+    }
+    return ok(cwd + "/" + path)
+}
+
+fn batch(&source: str, offset: int, size: int): str! {
+    try {
+        block = ReadRecords(source, offset, size)?
+        if (block.byte_len() < 1 || block.byte_len() > size - offset) fail "invalid block size"
+        return ok(block)
+    } catch (e) {
+        fail "at byte " + str(offset) + ", check file, UTF-8 and 256 KiB record limit: " + e.message
+    }
+}
+
+fn number(&row: CsvRow, column: int, record: int, &header: [str]): float! {
+    try {
+        return ok(ParseDecimal(row.fields[column].clone())?)
+    } catch (e) {
+        fail "record " + str(record) + ", column " + header[column].clone() + ": " + e.message
+    }
+}
+
+fn keep(&row: CsvRow, &opt: Options, record: int, &header: [str]): bool! {
+    if (row.fields.len() != header.len()) fail "wrong field count at record " + str(record)
+    if (opt.whereCol >= 0 && row.fields[opt.whereCol] != opt.expected) return ok(false)
+    if (opt.minCol >= 0 && (row.fields[opt.minCol].trim() == "" || number(row, opt.minCol, record, header)? < opt.low)) return ok(false)
+    if (opt.maxCol >= 0 && (row.fields[opt.maxCol].trim() == "" || number(row, opt.maxCol, record, header)? > opt.high)) return ok(false)
+    return ok(true)
+}
+
+fn project(&row: [str], &cols: [int]): [str] {
+    result: [str] = []
+    for i in cols.len() {
+        field = row[cols[i]].clone()
+        result = result.push(field)
+    }
+    return result
+}
+
+// JSON keys are encoded once. Detail values remain strings. The only raw
+// summary tokens are the finite numbers produced by json.encode below.
+fn encode(fields: [str], &keys: [str], summary: bool, asJson: bool): str! {
+    if (!asJson) return WriteCsv([CsvRow { fields: fields }])
+    pieces: [str] = []
+    for i in fields.len() {
+        value = fields[i].clone()
+        if (i == 0 || !summary) {
+            value = json.encode(value)?
+        } else if (value == "") {
+            value = "null"
+        }
+        item = keys[i].clone() + ":" + value
+        pieces = pieces.push(item)
+    }
+    row = "{" + pieces.join(",") + "}"
+    if (row.byte_len() > 1000000) fail "JSON row exceeds 1000000 bytes"
+    return ok(row)
+}
+
+fn stageRow(&text: str, comma: bool): null! {
+    if (comma) Stage(",")?
+    return Stage(text)
+}
+
+fn summaries(groups: [Bucket], &labels: [str], &keys: [str], &opt: Options): null! {
+    buckets = ReplayMetrics(groups)?
+    sortKeys: [float] = []
+    ids: [int] = []
+    last: [int] = []
+    for i in buckets.len() {
+        metrics = Values(buckets[i])?
+        if (opt.sort > metrics.len()) {
+            last = last.push(i)
+        } else {
+            if (opt.sort > 0) sortKeys = sortKeys.push(metrics[opt.sort - 1])
+            ids = ids.push(i)
+        }
+    }
+    order: [int] = []
+    if (opt.sort > 0) {
+        perm = Order(sortKeys, opt.descending)?
+        for i in perm.len() order = order.push(ids[perm[i]])
+        order = order.concat(last)
+    } else {
+        order = ids
+    }
+    for i in order.len() {
+        idx = order[i]
+        fields = [labels[idx].clone()]
+        values = Values(buckets[idx])?
+        for j in 10 {
+            if (j < values.len()) {
+                fields = fields.push(json.encode(values[j])?)
+            } else {
+                fields = fields.push("")
+            }
+        }
+        text = encode(fields, keys, true, opt.asJson)?
+        stageRow(text, opt.asJson && i > 0)?
+    }
+    return ok(null)
+}
+
+fn run(&source: str, size: int, first: [CsvRow], start: int, &opt: Options): null! {
+    header = first[0].fields.clone()
+    heads = Metrics()
+    if (opt.value < 0) heads = project(header, opt.columns)
+    keys: [str] = []
+    if (opt.asJson) {
+        for i in heads.len() keys = keys.push(json.encode(heads[i])?)
+        Stage("[")?
+    } else {
+        title = WriteCsv([CsvRow { fields: heads }])?
+        Stage(title)?
+    }
+
+    groups: [Bucket] = []
+    labels: [str] = []
+    labelBytes = 0
+    lookup = {}
+    if (opt.value >= 0 && opt.group < 0) {
+        groups = groups.push(Initial())
+        labels = labels.push("")
+    }
+    record = 0
+    emitted = false
+    offset = start
+    rows = first
+    while (true) {
+        for i in rows.len() {
+            record += 1
+            if (record == 1) continue
+            if (!keep(rows[i], opt, record, header)?) continue
+            if (opt.value < 0) {
+                fields = project(rows[i].fields, opt.columns)
+                text = encode(fields, keys, false, opt.asJson)?
+                if (opt.sort < 0) {
+                    stageRow(text, emitted && opt.asJson)?
+                    emitted = true
+                } else {
+                    key = ""
+                    if (rows[i].fields[opt.sort].trim() != "") key = json.encode(number(rows[i], opt.sort, record, header)?)?
+                    Push(0, key, text)?
+                }
+                continue
+            }
+            g = 0
+            if (opt.group >= 0) {
+                label = rows[i].fields[opt.group].clone()
+                g = lookup.get_or(label, -1).as_int()?
+                if (g < 0) {
+                    g = groups.len()
+                    if (g >= 4096) fail "more than 4096 groups"
+                    labelBytes += label.byte_len()
+                    if (labelBytes > 8388608) fail "group labels exceed 8 MiB"
+                    lookup[label] = g
+                    labels = labels.push(label)
+                    empty = Initial()
+                    groups = groups.push(empty)
+                }
+            }
+            if (rows[i].fields[opt.value].trim() == "") {
+                groups[g].missing += 1
+            } else {
+                x = number(rows[i], opt.value, record, header)?
+                groups[g] = Observe(groups[g].clone(), x)
+                key = json.encode(x)?
+                wire = str(g) + "," + key.clone() + "\n"
+                Push(g, key, wire)?
+            }
+        }
+        if (offset == size) break
+        block = batch(source, offset, size)?
+        offset += block.byte_len()
+        rows = ReadCsv(block)?
+    }
+    if (opt.value >= 0) {
+        summaries(groups, labels, keys, opt)?
+    } else if (opt.sort >= 0) {
+        Replay(true, opt.asJson)?
+        while (true) {
+            part = Next()?
+            if (part == "") break
+            Stage(part)?
+        }
+    }
+    if (opt.asJson) Stage("]\n")?
+    return ok(null)
+}
+
+fn main(): null! {
+    args = cli.args()?
+    if (args.len() == 0 || args[0] == "--help") {
+        println("csv-stream INPUT [--where COLUMN TEXT] [--min COLUMN N] [--max COLUMN N]")
+        println("  [--select COLUMN ... | --value COLUMN [--group COLUMN]]")
+        println("  [--sort COLUMN [--desc]] [--format csv|json] [-o NEW_FILE]")
+        return ok(null)
+    }
+    cwd = fs.cwd()?
+    source = absolute(cwd, args[0].clone())?
+    size = fs.size(source)?
+    if (size == 0) fail "missing CSV header"
+    head = batch(source, 0, size)?
+    offset = head.byte_len()
+    if (head.starts_with("﻿")) head = head.slice(1, head.len())?
+    first = ReadCsv(head)?
+    if (first.len() == 0) fail "missing CSV header"
+    opt = Parse(first[0].fields, args)?
+    dest = ""
+    if (opt.path != "") dest = absolute(cwd, opt.path.clone())?
+    Begin(opt.value >= 0, opt.descending)?
+    try {
+        run(source, size, first, offset, opt)?
+    } catch (e) {
+        Close(false, "")?
+        fail e.message
+    }
+    return Close(true, dest)
+}

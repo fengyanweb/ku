@@ -1,0 +1,38 @@
+// Only the declaration reader owns these strings. Its lookup tables store
+// one-based indices, not pointers into a possibly relocated vector.
+import { LinkPlanJsonControls, LinkPlanJsonText } from "./interop_record.ku"
+
+struct DeclarationText {
+    name: str
+    spelling: str
+}
+
+// The private document is decoded immediately and is only used for named
+// lookups. There is exactly one row per name within each namespace.
+fn declarationSection(&rows: [DeclarationText], &controls: str): str! {
+    text = "{"
+    i = 0
+    while (i < rows.len()) {
+        name = LinkPlanJsonText(rows[i].name.clone(), controls)?
+        value = LinkPlanJsonText(rows[i].spelling.clone(), controls)?
+        if (i != 0) { text += "," }
+        if (text.byte_len() + name.byte_len() + value.byte_len() > 999998) {
+            fail { domain: "json", code: "stringify_error", message: "json.stringify output is too large" }
+        }
+        text += name + ":" + value
+        i = i + 1
+    }
+    return ok(text + "}")
+}
+
+fn DeclarationDocument(&aliases: [DeclarationText], &functions: [DeclarationText]): str! {
+    controls = LinkPlanJsonControls()?
+    left = declarationSection(aliases, controls)?
+    right = declarationSection(functions, controls)?
+    prefix = "{\"aliases\":"
+    middle = ",\"functions\":"
+    if (prefix.byte_len() + left.byte_len() + middle.byte_len() + right.byte_len() >= 1000000) {
+        fail { domain: "json", code: "stringify_error", message: "json.stringify output is too large" }
+    }
+    return ok(prefix + left + middle + right + "}")
+}

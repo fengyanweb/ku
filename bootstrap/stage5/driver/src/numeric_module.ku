@@ -1,0 +1,206 @@
+import { TaskClientUnits } from "./task_client.ku"
+import { HttpServiceUnits } from "./http_entry.ku"
+// Validate every declaration before emitting the reachable module.
+import { fs } from "std"
+import { Parent, Count, Split } from "./common.ku"
+import { Run, Lines } from "./host.ku"
+import { Unit, ParseUnit } from "./plan.ku"
+import { Op, Operands, NumericSignatures as signatures, NumericHeader as header, NumericSymbol as symbol } from "./numeric.ku"
+import { Lowered, NumericLower as lower } from "./numeric_lower.ku"
+
+struct ScalarTraceRow {
+    first:int
+    function:int
+    result:str
+    types:[str]
+}
+
+fn allowed(&kind: str): bool {
+    return kind == "String" || kind == "Int" || kind == "Bool" || kind == "Float" || kind == "TypeName" ||
+    kind == "TypeUnion" || kind == "Null" || kind == "Variable" || kind == "Unary" || kind == "Binary" ||
+    kind == "Call" || kind == "ExprStmt" || kind == "Print" || kind == "VarDecl" ||
+    kind == "Assign" || kind == "Parameter" || kind == "Function" || kind == "Program" ||
+    kind == "Return" || kind == "CompoundAssign" || kind == "If"
+}
+
+fn readOps(&file: str): [Op]! {
+    rows: [Op] = []
+    empty: [Op] = []
+    offset = 0
+    tagged = false
+    textType = false
+    linkedStrings = false
+    hasText = false
+    append = false
+    chunk = Lines(file, offset)?
+    while (chunk != "") {
+        offset += chunk.byte_len()
+        for line in Split(chunk, "\n") {
+            if (line == "") continue
+            row = json.decode(line)?
+            id = row["id"]?.as_int()?
+            if (id != rows.len() + 1 || id > 4096) fail "invalid numeric IR size"
+            kind = row["kind"]?.as_str()?
+            name = row["text"]?.as_str()?
+            if (!allowed(kind) && !(kind == "Field" && name == "clone")) return ok(empty)
+            if ((kind == "Function" || kind == "Parameter" || kind == "VarDecl" || kind == "Assign") &&
+            name.starts_with("__ku_") && !name.starts_with("__ku_import") && !name.starts_with("__ku_ns")) {
+                fail "reserved name " + name
+            }
+            if (kind == "TypeName" && name != "float" && name != "int" && name != "bool" && name != "null" && name != "str") return ok(empty)
+            if (kind == "Float" || kind == "TypeUnion" || (kind == "TypeName" && name == "float")) tagged = true
+            args = Operands(row["args"]?, id)?
+            if (kind == "TypeName" && name == "str") textType = true
+            if (kind == "String") hasText = true
+            if (kind == "CompoundAssign" && name == "+") append = true
+            // Leave untagged dynamic concatenation with the owning backend.
+            if (kind == "CompoundAssign" || (kind == "Binary" && name == "+" &&
+                (rows[args[0]].kind != "String" || rows[args[1]].kind != "String"))) linkedStrings = true
+            sections = row["regions"]?
+            count = Count(sections, "[")?
+            body: [int] = []
+            other: [int] = []
+            if (kind == "If") {
+                if (count != 2 || args.len() != 1) fail "invalid numeric branch"
+                body = Operands(sections[0]?, id)?
+                other = Operands(sections[1]?, id)?
+            } else if (kind == "Binary" && (name == "&&" || name == "||")) {
+                if (count != 1 || args.len() != 1) fail "invalid conditional operand"
+                body = Operands(sections[0]?,id)?
+                if (body.len() != 1 || body[0] != id-2 || args[0] >= body[0]) fail "invalid short-circuit region"
+            } else if (kind == "Function") {
+                if (count != 1) fail "invalid numeric function"
+                body = Operands(sections[0]?, id)?
+            } else if (count != 0) return ok(empty)
+            node = Op { kind:kind,text:name,value:row["value"]?.as_int()?,args:args,body:body,other:other,
+                start:row["span"]?[0]?.as_int()? }
+            rows = rows.push(node)
+        }
+        chunk = Lines(file, offset)?
+    }
+    if (!tagged && (!textType || linkedStrings)) {
+        // The linked core emits dynamic concatenations. Reuse the same
+        // branch joins, moves and borrow lifetimes for append operands.
+        if (append && (textType || hasText)) {
+            funcs = signatures(rows)?
+            start = 0
+            for f in funcs.len() {
+                lower(rows,funcs,f,start,true)?
+                start = funcs[f].node+1
+            }
+        }
+        return ok(empty)
+    }
+    if (rows.len() == 0 || rows[rows.len()-1].kind != "Program") fail "missing numeric program"
+    return ok(rows)
+}
+
+// Emitted calls carry the same depth budget as Stage 0. Validate every
+// declaration, but include only reachable definitions in the C module.
+fn moduleUnit(&ops: [Op], &path: str, &runtime: str, &work: str): Unit! {
+    funcs = signatures(ops)?
+    if (funcs.len() > 128) fail "numeric call graph too large"
+    lowered: [Lowered] = []
+    live: [bool] = []
+    start = 0
+    root = 0
+    ir = "["
+    for i in funcs.len() {
+        body = lower(ops,funcs,i,start,false)?
+        if (funcs[i].node != start + body.types.len()) fail "invalid numeric region boundary"
+        if (i != 0) ir += ","
+        ir += json.encode(ScalarTraceRow{first:start+1, function:funcs[i].node+1, result:funcs[i].result.clone(),
+            types:body.types.clone()})?
+        start = funcs[i].node + 1
+        lowered = lowered.push(body)
+        if (funcs[i].name == "main") root = i
+        live = live.push(funcs[i].name == "main")
+    }
+    for pass in funcs.len() {
+        changed = false
+        for i in funcs.len() {
+            for j in lowered[i].called.clone() {
+                if (live[i] && !live[j]) {
+                    live[j] = true
+                    changed = true
+                }
+            }
+        }
+        if (!changed) break
+    }
+    code = ""
+    for i in ops.len() {
+        if (ops[i].kind == "String" || (ops[i].text == "str" &&
+        (ops[i].kind == "TypeName" || ops[i].kind == "Variable"))) {
+            code = "#define KU_NUM_TEXT 1\n"
+            break
+        }
+    }
+    code += "#include \"numeric.h\"\n"
+    for i in funcs.len() {
+        if (live[i]) code += header(funcs[i]) + ";\n"
+    }
+    for i in funcs.len() {
+        if (live[i]) code += lowered[i].code.clone()
+    }
+    if (code.byte_len() > 1000000 || ir.byte_len() > 1000000) fail "numeric module too large"
+    node = funcs[root].node
+    plan = "{\"schema\":\"ku-bootstrap-link-plan-v1\",\"mode\":\"numeric\",\"export\":{\"source_path\":"
+    + json.encode(path.clone())? + ",\"node\":" + str(node+1) + ",\"source_name\":\"main\",\"symbol\":\""
+    + symbol(node) + "\",\"signature\":{\"parameters\":[],\"result\":{\"kind\":\"Builtin\",\"source_name\":\"null\","
+    + "\"source_path\":null,\"node\":0,\"c_type\":\"uint8_t\",\"passing\":\"value\"},\"returns_result\":false}},\"dependencies\":[]}"
+    unit = ParseUnit(plan,code)?
+    unit.headers = [runtime.clone()+"/numeric.h",runtime.clone()+"/checked_int.h",runtime.clone()+"/dtoa.h"]
+    fs.write_new(work.clone()+"/scalar-ir",ir+"]")?
+    return ok(unit)
+}
+
+fn NumericModule(&bin: str, &core: str, &source: str, &path: str, &work: str): [Unit]! {
+    empty: [Unit] = []
+    text = fs.read(source.clone()+"/"+path.clone())?
+    // A cheap negative filter only. Selection is based on the parsed types
+    // and expression forms. Imports and dynamic resources opt out.
+    if (!text.contains("float") && !text.contains(".") && !text.contains("|") && !text.contains("+=") && !text.contains("str")) return ok(empty)
+    // A cheap prefilter only. The declared tree and namespace decide.
+    httpText=text.contains("std") && text.contains("http")
+    client=httpText && text.contains("async") && text.contains("request")
+    service=httpText && text.contains("listen")
+    scratch = work.clone()+"/numeric"
+    fs.mkdir(scratch.clone())?
+    fs.write_new(scratch.clone()+"/module.ku",text)?
+    // Respect declared unions before any closed-call specialization.
+    fs.write_new(scratch.clone()+"/mode","declared")?
+    file = work.clone()+"/scalar-flow"
+    Run([bin.clone()+"/ku-flow"],scratch,file,60)?
+    if (service) {
+        httpUnits=HttpServiceUnits(file,path,Parent(core)?+"/runtime",work)?
+        if (httpUnits.len()!=0) return ok(httpUnits)
+    }
+    if (client) {
+        taskUnits=TaskClientUnits(file,path,source,core,work)?
+        if (taskUnits.len()!=0) return ok(taskUnits)
+    }
+    ops = readOps(file)?
+    if (ops.len() == 0) return ok(empty)
+    unit = moduleUnit(ops,path,Parent(core)?+"/runtime",work)?
+    return ok([unit])
+}
+
+fn ServiceShape(&bin:str,&core:str,&source:str,&path:str,&work:str):[Unit]! {
+    text=fs.read(source.clone()+"/"+path.clone())?
+    empty:[Unit]=[]
+    httpText=text.contains("std") && text.contains("http")
+    client=httpText && text.contains("async") && text.contains("request")
+    if (!client && (!httpText || !text.contains("listen"))) return ok(empty)
+    scratch=work.clone()+"/http-declared"
+    fs.mkdir(scratch.clone())?
+    fs.write_new(scratch.clone()+"/module.ku",text)?
+    fs.write_new(scratch.clone()+"/mode","declared")?
+    file=work.clone()+"/http-ops"
+    Run([bin.clone()+"/ku-flow"],scratch,file,60)?
+    if (client) {
+        taskUnits=TaskClientUnits(file,path,source,core,work)?
+        if (taskUnits.len()!=0) return ok(taskUnits)
+    }
+    return HttpServiceUnits(file,path,Parent(core)?+"/runtime",work)
+}

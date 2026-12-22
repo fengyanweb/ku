@@ -1,0 +1,116 @@
+/* Owned arguments, immediate checked awaits, no outstanding lexical groups. */
+static uint32_t ku_task_frame_@ID@_check(void* storage,size_t bytes,uint32_t abi) {
+  if (abi!=KU_TASK_FRAME_ABI_VERSION) return KU_TASK_FRAME_ABI_MISMATCH;
+  if (sizeof(@FRAME@)>16384u) return KU_TASK_FRAME_LIMIT;
+  if (!ku_task_frame_storage_valid(storage,bytes,sizeof(@FRAME@),KU_TASK_FRAME_ALIGNOF(@FRAME@)))
+    return KU_TASK_FRAME_INVALID_STORAGE;
+  @FRAME@* frame=(@FRAME@*)storage;
+  KuTaskFrameHeaderV1* h=&frame->header;
+  if (h->abi_version!=abi) return KU_TASK_FRAME_ABI_MISMATCH;
+  if (h->storage_size!=sizeof(*frame) || h->function_id!=UINT64_C(@ID@)) return KU_TASK_FRAME_INVALID_STORAGE;
+  if (h->running || (h->status>KU_TASK_FRAME_TIMED_OUT && h->status!=KU_TASK_FRAME_EXIT_STAGED)
+      || h->result_initialized>1u || h->state>=@STATES@u
+      || (h->cleanup_state!=UINT32_MAX && h->cleanup_state>=@STATES@u)
+      || (h->initialized & ~UINT64_C(@SLOT_MASK@))
+      || frame->scope_exit_active || frame->scope_exit_id || frame->scope_exit_deadline)
+    return KU_TASK_FRAME_INVALID_STATE;
+  if (h->status==KU_TASK_FRAME_EXIT_STAGED && (!h->result_initialized || h->cleanup_state!=UINT32_MAX
+      || (h->exit_class!=KU_TASK_EXIT_USER_RESULT && h->exit_class!=KU_TASK_EXIT_RUNTIME_FAILURE)
+      || h->has_exit_deadline>1u || (!h->has_exit_deadline && h->exit_deadline)
+      || (h->has_exit_deadline && h->exit_deadline==UINT64_MAX)
+      || (h->exit_class==KU_TASK_EXIT_USER_RESULT && (h->has_exit_deadline || h->exit_deadline))))
+    return KU_TASK_FRAME_INVALID_STATE;
+  return KU_TASK_FRAME_OK;
+}
+static uint32_t ku_task_frame_@ID@_init(void* storage,size_t bytes,uint32_t abi@PARAM_DECLS@) {
+  if (abi!=KU_TASK_FRAME_ABI_VERSION) return KU_TASK_FRAME_ABI_MISMATCH;
+  if (sizeof(@FRAME@)>16384u) return KU_TASK_FRAME_LIMIT;
+  if (!ku_task_frame_storage_valid(storage,bytes,sizeof(@FRAME@),KU_TASK_FRAME_ALIGNOF(@FRAME@)))
+    return KU_TASK_FRAME_INVALID_STORAGE;
+  if (!ku_task_frame_zero_bytes(storage,sizeof(@FRAME@))) return KU_TASK_FRAME_INVALID_STATE;
+  size_t owned=0;
+  KuTaskAdapterBufferV1 region={storage,bytes,0};
+  if (ku_stage_inputs_@ID@(NULL,&region,1u,&owned@PARAM_ARGS@)!=KU_TASK_DRIVER_OK)
+    return KU_TASK_FRAME_INVALID_ARGUMENT;
+  @FRAME@* frame=(@FRAME@*)storage;
+  frame->header.abi_version=abi;
+  frame->header.storage_size=sizeof(*frame);
+  frame->header.function_id=UINT64_C(@ID@);
+  frame->header.cleanup_state=UINT32_MAX;
+@INIT@
+  return KU_TASK_FRAME_OK;
+}
+static uint32_t ku_task_frame_@ID@_resume(void* storage,size_t bytes,uint32_t abi,const KuTaskFrameClockV1* clock) {
+  uint32_t checked=ku_task_frame_@ID@_check(storage,bytes,abi);
+  if (checked!=KU_TASK_FRAME_OK) return checked;
+  @FRAME@* frame=(@FRAME@*)storage;
+  if (ku_task_frame_is_terminal(frame->header.status) || frame->header.status==KU_TASK_FRAME_EXIT_STAGED)
+    return frame->header.status;
+  if (!clock || !clock->now_ms || !clock->host) return KU_TASK_FRAME_INVALID_ARGUMENT;
+  frame->header.running=1;
+  return ku_task_frame_@ID@_drive(frame,clock,0);
+}
+static uint32_t ku_task_frame_@ID@_finish_exit_values(void* storage,size_t bytes,uint32_t abi) {
+  uint32_t checked=ku_task_frame_@ID@_check(storage,bytes,abi);
+  if (checked!=KU_TASK_FRAME_OK) return checked;
+  @FRAME@* frame=(@FRAME@*)storage;
+  if (frame->header.status!=KU_TASK_FRAME_EXIT_STAGED || (frame->header.initialized & UINT64_C(@TASK_MASK@)))
+    return KU_TASK_FRAME_INVALID_STATE;
+  frame->header.running=1;
+  ku_stage_release_@ID@(frame);
+  frame->header.status=KU_TASK_FRAME_READY;
+  frame->header.running=0;
+  return KU_TASK_FRAME_OK;
+}
+static void ku_stage_discard_@ID@(@FRAME@* frame) {
+  ku_stage_release_@ID@(frame);
+  if (frame->header.result_initialized) {
+    frame->header.result_initialized=0;
+    ku_result_drop_@SUFFIX@(&frame->result);
+  }
+}
+static uint32_t ku_task_frame_@ID@_terminate(void* storage,size_t bytes,uint32_t abi,uint32_t reason,
+    uint64_t deadline,const KuTaskFrameClockV1* clock) {
+  uint32_t checked=ku_task_frame_@ID@_check(storage,bytes,abi);
+  if (checked!=KU_TASK_FRAME_OK) return checked;
+  if (reason!=KU_TASK_FRAME_CANCELLED && reason!=KU_TASK_FRAME_TIMED_OUT) return KU_TASK_FRAME_INVALID_ARGUMENT;
+  @FRAME@* frame=(@FRAME@*)storage;
+  if (frame->header.initialized & UINT64_C(@TASK_MASK@)) return KU_TASK_FRAME_INVALID_STATE;
+  if (ku_task_frame_is_terminal(frame->header.status)) return frame->header.status;
+  if (!clock || !clock->now_ms) return KU_TASK_FRAME_INVALID_ARGUMENT;
+  frame->header.status=reason;
+  frame->header.cleanup_deadline_ms=deadline;
+  frame->header.running=1;
+  if (frame->header.cleanup_state!=UINT32_MAX) {
+    frame->header.state=frame->header.cleanup_state;
+    return ku_task_frame_@ID@_drive(frame,clock,1);
+  }
+  if (clock->now_ms(clock->context)>=deadline) frame->header.cleanup_timed_out=1;
+  ku_stage_discard_@ID@(frame);
+  frame->header.running=0;
+  return frame->header.status;
+}
+static uint32_t ku_task_frame_@ID@_take_result(void* storage,size_t bytes,uint32_t abi,@RESULT@* output) {
+  uint32_t checked=ku_task_frame_@ID@_check(storage,bytes,abi);
+  if (checked!=KU_TASK_FRAME_OK) return checked;
+  @FRAME@* frame=(@FRAME@*)storage;
+  if (frame->header.status!=KU_TASK_FRAME_READY || !frame->header.result_initialized)
+    return KU_TASK_FRAME_INVALID_STATE;
+  if (!ku_task_frame_storage_valid(output,sizeof(*output),sizeof(*output),KU_TASK_FRAME_ALIGNOF(@RESULT@))
+      || ku_task_frame_ranges_overlap(storage,bytes,output,sizeof(*output))) return KU_TASK_FRAME_INVALID_ARGUMENT;
+@OUTPUT_ALIASES@
+  if (!(@EMPTY_RESULT@)) return KU_TASK_FRAME_INVALID_ARGUMENT;
+  *output=ku_result_move_@SUFFIX@(&frame->result);
+  frame->header.result_initialized=0;
+  return KU_TASK_FRAME_OK;
+}
+static uint32_t ku_task_frame_@ID@_destroy(void* storage,size_t bytes,uint32_t abi) {
+  uint32_t checked=ku_task_frame_@ID@_check(storage,bytes,abi);
+  if (checked!=KU_TASK_FRAME_OK) return checked;
+  @FRAME@* frame=(@FRAME@*)storage;
+  if (!ku_task_frame_is_terminal(frame->header.status) || (frame->header.initialized & UINT64_C(@TASK_MASK@)))
+    return KU_TASK_FRAME_INVALID_STATE;
+  ku_stage_discard_@ID@(frame);
+  frame->header.status=KU_TASK_FRAME_DESTROYED;
+  return KU_TASK_FRAME_OK;
+}

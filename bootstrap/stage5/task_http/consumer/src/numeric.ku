@@ -1,0 +1,375 @@
+// Scalar-only modules use tagged values for floats and unions. Text
+// descriptors borrow static bytes or retain the value to format.
+// Types decide legality, tags decide arithmetic. In particular, a checked
+// expression of static type float may carry an int through a union call.
+import { string, bytes } from "std"
+import { Count } from "./common.ku"
+
+struct Op {
+    kind: str
+    text: str
+    value: int
+    args: [int]
+    body: [int]
+    other: [int]
+    start: int
+}
+
+struct Signature {
+    node: int
+    name: str
+    args: [int]
+    result: str
+    implicit: bool
+}
+
+fn Operands(items: KuValue, parent: int): [int]! {
+    result: [int] = []
+    for i in Count(items, "[")? {
+        id = items[i]?.as_int()?
+        if (id < 1 || id >= parent) fail "numeric IR has an invalid operand"
+        result = result.push(id - 1)
+    }
+    return ok(result)
+}
+
+// Same rule as is_constant_name in the checked frontend.
+fn Immutable(&node: Op): bool {
+    if (node.kind == "Parameter") return true
+    letter = false
+    for ch in node.text.clone().chars() {
+        if ("ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(ch)) letter = true
+        else if (!"_0123456789".contains(ch)) return false
+    }
+    return letter
+}
+
+fn NumericTypeOf(&ops: [Op], i: int): str! {
+    if (ops[i].kind == "TypeName") return ok(ops[i].text.clone())
+    if (ops[i].kind != "TypeUnion" || ops[i].args.len() < 2) fail "expected scalar or numeric union at byte " + str(ops[i].start)
+    // Canonical order makes widening and duplicate members independent
+    // of how a flat union was written in the declaration.
+    integer = false
+    decimalValue = false
+    textual = false
+    boolean = false
+    nullable = false
+    for j in ops[i].args.clone() {
+        if (ops[j].kind != "TypeName") fail "expected flat scalar union"
+        if (ops[j].text == "int") integer = true
+        else if (ops[j].text == "float") decimalValue = true
+        else if (ops[j].text == "bool") boolean = true
+        else if (ops[j].text == "str") textual = true
+        else if (ops[j].text == "null") nullable = true
+        else fail "unknown scalar type"
+    }
+    members = ""
+    if (integer) members = "int"
+    if (decimalValue) {
+        if (members != "") members += "|"
+        members += "float"
+    }
+    if (boolean) {
+        if (members != "") members += "|"
+        members += "bool"
+    }
+    if (textual) {
+        if (members != "") members += "|"
+        members += "str"
+    }
+    if (nullable) {
+        if (members != "") members += "|"
+        members += "null"
+    }
+    return ok(members)
+}
+
+fn NumericAccepts(&expected: str, &actual: str): bool {
+    if (actual == expected) return true
+    if (actual == "" || !expected.contains("|")) return false
+    return (!actual.contains("int") || expected.contains("int")) &&
+    (!actual.contains("float") || expected.contains("float")) &&
+    (!actual.contains("str") || expected.contains("str")) &&
+    (!actual.contains("bool") || expected.contains("bool")) &&
+    (!actual.contains("null") || expected.contains("null"))
+}
+
+fn NumericSignatures(&ops: [Op]): [Signature]! {
+    funcs: [Signature] = []
+    seen = {}
+    for i in ops[ops.len()-1].args.clone() {
+        name = ops[i].text.clone()
+        if (ops[i].kind != "Function") fail "expected distinct numeric functions"
+        if (seen.get_or(name,0) != 0) fail "expected distinct numeric functions"
+        seen[name] = 1
+        args: [int] = []
+        result = ""
+        for j in ops[i].args.clone() {
+            if (result != "" || name == "main") fail "invalid numeric signature for " + name
+            if (ops[j].kind == "Parameter") {
+                // Values and views have the same immutable representation.
+                // The flow check below enforces the source passing mode.
+                if ((ops[j].value != 0 && ops[j].value != 1) || ops[j].args.len() != 1) fail "invalid numeric parameter"
+                NumericTypeOf(ops,ops[j].args[0])?
+                args = args.push(j)
+            } else {
+                result = NumericTypeOf(ops,j)?
+            }
+        }
+        // An implicit procedure may fall through. Check every return in
+        // lower before publishing the module, including unreachable bodies.
+        implicit = result == ""
+        if (implicit && name != "main") result = "null"
+        funcs = funcs.push(Signature {node:i,name:name,args:args,result:result,implicit:implicit})
+    }
+    if (seen.get_or("main",0) == 0) fail "missing numeric entry"
+    return ok(funcs)
+}
+
+fn Operation(&op: str): str! {
+    if (op == "+") return ok("add")
+    if (op == "-") return ok("sub")
+    if (op == "*") return ok("mul")
+    if (op == "/") return ok("div")
+    if (op == "%") return ok("rem")
+    if (op == "<") return ok("lt")
+    if (op == "<=") return ok("le")
+    if (op == ">") return ok("gt")
+    if (op == ">=") return ok("ge")
+    if (op == "==") return ok("eq")
+    if (op == "!=") return ok("ne")
+    fail "unsupported numeric operator"
+}
+
+fn BinaryType(&op: str, &a: str, &b: str): str! {
+    if (op == "==" || op == "!=") {
+        if (a == "null" && b.contains("null")) return ok("bool")
+        if (!NumericAccepts(a,b)) fail "numeric equality type mismatch"
+        return ok("bool")
+    }
+    if (a.contains("str") || b.contains("str")) fail "expected numeric operands"
+    if (a.contains("bool") || b.contains("bool") || a.contains("null") || b.contains("null")) fail "expected numeric operands"
+    if (op == "<" || op == "<=" || op == ">" || op == ">=") return ok("bool")
+    if (a == "int" && b == "int") return ok("int")
+    if (op == "%") fail "remainder requires integers"
+    return ok("float")
+}
+
+// Never splice identifiers or unchecked source bytes into C.
+fn decimal(&token: str): str! {
+    point = 0
+    if (token.byte_len() > 308) fail "numeric literal exceeds the decimal subset"
+    for ch in token.clone().chars() {
+        if (ch == ".") { point += 1 }
+        else if (!"0123456789".contains(ch)) fail "expected decimal digits"
+    }
+    if (point != 1 || token.starts_with(".") || token.ends_with(".")) fail "invalid decimal"
+    return ok(token.clone())
+}
+
+fn NumericSlot(i:int): str { return "n" + str(i+1) }
+fn NumericSymbol(i:int): str { return "ku_number_" + str(i+1) }
+
+fn NumericHeader(&sig: Signature): str {
+    if (sig.name == "main") return "uint8_t " + NumericSymbol(sig.node) + "(void)"
+    value = "static KuNum " + NumericSymbol(sig.node) + "(unsigned depth"
+    for j in sig.args.len() {
+        value += ",KuNum " + NumericSlot(sig.args[j])
+    }
+    return value + ")"
+}
+
+
+// A fact is indexed by declaration, never by spelling. The declared type
+// remains the write contract. 1 means null, 2 present, 0 unknown. A separate
+// ownership column uses 3 for moves and 0 for a live owner.
+struct BranchFacts {
+    before: [int]
+    alternate: [int]
+    first: [int]
+}
+
+fn NumericNullSubject(&ops: [Op], index: int): int! {
+    if (ops[index].kind != "Binary") return ok(0)
+    if (ops[index].text != "==" && ops[index].text != "!=") return ok(0)
+    left = ops[index].args[0]
+    right = ops[index].args[1]
+    subject = -1
+    if (ops[left].kind == "Null" && ops[right].kind == "Variable") subject = right
+    if (ops[right].kind == "Null" && ops[left].kind == "Variable") subject = left
+    if (subject < 0) return ok(0)
+    return ok(subject+1)
+}
+
+// The RHS runs only for a true AND prefix or a false OR prefix.
+// A user call on the right invalidates assumptions about the left for
+// a following statement, just as in the reference nullability checker.
+fn NumericConditioned(&ops: [Op], index: int, truth: bool, start: int, &columns: [int],
+    prior: [int]): [int]! {
+    state = prior
+    if (state.len() == 1) return ok(state)
+    first = index+1
+    if (!truth) first = 0-first
+    work = [first]
+    size = 1
+    visited = 0
+    while (size > 0) {
+        visited += 1
+        if (visited > ops.len()) fail "unexpected duplicate condition"
+        size -= 1
+        at = work[size]
+        assume = at > 0
+        if (!assume) at = 0-at
+        at -= 1
+        while (ops[at].kind == "Unary" && ops[at].text == "!") {
+            assume = !assume
+            at = ops[at].args[0]
+        }
+        if (ops[at].kind == "Binary" && ((ops[at].text == "&&" && assume) ||
+        (ops[at].text == "||" && !assume))) {
+            left = ops[at].args[0]
+            right = ops[at].body[0]
+            call = false
+            for i in right-left {
+                if (ops[left+1+i].kind == "Call") { call = true break }
+            }
+            sign = 1
+            if (!assume) sign = 0-1
+            work[size] = sign*(right+1)
+            size += 1
+            if (!call) {
+                if (size == work.len()) work = work.push(0)
+                work[size] = sign*(left+1)
+                size += 1
+            }
+        } else {
+            column = columns[at-start]
+            if (column > 0) {
+                state[column] = 2
+                if (assume == (ops[at].text == "==")) state[column] = 1
+            }
+        }
+    }
+    return ok(state)
+}
+
+fn NumericReadType(&declared: str, fact: int): str! {
+    if (!declared.ends_with("|null") || fact == 0) return ok(declared.clone())
+    if (fact == 1) return ok("null")
+    return string.slice(declared.clone(),0,declared.len()-5)
+}
+
+// Only immutable, static spans and deferred scalar formatting can enter
+// this path. Emit bytes rather than interpolating source text into C.
+fn TextLiteral(index:int, &value:str): str! {
+    data = bytes.from_str(value.clone())?
+    name = "ku_const_" + str(index)
+    code = "    static const uint8_t " + name + "[] = {"
+    for i in data.len() { code += str(data.get(i)?) + "," }
+    return ok(code + "0};\n")
+}
+
+// A static representation does not make a source-level owner Copy. Mark
+// takes before the read pass, so nested calls consume in evaluation order.
+// A borrowed parameter is a view even when its actual payload is an int.
+fn NumericTextTakes(&ops:[Op], &funcs:[Signature], start:int, end:int): [int]! {
+    indices = {}
+    for f in funcs.len() {
+        key = funcs[f].name.clone()
+        after = f + 1
+        indices[key] = after
+    }
+    takes: [int] = []
+    for i in end-start { takes = takes.push(0) }
+    for k in end - start {
+        j = start+k
+        kind = ops[j].kind.clone()
+        count = ops[j].args.len()
+        if (count > 0 && (kind == "VarDecl" || kind == "Assign" || kind == "Return" || kind == "CompoundAssign")) {
+            takes[ops[j].args[count-1]-start] = 1
+        }
+        if (kind == "Call" && count > 1) {
+            target = ops[j].args[0]
+            if (ops[target].kind != "Variable") continue
+            name = ops[target].text.clone()
+            after = indices.get_or(name,0).as_int()?
+            f = after - 1
+            if (f < 0 || funcs[f].args.len()+1 != count) continue
+            for a in funcs[f].args.len() {
+                // 1 consumes. A negative marker holds a view until that
+                // particular call returns, including nested argument calls.
+                at = ops[j].args[a+1]-start
+                if (ops[funcs[f].args[a]].value == 1) takes[at] = 0-j-1
+                else takes[at] = 1
+            }
+        }
+    }
+    return ok(takes)
+}
+
+struct ScalarCall {
+    ty: str
+    output: str
+    code: str
+}
+
+// Keep call validation and argument lowering separate from the branch
+// merge loop. Helpers borrow the module, with no copies of the call graph.
+fn NumericScalarCall(at:int, &ops:[Op], &funcs:[Signature], &args:[int], &types:[str], start:int): ScalarCall! {
+    code = ""
+    output = ""
+    ty = ""
+    if (at == -3) {
+        if (args.len() != 1) fail "clone expects no arguments"
+        origin = ops[args[0]].args[0]
+        ty = types[origin-start].clone()
+        output = NumericSlot(origin)
+    } else if (at == -2) {
+        if (args.len() != 2 || types[args[1]-start] == "") fail "expected one scalar for str"
+        ty = "str"
+        output = "ku_n_str(" + NumericSlot(args[1]) + ")"
+    } else if (at == -1) {
+        if (args.len() != 2 || types[args[1]-start] == "") fail "expected one scalar for println"
+        code += "    ku_n_print(" + NumericSlot(args[1]) + ",true);\n"
+        // println has a null value even when used as a subexpression.
+        ty = "null"
+        output = "ku_n_null()"
+    } else {
+        if (at < 1) fail "value is not callable"
+        f = at-1
+        if (funcs[f].args.len()+1 != args.len()) fail "argument count mismatch"
+        output = NumericSymbol(funcs[f].node) + "(depth+1"
+        for k in funcs[f].args.len() {
+            arg = args[k+1]
+            if (!NumericAccepts(NumericTypeOf(ops,ops[funcs[f].args[k]].args[0])?,types[arg-start])) fail "argument type mismatch"
+            output += "," + NumericSlot(arg)
+        }
+        output += ")"
+
+        ty = funcs[f].result.clone()
+    }
+    return ok(ScalarCall {ty:ty,output:output,code:code})
+}
+
+fn LiteralValue(&node:Op): ScalarCall! {
+    kind = node.kind.clone()
+    text = node.text.clone()
+    ty = ""
+    output = ""
+    if (kind == "Null") {
+        ty = "null"
+        output = "ku_n_null()"
+    } else if (kind == "Int") {
+        ty = "int"
+        if (node.value < 0) fail "invalid integer literal"
+        output = "ku_n_i(INT64_C(" + str(node.value) + "))"
+    } else if (kind == "Float") {
+        ty = "float"
+        output = "ku_n_f(" + decimal(text)? + ")"
+    } else if (kind == "Bool") {
+        ty = "bool"
+        if (text != "true" && text != "false") fail "invalid boolean"
+        output = "ku_n_b(" + text + ")"
+    } else fail "invalid scalar literal"
+    return ok(ScalarCall {ty:ty,output:output,code:""})
+}

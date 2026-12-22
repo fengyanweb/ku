@@ -1,0 +1,346 @@
+--- a/bootstrap/semantics/scalar_int_calls.ku
++++ b/bootstrap/semantics/scalar_int_calls.ku
+@@ -268,3 +268,45 @@
+     second = boundChild(nodes, edges, branch, 2)
+     return narrowingArm(nodes, edges, first, low, high, pivot) && narrowingArm(nodes, edges, second, low, high, pivot)
+ }
++
++// Keep simple counted loops on their existing lowering. For a cursor
++// advanced inside the body, require a positive unconditional step and
++// check every write, including those nested below branches. A continue
++// must be immediately preceded by its own step. AST nodes are postorder.
++fn AdvancingRange(&nodes: [Node], &edges: [int], &loop: Node, &low: str, &high: str): bool {
++    if (loop.edge_count < 3) { return false }
++    last = boundChild(nodes, edges, loop, loop.edge_count - 1)
++    counted = last.kind == "Assign" && last.text == low
++    skips = false
++    direct = false
++    limit = loop.edge_count - 1
++    index = 0
++    while (index < limit) {
++        item = boundChild(nodes, edges, loop, index + 1)
++        if (item.kind == "Assign" && item.text == low) { direct = true }
++        index = index + 1
++    }
++    if (!direct) { return false }
++    start = edges[loop.first_edge]
++    end = edges[loop.first_edge + limit] - start
++    stepped = false
++    position = 0
++    while (position < end) {
++        n = nodes[start + position].clone()
++        if (n.kind == "Continue") {
++            if (!stepped) { return false }
++            skips = true
++        }
++        stepped = false
++        if (n.text == low || n.text == high) {
++            if (n.kind == "Assign") {
++                if (n.text == high || !narrowingArm(nodes, edges, n, low, high, "")) { return false }
++                stepped = true
++            } else if (n.kind == "VarDecl" || n.kind == "ObjectDestructureLocal" || n.kind == "For") {
++                return false
++            }
++        }
++        position = position + 1
++    }
++    return !counted || skips
++}
+--- a/bootstrap/semantics/linked_statement_c.ku
++++ b/bootstrap/semantics/linked_statement_c.ku
+@@ -1,4 +1,4 @@
+-import { ContractingRange } from "./scalar_int_calls.ku"
++import { AdvancingRange, ContractingRange } from "./scalar_int_calls.ku"
+ import { FindLinkedLocalRead } from "./call_contracts.ku"
+ import { ResolveProjectionDirectFunction } from "./struct_projection_c.ku"
+ import { Node } from "../stage2/ast.ku"
+@@ -131,6 +131,7 @@
+ }
+
+ struct LinkedWhileCondition {
++    advances: bool
+     conjunction: int
+     local: str
+ }
+@@ -139,7 +140,7 @@
+     id = LinkedNullChild(project, 1, statement, 0)
+     guard = LinkedNullNode(project, 1, id)
+     if (guard.kind == "Binary" && guard.text == "&&" && guard.edge_count == 2) {
+-        return LinkedWhileCondition { conjunction: id, local: "" }
++        return LinkedWhileCondition { conjunction: id, local: "", advances: false }
+     }
+     // Keep counted loops on their original path. A conditional loop
+     // can instead carry a statically contracting pair of live bounds.
+@@ -148,12 +149,16 @@
+         right = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, 1))
+         a = LinkedLiveIntBinding(state, left)
+         b = LinkedLiveIntBinding(state, right)
++        if (a > 0 && b > 0 && a != b && AdvancingRange(project.supplied[0].named.parsed.arena.nodes,
++            project.supplied[0].named.parsed.arena.edges, statement, left.text, right.text)) {
++            return LinkedWhileCondition { conjunction: id, local: "", advances: true }
++        }
+         if (a > 0 && b > 0 && a != b && ContractingRange(project.supplied[0].named.parsed.arena.nodes,
+             project.supplied[0].named.parsed.arena.edges, statement, left.text, right.text)) {
+-            return LinkedWhileCondition { conjunction: id, local: "" }
+-        }
+-    }
+-    return LinkedWhileCondition { conjunction: 0, local: LinkedBooleanWhileCondition(state, guard) }
++            return LinkedWhileCondition { conjunction: id, local: "", advances: false }
++        }
++    }
++    return LinkedWhileCondition { conjunction: 0, local: LinkedBooleanWhileCondition(state, guard), advances: false }
+ }
+
+ fn LowerLinkedFailure(&project: LinkedNullProject, state: LinkedNullState, &statement: Node): LinkedNullState! {
+@@ -323,6 +328,8 @@
+ }
+
+ struct LinkedCountedBreak {
++    conditional: bool
++    advances: bool
+     boundary: int
+     before: [LinkedNullSlot]
+ }
+@@ -330,8 +337,8 @@
+ fn OpenLinkedNumericFor(&project: LinkedNullProject, state: LinkedNullState, &statement: Node,
+                         source: int, id: int, depth: int): LinkedForLoop! {
+     at = DeclarationSpan(statement)
+-    if (depth != 0) {
+-        RejectLayout("unsupported_linked_for", "integer-count iteration requires a function-level loop", at.clone())?
++    if (depth >= 32) {
++        RejectLayout("linked_control_depth", "expected a count within the linked control depth", at.clone())?
+     }
+     if (LinkedNullBinding(state.slots, statement.text) != 0) {
+         RejectLayout("linked_binding_shadowed", "integer-count iteration requires a fresh local binding", at.clone())?
+@@ -373,18 +380,7 @@
+     guard.state.code += "    if ((bool)(" + guard.value.text + ")) {\n"
+     // Keep the false path's bindings live. Emit drops for the true edge without
+     // changing the facts used to compile statements after the guard.
+-    first = break_scope.boundary - 1
+-    remaining = guard.state.slots.len() - first
+-    while (remaining > 0) {
+-        index = first + remaining - 1
+-        if (guard.state.slots[index].live && !guard.state.slots[index].value.borrowed &&
+-            LinkedNullOwner(guard.state.slots[index].value.ty)) {
+-            drop = LinkedNullDropC(guard.state.layouts, guard.state.owning_layouts,
+-                                   guard.state.slots[index].value.ty, guard.state.slots[index].value.text)
+-            guard.state.code += drop
+-        }
+-        remaining = remaining - 1
+-    }
++    guard.state = EmitLinkedJumpDrops(guard.state, break_scope.boundary - 1)
+     guard.state.code += "        break;\n    }\n"
+     return ok(guard.state)
+ }
+@@ -410,3 +406,23 @@
+     }
+     return ok(null)
+ }
++
++fn EmitLinkedJumpDrops(state: LinkedNullState, first: int): LinkedNullState {
++    next = state
++    remaining = next.slots.len() - first
++    while (remaining > 0) {
++        index = first + remaining - 1
++        if (next.slots[index].live && !next.slots[index].value.borrowed &&
++            LinkedNullOwner(next.slots[index].value.ty)) {
++            drop = LinkedNullDropC(next.layouts, next.owning_layouts,
++                                   next.slots[index].value.ty, next.slots[index].value.text)
++            next.code += drop
++        }
++        remaining = remaining - 1
++    }
++    return next
++}
++
++fn CountedScope(boundary: int, before: [LinkedNullSlot]): LinkedCountedBreak {
++    return LinkedCountedBreak { boundary: boundary, before: before, conditional: false, advances: false }
++}
+--- a/bootstrap/semantics/linked_null_c.ku
++++ b/bootstrap/semantics/linked_null_c.ku
+@@ -1,12 +1,12 @@
+ import { LinkedSlotPrefix } from "./scalar_project_c.ku"
+-import { FinishLinkedOwnedReader, LinkedRetainedViewPlan, PlanLinkedRetainedView, ReadLinkedOwnedReader, RejectLinkedTerminalIteration } from "./linked_nullable_reader_c.ku"
++import { FinishLinkedOwnedReader, LinkedRetainedViewPlan, PlanLinkedRetainedView, ReadLinkedOwnedReader } from "./linked_nullable_reader_c.ku"
+ import { LinkedCharacterSource } from "./struct_string_calls.ku"
+ import { LowerLinkedLocalAlias, RegisterLinkedLocalRead } from "./linked_array_fields_c.ku"
+ import { ReadLinkedProtectedTail, RequireLinkedMutableBinding } from "./call_contracts.ku"
+ import { CheckLinkedLocalFunctionName, BeginLinkedFinally } from "./linked_parameters_c.ku"
+ import { OpenLinkedForLoop, OpenLinkedConditionalWhile, CloseLinkedForLoop, LinkedCountdownIndex, LinkedCountedInitial, ReadLinkedLocalThunk, FinishLinkedLocalThunk, LowerLinkedCopyRebind, LowerLinkedPredicate, LowerLinkedCharacterLocal } from "./linked_char_iter_c.ku"
+ import { BindLinkedCatch, CheckLinkedCountedBoundWrites, DropLinkedNullScope, MergeLinkedConditionalMembers, MergeLinkedGuardOwners } from "./linked_member_ownership.ku"
+-import { StoreLinkedFinallyReturn, LowerLinkedTargetSet, LowerLinkedOwnedDestructure,
++import { FinishCountedBody, EndCursorJump, StoreLinkedFinallyReturn, LowerLinkedTargetSet, LowerLinkedOwnedDestructure,
+          LowerLinkedReturn, LowerLinkedStringAppend } from "./linked_function_c.ku"
+ import { Node } from "../stage2/ast.ku"
+ import { DeclarationSpan } from "./names.ku"
+@@ -18,11 +18,11 @@
+ import { LowerLinkedNullRead } from "./linked_null_read_c.ku"
+ import { CheckLinkedCountedIndex, FinishLinkedAppendThunk, IsLinkedAppendThunk, LowerLinkedArrayAppend, LowerLinkedLocal, LowerLinkedOwnerRebind, LowerLinkedTypedArrayLocal, ReadLinkedAppendThunk } from "./linked_owner_assignment_c.ku"
+ import { ReadLinkedCatchParts } from "./scalar_result_null.ku"
+-import { CheckLinkedFinallyContext, EnterLinkedCatchBeforeFinally, FinishLinkedFinally, LeaveLinkedProtectedScope, LowerLinkedFailure, LowerLinkedStatementCall, OpenLinkedNamedCatch, ReadLinkedWhileCondition, LinkedCountedBreak, IsLinkedDirectBreak, LowerLinkedDirectBreak, LowerLinkedRetainedPair } from "./linked_statement_c.ku"
++import { CountedScope, CheckLinkedFinallyContext, EnterLinkedCatchBeforeFinally, FinishLinkedFinally, LeaveLinkedProtectedScope, LowerLinkedFailure, LowerLinkedStatementCall, OpenLinkedNamedCatch, ReadLinkedWhileCondition, LinkedCountedBreak, IsLinkedDirectBreak, LowerLinkedDirectBreak, LowerLinkedRetainedPair } from "./linked_statement_c.ku"
+ import { ContainsIndex } from "./struct_projection_c.ku"
+
+
+-fn addGuardedRegion(&project: LinkedNullProject, state: LinkedNullState, &statement: Node,
++fn addGuardedRegion(&project: LinkedNullProject, state: LinkedNullState, &statement: Node, &scope: LinkedCountedBreak,
+                     &result: TypeNameBinding, depth: int): LinkedNullRegion! {
+     if (depth >= 32) {
+         RejectLayout("linked_control_depth", "linked control flow allows at most 32 levels", DeclarationSpan(statement))?
+@@ -40,7 +40,7 @@
+     split = statement.int_value + 1
+     then_region = statement.clone()
+     then_region.edge_count = split
+-    taken = LowerLinkedRegion(project, then_region, guard.state, 1, result, depth + 1)?
++    taken = lowerLinkedRegion(project, then_region, guard.state, 1, result, depth + 1, scope)?
+     then_terminal = taken.terminal
+     next = taken.state
+     if (split == statement.edge_count) {
+@@ -60,7 +60,7 @@
+     }
+     next = RestoreLinkedNullSlots(next, outer)
+     next.code += "    } else {\n"
+-    other = LowerLinkedRegion(project, statement, next, split, result, depth + 1)?
++    other = lowerLinkedRegion(project, statement, next, split, result, depth + 1, scope)?
+     else_terminal = other.terminal
+     next = other.state
+     if (!else_terminal) {
+@@ -93,15 +93,9 @@
+     locals = next.slots.len()
+     body = statement.clone()
+     body.edge_count = body.edge_count - 1
+-    break_scope = LinkedCountedBreak { boundary: locals + 1, before: outer }
++    break_scope = CountedScope(locals + 1, outer)
+     lowered = lowerLinkedRegion(project, body, next, 1, result, depth + 1, break_scope)?
+-    if (lowered.terminal) { RejectLinkedTerminalIteration(body, countdown)? }
+-    PreserveLinkedOwners(break_scope.before, lowered.state.slots, statement)?
+-    next = DropLinkedNullScope(lowered.state, locals)
+-    advanced = LowerLinkedNullRead(project, next, LinkedNullChild(project, 1, step, 0), 0)?
+-    next = advanced.state
+-    next.code += "    " + next.slots[cursor - 1].value.text.clone() + " = " + advanced.value.text + ";\n    }\n"
+-    return ok(next)
++    return FinishCountedBody(project, lowered, body, step, break_scope.before, locals, cursor, countdown)
+ }
+
+ fn lowerLinkedFinallyPath(&project: LinkedNullProject, state: LinkedNullState, body: Node,
+@@ -227,7 +221,8 @@
+
+ fn LowerLinkedRegion(&project: LinkedNullProject, &region: Node, state: LinkedNullState, start: int,
+                      &result: TypeNameBinding, depth: int): LinkedNullRegion! {
+-    ordinary = LinkedCountedBreak { boundary: 0, before: [] }
++    empty: [LinkedNullSlot] = []
++    ordinary = CountedScope(0, empty)
+     return lowerLinkedRegion(project, region, state, start, result, depth, ordinary)
+ }
+
+@@ -248,11 +243,14 @@
+             next = LowerLinkedRetainedPair(project, next, region, statement, id, index, plan)?
+             next_statement = plan.end + 1
+         } else if (index >= next_statement) {
+-            if (statement.kind == "Return" || statement.kind == "Fail") {
++            jump = break_scope.conditional && (statement.kind == "Break" || statement.kind == "Continue")
++            if (statement.kind == "Return" || statement.kind == "Fail" || jump) {
+                 if (index != limit - 1) {
+                     RejectLayout("unsupported_linked_terminal", "expected the terminal at the end of its block", DeclarationSpan(statement))?
+                 }
+-                if (statement.kind == "Fail") {
++                if (jump) {
++                    next = EndCursorJump(next, statement, break_scope.before, break_scope.advances && index > start)?
++                } else if (statement.kind == "Fail") {
+                     if (next.plain_value_result && next.catch_slot == 0) {
+                         RejectLayout("linked_value_failure", "a plain value result cannot propagate an Error", DeclarationSpan(statement))?
+                     }
+@@ -328,11 +326,11 @@
+                     body = LowerLinkedRegion(project, statement, prepared.state, 3, thunk.result, 1)?
+                     next = FinishLinkedLocalThunk(next, thunk, body, statement, id)?
+                 } else { next = RegisterLinkedLocalRead(project, next, statement, id)? }
+-            } else if (break_scope.boundary != 0 && IsLinkedDirectBreak(project, statement)) {
++            } else if (break_scope.boundary != 0 && !break_scope.conditional && IsLinkedDirectBreak(project, statement)) {
+                 guard = LowerLinkedPredicate(project, next, LinkedNullChild(project, 1, statement, 0))?
+                 next = LowerLinkedDirectBreak(guard, statement, break_scope)?
+             } else if (statement.kind == "If" && statement.edge_count > 1) {
+-                branch = addGuardedRegion(project, next, statement, result, depth)?
++                branch = addGuardedRegion(project, next, statement, break_scope, result, depth)?
+                 if (branch.terminal) {
+                     if (index != limit - 1) {
+                         RejectLayout("unsupported_linked_terminal", "expected the terminal at the end of its block", DeclarationSpan(statement))?
+@@ -344,14 +342,17 @@
+                 opened = OpenLinkedForLoop(project, next, statement, id, depth)?
+                 boundary = 0
+                 if (opened.direct_break) { boundary = opened.outer.len() + 1 }
+-                exits = LinkedCountedBreak { boundary: boundary, before: opened.outer }
++                exits = CountedScope(boundary, opened.outer)
+                 stepped = lowerLinkedRegion(project, statement, opened.state, 1, result, depth + 1, exits)?
+                 next = CloseLinkedForLoop(stepped, exits.before, opened.before, statement)?
+             } else if (statement.kind == "While" && statement.edge_count >= 2) {
+                 condition = ReadLinkedWhileCondition(project, next, statement)
+                 if (condition.local != "" || condition.conjunction != 0) {
++                    advances = condition.advances
+                     opened = OpenLinkedConditionalWhile(project, next, statement, condition, depth)?
+-                    loop = LowerLinkedRegion(project, statement, opened.state, 1, result, depth + 1)?
++                    scope = LinkedCountedBreak { conditional: true, advances: advances,
++                        boundary: opened.before + 1, before: opened.outer.clone() }
++                    loop = lowerLinkedRegion(project, statement, opened.state, 1, result, depth + 1, scope)?
+                     next = CloseLinkedForLoop(loop, opened.outer, opened.before, statement)?
+                 } else {
+                     if (index <= start) {
+--- a/bootstrap/semantics/linked_function_c.ku
++++ b/bootstrap/semantics/linked_function_c.ku
+@@ -1,8 +1,9 @@
++import { EmitLinkedJumpDrops } from "./linked_statement_c.ku"
+ import { ResolveLinkedChecked } from "./scalar_program_c.ku"
+ import { BeginLinkedReturnMatch, PlanLinkedReturnMatch } from "./scalar_project_c.ku"
+ import { LinkedMatchCase, RequireLinkedIntMatch, RequireLinkedReturnValue } from "./scalar_int_operands.ku"
+ import { FinishLinkedMatchGuard, HoldLinkedCopyOperand, LinkedBuiltinNameAvailable, LinkedChildKindIs, LinkedFieldRoot, RestoreLinkedAssignedMember } from "./link_plan_json_c.ku"
+-import { NoLinkedRetention } from "./linked_nullable_reader_c.ku"
++import { NoLinkedRetention, RejectLinkedTerminalIteration } from "./linked_nullable_reader_c.ku"
+ import { EmitLinkedOptionalIntReturn, LinkedNullCallSymbol } from "./scalar_result_null.ku"
+ import { LinkedCopyResult, LinkedPlainCopyResult, TypeNameBinding, TypeNameBindingWithKind } from "./type_names.ku"
+ import { EmitLinkedMatchArmEnd, EmitLinkedMatchEnd } from "./scalar_int_emit.ku"
+@@ -10,7 +11,7 @@
+ import { CheckLinkedStringAppendTarget, FinishLinkedFieldAppend, FinishLinkedStringAppend } from "./linked_array_fields_c.ku"
+ import { DeclarationSpan } from "./names.ku"
+ import { FieldIndex, RejectLayout } from "./struct_layouts.ku"
+-import { LinkedMemberPath, LinkedMemberUnavailable, LinkedNullDropC, MoveLinkedNullSlot, RecordLinkedMemberMove } from "./linked_member_ownership.ku"
++import { DropLinkedNullScope, LinkedMemberPath, LinkedMemberUnavailable, LinkedNullDropC, MoveLinkedNullSlot, RecordLinkedMemberMove } from "./linked_member_ownership.ku"
+ import { AddLinkedNullSlot, LinkedStringArrayAssignmentPlace } from "./linked_parameters_c.ku"
+ import { ContainsIndex, ContainsType } from "./struct_projection_c.ku"
+ import { FindLinkedLocalRead, LinkedLocalReadCaptures, RequireLinkedMutableName } from "./call_contracts.ku"
+@@ -20,7 +21,7 @@
+ import { LowerLinkedReturnValue } from "./linked_char_iter_c.ku"
+ import { LinkedFieldAppendArgument, ReadLinkedMemberPlace } from "./struct_string_calls.ku"
+ import { LowerLinkedArguments, LowerLinkedExpectedValue, LowerLinkedNullValue, LowerLinkedScopedCallbackCall } from "./linked_null_values_c.ku"
+-import { IsLinkedScopedCallback, LinkedNullBinding, LinkedNullIntArrayOwner, LinkedNullOwnedArray, LinkedNullState, LinkedNullValue,
++import { LinkedNullSlot, LinkedNullRegion, PreserveLinkedOwners, IsLinkedScopedCallback, LinkedNullBinding, LinkedNullIntArrayOwner, LinkedNullOwnedArray, LinkedNullState, LinkedNullValue,
+          LinkedRecordFields, RestoreLinkedNullSlots } from "./link_plan_c.ku"
+
+ fn LowerLinkedTargetSet(&project: LinkedNullProject, state: LinkedNullState, &statement: Node,
+@@ -345,3 +346,28 @@
+     right = LowerLinkedNullValue(project, state, rhs_id, 0)?
+     return FinishLinkedStringAppend(project, right, target_id, rhs_id, slot, target.kind == "Field", statement, id)
+ }
++
++fn FinishCountedBody(&project: LinkedNullProject, lowered: LinkedNullRegion, &body: Node, &step: Node,
++                     &outer: [LinkedNullSlot], locals: int, cursor: int, countdown: int): LinkedNullState! {
++    if (lowered.terminal) { RejectLinkedTerminalIteration(body, countdown)? }
++    PreserveLinkedOwners(outer, lowered.state.slots, body)?
++    next = DropLinkedNullScope(lowered.state, locals)
++    advanced = LowerLinkedNullRead(project, next, LinkedNullChild(project, 1, step, 0), 0)?
++    next = advanced.state
++    next.code += "    " + next.slots[cursor - 1].value.text.clone() + " = " + advanced.value.text + ";\n    }\n"
++    return ok(next)
++}
++
++// A jump leaves nested lexical scopes, but must not consume an owner
++// that is still needed at the loop head or after the loop.
++fn EndCursorJump(state: LinkedNullState, &statement: Node, &outer: [LinkedNullSlot],
++                 advances: bool): LinkedNullState! {
++    if (statement.edge_count != 0 || (statement.kind == "Continue" && !advances)) {
++        RejectLayout("linked_loop_jump", "expected a terminal jump with proven progress", DeclarationSpan(statement))?
++    }
++    PreserveLinkedOwners(outer, state.slots, statement)?
++    next = EmitLinkedJumpDrops(state, outer.len())
++    if (statement.kind == "Continue") { next.code += "    continue;\n" }
++    else { next.code += "    break;\n" }
++    return ok(next)
++}

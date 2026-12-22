@@ -102,7 +102,8 @@ def toolchain_config(repo):
 
 
 def source_digest(repo):
-    names = [Path(name) for name in ("Cargo.toml", "Cargo.lock", "build.rs", "build_support/build_identity.rs")]
+    names = [Path(name) for name in ("Cargo.toml", "Cargo.lock", "build.rs")]
+    names.extend(path.relative_to(repo) for path in (repo / "build_support").rglob("*") if path.is_file())
     names.extend(path.relative_to(repo) for path in (repo / "src").rglob("*") if path.is_file())
     names.extend(path.relative_to(repo) for path in (repo / "crates/ku-native-calendar").rglob("*") if path.is_file())
     names.extend(path.relative_to(repo) for path in (repo / "crates/ku-native-http-client").rglob("*") if path.is_file())

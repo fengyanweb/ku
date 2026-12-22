@@ -1,0 +1,96 @@
+// A typed projection of the same declared AST used by ku-flow. Region
+// operands are deferred: do not hoist lookups across an if or an iteration.
+import { Count, Split } from "./common.ku"
+import { Lines } from "./host.ku"
+
+import {Op, Operands} from "./numeric.ku"
+
+// This schema belongs to the source binding, never to a runtime entry.
+// A computed key may change the value without changing the declaration.
+struct FieldSpec {
+    name:str
+    ty:str
+}
+
+struct MapLocal {
+    name: str
+    ty: str
+    place: str
+    depth: int
+    moved: bool
+    readonly: bool
+    fields: [FieldSpec]
+}
+
+fn MapTree(&file:str): [Op]! {
+    rows:[Op]=[]
+    empty:[Op]=[]
+    offset=0
+    found=false
+    seeded=false
+    arguments=false
+    indexed=false
+    chunk=Lines(file,offset)?
+    while (chunk!="") {
+        offset+=chunk.byte_len()
+        for line in Split(chunk,"\n") {
+            if (line=="") continue
+            row=json.decode(line)?
+            id=row["id"]?.as_int()?
+            if (id!=rows.len()+1) fail "invalid object syntax tree size"
+            if (id>4096) return ok(empty)
+            kind=row["kind"]?.as_str()?
+            args=Operands(row["args"]?,id)?
+            blocks=row["regions"]?
+            count=Count(blocks,"[")?
+            body:[int]=[]
+            other:[int]=[]
+            if (count>2) return ok(empty)
+            if (count>0) body=Operands(blocks[0]?,id)?
+            if (count==2) other=Operands(blocks[1]?,id)?
+            if (kind=="ObjectLiteral") {
+                if (args.len()==0) found=true
+                else seeded=true
+            }
+            // An argv subscript alone does not make a record dynamic.
+            // Only select seeded maps for an actual checked cli.args()
+            // call together with a keyed store or a checked keyed read.
+            if ((kind=="AssignTarget" && args.len()==2) || (kind=="TryUnwrap" && args.len()==1)) {
+                src=args[0]
+                if (rows[src].kind=="Index" && rows[src].args.len()==2) {
+                    key=rows[src].args[1]
+                    if (rows[key].kind!="String" && rows[key].kind!="Int") indexed=true
+                }
+                if (kind=="TryUnwrap" && rows[src].kind=="Call" && rows[src].args.len()==1) {
+                    method=rows[src].args[0]
+                    if (rows[method].kind=="Field" && rows[method].text=="args" && rows[method].args.len()==1) {
+                        recv=rows[method].args[0]
+                        if (rows[recv].kind=="Variable" && rows[recv].text=="cli") arguments=true
+                    }
+                }
+            }
+            rows=rows.push(Op{kind:kind,start:row["span"]?[0]?.as_int()?,text:row["text"]?.as_str()?,value:row["value"]?.as_int()?,
+                args:args,body:body,other:other})
+        }
+        chunk=Lines(file,offset)?
+    }
+    if (!found && !(seeded && arguments && indexed)) return ok(empty)
+    if (rows.len()==0 || rows[rows.len()-1].kind!="Program") fail "missing object program"
+    return ok(rows)
+}
+
+fn FindLocal(&vars:[MapLocal], &name:str): int {
+    i=vars.len()
+    while (i>0) {
+        i-=1
+        if (vars[i].name==name) return i
+    }
+    return -1
+}
+
+fn ReadLocal(&vars:[MapLocal], &name:str): int! {
+    at=FindLocal(vars,name)
+    if (at<0) fail "unknown object expression binding: "+name.clone()
+    if (vars[at].moved) fail "use of moved value '"+name.clone()+"'"
+    return ok(at)
+}

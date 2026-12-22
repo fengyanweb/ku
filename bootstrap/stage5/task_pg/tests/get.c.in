@@ -1,0 +1,238 @@
+// The original translation unit supplies ABI and Task runtime only.
+#define main ku_abi_oracle_main
+#include <pg.c.c>
+#undef main
+#include <assert.h>
+#include "generated.inc"
+
+// Same PG block layout, independently generated parameter handler. Rename
+// only in this test translation unit, so both variants use the same runtime.
+#define KuStagePgGet_@P@ AltGet
+#define ku_stage_pg_get_@P@_charge alt_charge
+#define ku_stage_pg_get_@P@_drop_scratch alt_drop_scratch
+#define ku_stage_pg_get_@P@_clear alt_clear
+#define ku_stage_pg_get_@P@_take alt_take
+#define ku_stage_pg_get_@P@_step alt_step
+#include "alternate.inc"
+#undef KuStagePgGet_@P@
+#undef ku_stage_pg_get_@P@_charge
+#undef ku_stage_pg_get_@P@_drop_scratch
+#undef ku_stage_pg_get_@P@_clear
+#undef ku_stage_pg_get_@P@_take
+#undef ku_stage_pg_get_@P@_step
+
+typedef struct {
+    KuTaskDriverTicketV1 ticket;
+    KuTaskControlV1 control;
+    KuTaskBlockingTokenV1 token;
+    KuStruct___ku_http_request request;
+    KuStagePgGet_@P@ get;
+    AltGet alt;
+    KuStagePgBlock_@P@ block;
+    size_t start;
+    bool alternate,want_run,quota;
+    int64_t want_number;
+    unsigned dispatched,steps,cut,dropped,taken,disposed,cleaned,complete;
+} GetJob;
+
+#define OPERATE(fn,...) (s->alternate ? alt_##fn(&s->alt,__VA_ARGS__) : ku_stage_pg_get_@P@_##fn(&s->get,__VA_ARGS__))
+#define GET(field) (s->alternate ? s->alt.field : s->get.field)
+
+static uint32_t job_recount(void *raw) {
+    GetJob *s=raw;
+    size_t n=0;
+    uint32_t rc=ku_task_adapter_http_map_charge(s->request.params,&n);
+    if (!rc) rc=OPERATE(charge,&n);
+    if (!rc) rc=ku_stage_pg_block_charge_@P@(&s->block,&n);
+    return rc ? rc : ku_task_driver_reconcile_charge(&s->ticket,sizeof(*s),n);
+}
+static KuTaskAdapterHostV1 job_host(GetJob *s) {
+    return (KuTaskAdapterHostV1){
+        .ticket=&s->ticket,.control=&s->control,.blocking=&s->token,.minimum_charge=sizeof(*s),
+        .allocation_host_bytes=sizeof(KuTaskAdapterHostV1),.allocation_host_abi=KU_TASK_ALLOCATION_HOST_ABI_VERSION,
+        .allocation_context=s,.reconcile_charge=job_recount
+    };
+}
+static void check_text(KuString actual,const char *expected) {
+    assert(actual.len==strlen(expected) && !memcmp(actual.ptr,expected,actual.len));
+}
+static void finish_storage(GetJob *s,KuTaskAdapterHostV1 *h) {
+    assert(OPERATE(clear,h)==KU_TASK_DRIVER_OK);
+    assert(OPERATE(clear,h)==KU_TASK_DRIVER_OK);
+    assert(ku_stage_pg_block_clear_@P@(&s->block,h,true)==KU_TASK_CONTROL_OK);
+    assert(s->ticket.driver->reserved_bytes==s->start && !s->token.pool);
+    ku_drop_struct___ku_http_request(&s->request);
+    assert(job_recount(s)==KU_TASK_DRIVER_OK && s->ticket.driver->reserved_bytes==sizeof(*s));
+}
+static uint32_t job_resume(void *raw) {
+    GetJob *s=raw;
+    assert(!s->dispatched++);
+    KuTaskAdapterHostV1 h=job_host(s),stale=h;
+    KuTaskDriverTicketV1 wrong=s->ticket;
+    ++wrong.generation;
+    stale.ticket=&wrong;
+    bool run=false;
+    assert(OPERATE(take,&h,&s->block,&run)==KU_TASK_DRIVER_INVALID_STATE);
+    uint32_t rc=0;
+    while (!GET(done) && s->steps<16u) {
+        rc=OPERATE(step,&h,&s->request);
+        ++s->steps;
+        if (rc) break;
+        if (s->steps==1u) {
+            assert(OPERATE(step,&stale,&s->request)==KU_TASK_DRIVER_INVALID_STATE);
+            assert(OPERATE(clear,&stale)==KU_TASK_DRIVER_INVALID_STATE);
+            KuStruct___ku_http_request other={0};
+            assert(OPERATE(step,&h,&other)==KU_TASK_DRIVER_INVALID_STATE);
+        }
+        if (s->cut && s->steps==s->cut) {
+            /* one() supplies the wake via request_cancel after this pump. */
+            assert(ku_task_driver_set_intent(&s->ticket,KU_TASK_DRIVER_WAIT)==KU_TASK_DRIVER_OK);
+            return KU_TASK_CONTROL_PENDING;
+        }
+    }
+    if (s->quota) {
+        assert(rc==KU_TASK_DRIVER_LIMIT && GET(failed) && !GET(done));
+        assert(OPERATE(step,&h,&s->request)==KU_TASK_DRIVER_INVALID_STATE);
+        assert(OPERATE(take,&h,&s->block,&run)==KU_TASK_DRIVER_INVALID_STATE);
+    } else {
+        assert(!rc && GET(done) && !GET(failed) && GET(v@V@)==s->want_run);
+        int64_t status=s->alternate ? (s->want_run?502:422) : (s->want_run?503:400);
+        const char *text=s->alternate ? (s->want_run?"busy":"bad") :
+            (s->want_run?"{\"error\":\"database_error\"}":"{\"error\":\"invalid_id\"}");
+        assert(GET(v@S@)==status);
+        if (s->want_number!=INT64_MIN) assert(GET(v@I@)==s->want_number);
+        check_text(GET(v@B@),text);
+        assert(OPERATE(step,&h,&s->request)==KU_TASK_DRIVER_INVALID_STATE);
+        assert(OPERATE(take,&stale,&s->block,&run)==KU_TASK_DRIVER_INVALID_STATE);
+        assert(OPERATE(take,&h,&s->block,&s->block.rows.wait.incoming.ok)==KU_TASK_DRIVER_INVALID_ARGUMENT);
+        s->block.v@B@=ku_string_static((const uint8_t*)"occupied",8);
+        assert(OPERATE(take,&h,&s->block,&run)==KU_TASK_DRIVER_INVALID_STATE);
+        ku_string_drop(&s->block.v@B@);
+        assert(OPERATE(take,&h,&s->block,&run)==KU_TASK_DRIVER_OK);
+        assert(run==s->want_run && !GET(done) && GET(retired) && !GET(v@B@).ptr);
+        assert(s->block.pc==(run ? 0u : 9002u) && s->block.v@S@==status && s->block.v@I@==GET(v@I@));
+        check_text(s->block.v@B@,text);
+        assert(OPERATE(take,&h,&s->block,&run)==KU_TASK_DRIVER_INVALID_STATE);
+    }
+    finish_storage(s,&h);
+    ++s->complete;
+    return KU_TASK_CONTROL_COMPLETED;
+}
+
+static uint32_t job_cleanup(void *raw,uint32_t reason,KuTaskControlV1 *budget) {
+    GetJob *s=raw;
+    assert(s->cut && s->steps==s->cut && reason==KU_TASK_CONTROL_CANCELLED && budget==&s->control);
+    assert(!s->cleaned++);
+    KuTaskAdapterHostV1 h=job_host(s);
+    if (GET(done)) {
+        bool run=false;
+        assert(OPERATE(take,&h,&s->block,&run)==KU_TASK_DRIVER_PENDING);
+    } else assert(OPERATE(step,&h,&s->request)==KU_TASK_DRIVER_PENDING);
+    finish_storage(s,&h);
+    return KU_TASK_CONTROL_OK;
+}
+static void job_drop(void *raw) {
+    GetJob *s=raw;
+    assert(!s->dropped++ && GET(retired) && !s->token.pool && !s->request.params);
+}
+static void job_abort(void *raw) { (void)raw; abort(); }
+static uint32_t job_take(void *raw,void *out) {
+    GetJob *s=raw;
+    assert(!s->taken++ && s->complete && !s->cut);
+    *(unsigned*)out=s->steps;
+    return KU_TASK_CONTROL_OK;
+}
+static void job_dispose(KuTaskControlV1 *ctrl,void *raw) {
+    GetJob *s=raw;
+    assert(ctrl==&s->control && !s->disposed++);
+    assert(ku_task_driver_disposed(&s->ticket)==KU_TASK_DRIVER_OK);
+}
+static void job_wake(void *raw,size_t owner) { (void)raw; (void)owner; }
+static void drive(KuTaskDriverV1 *d) {
+    uint64_t next=0;
+    uint32_t rc=ku_task_driver_pump(d,0,1,&next);
+    assert(rc==KU_TASK_DRIVER_OK || rc==KU_TASK_DRIVER_PENDING);
+}
+static KuString own(const char *text) {
+    size_t n=strlen(text), cap=n ? n : 1;
+    KuString result={malloc(cap),n,cap,KU_STRING_OWNED};
+    assert(result.ptr);
+    memcpy(result.ptr,text,n);
+    return result;
+}
+
+static unsigned one(const char *key,const char *value,bool alt,bool run,int64_t number,
+                    size_t allowance,bool quota,unsigned cut) {
+    GetJob s={.alternate=alt,.want_run=run,.want_number=number,.quota=quota,.cut=cut};
+    assert(ku_object_try_new(0,&s.request.params));
+    if (key) {
+        KuString k=own(key);
+        KuValue val=ku_v_str(own(value));
+        assert(ku_object_try_set_owned(s.request.params,&k,&val));
+        assert(!k.ptr && val.tag==KU_NULL);
+    }
+    size_t charge=0;
+    assert(!ku_task_adapter_http_map_charge(s.request.params,&charge));
+    s.start=sizeof(s)+charge;
+    KuTaskDriverV1 d={0};
+    KuTaskDriverSlotV1 slot={0};
+    size_t ring=0;
+    size_t cap=ku_task_driver_fixed_storage_bytes(1)+s.start+allowance;
+    uint64_t until=ku_task_driver_now_ms()+5000u;
+    assert(!ku_task_driver_init_external(&d,sizeof(d),KU_TASK_DRIVER_ABI_VERSION,
+        &slot,1,&ring,1,cap,1,until,&s,job_wake));
+    assert(!ku_task_driver_reserve(&d,s.start,&s.ticket));
+    KuTaskControlOwnerV1 owner={0};
+    const KuTaskControlOpsV1 ops={job_resume,job_cleanup,job_drop,job_abort,job_take,job_dispose};
+    assert(!ku_task_control_init(&s.control,sizeof(s.control),KU_TASK_CONTROL_ABI_VERSION,&ops,&s,&owner));
+    assert(!ku_task_driver_commit(&s.ticket,&owner,KU_TASK_DRIVER_START,until));
+    drive(&d);
+    assert(s.dispatched==1);
+    if (cut) {
+        assert(s.steps==cut && !s.complete && !s.dropped);
+        uint32_t r=ku_task_driver_request_cancel(&s.ticket,&owner.lease,KU_TASK_CONTROL_CANCELLED,until);
+        assert(r==KU_TASK_CONTROL_OK || r==KU_TASK_CONTROL_PENDING);
+    }
+    for (unsigned i=0;i<64 && !s.dropped;i++) drive(&d);
+    assert(s.dropped==1);
+    if (cut) assert(s.cleaned==1 && !s.complete && !s.taken);
+    else {
+        unsigned result=0;
+        assert(s.complete && !s.cleaned && !ku_task_driver_take_result(&s.ticket,&owner.lease,&result));
+        assert(result==s.steps && s.taken==1);
+        assert(ku_task_driver_take_result(&s.ticket,&owner.lease,&result)==KU_TASK_CONTROL_RESULT_TAKEN);
+    }
+    assert(!ku_task_driver_owner_drop(&s.ticket,&owner,until));
+    for (unsigned i=0;i<64 && d.resident;i++) drive(&d);
+    assert(s.disposed==1 && !d.resident && !d.reserved_bytes && !d.binding_count);
+    assert(!ku_task_driver_request_close(&d,until));
+    drive(&d);
+    assert(!ku_task_driver_join(&d,until));
+    assert(!ku_task_driver_destroy(&d));
+    return s.steps;
+}
+
+int main(void) {
+    const size_t enough=1048576u;
+    unsigned count=one("id","42",false,true,42,enough,false,0);
+    assert(count==8u);
+    for (unsigned i=1;i<=count;i++) one("id","42",false,true,42,enough,false,i);
+    one("id","1",false,true,1,enough,false,0);
+    one("id","9223372036854775807",false,true,INT64_MAX,enough,false,0);
+    assert(one("id","0",false,false,0,enough,false,0)<count);
+    one("id","-1",false,false,-1,enough,false,0);
+    one("id"," 42 ",false,false,42,enough,false,0);
+    one(NULL,NULL,false,false,0,enough,false,0);
+    one("wrong","42",false,false,0,enough,false,0);
+    const char *bad[]={"","00","01","+42","2.0","1e2","9223372036854775808","null","true",
+        "\"42\"","{","{\"key\":[1]}","[1,2,3]","42x"};
+    for (size_t i=0;i<sizeof(bad)/sizeof(*bad);i++) one("id",bad[i],false,false,INT64_MIN,enough,false,0);
+    one("id","{\"key\":[1]}",false,false,0,enough,false,4);
+    one("id","42",false,false,0,0,true,0);
+    one("id","42",false,false,0,2,true,0);
+    one("id","42",false,false,0,4,false,0);
+    one("slug","7",true,true,7,enough,false,0);
+    one("slug","6",true,false,6,enough,false,0);
+    one("id","7",true,false,0,enough,false,0);
+    return 0;
+}

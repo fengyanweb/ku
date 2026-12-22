@@ -7,7 +7,6 @@ use std::collections::{HashMap, HashSet};
 use super::{
     c_ident, c_symbol, expr_children, unsupported, walk_inst_exprs, walk_terminator_exprs,
 };
-use crate::ast::ParamMode;
 use crate::error::KuResult;
 use crate::ir::task::{TaskOp, TaskProgram};
 use crate::ir::{
@@ -21,11 +20,19 @@ fn computation_intrinsic(name: &str) -> bool {
         "string.len"
             | "string.byte_len"
             | "string.contains"
+            | "string.trim"
+            | "string.lower"
+            | "string.upper"
+            | "string.parse_int"
             | "string.starts_with"
             | "string.ends_with"
             | "json.encode"
             | "json.stringify"
-    ) || name.starts_with("time.") && name != "time.sleep"
+    ) || name
+        .strip_prefix("math.")
+        .and_then(crate::stdlib::math::arity)
+        .is_some()
+        || name.starts_with("time.") && name != "time.sleep"
         || matches!(
             name,
             "ok" | "err"
@@ -278,18 +285,21 @@ pub(super) fn used_functions(
         checked: HashSet::new(),
         remaining: 100_000,
     };
-    for operation in tasks
-        .functions
-        .iter()
-        .flat_map(|function| &function.states)
-        .flat_map(|state| &state.operations)
-    {
+    for (caller, operation) in tasks.functions.iter().flat_map(|function| {
+        function
+            .states
+            .iter()
+            .flat_map(|state| &state.operations)
+            .map(move |op| (function, op))
+    }) {
         let TaskOp::SyncCall {
             function,
             callsite,
             name,
             parameters,
             result,
+            arguments,
+            string_views,
             ..
         } = operation
         else {
@@ -301,11 +311,33 @@ pub(super) fn used_functions(
         if declaration.name != *name
             || declaration.return_type != *result
             || declaration.params.len() != parameters.len()
+            || arguments.len() > 64
+            || arguments.len() != parameters.len()
             || declaration
                 .params
                 .iter()
                 .zip(parameters)
-                .any(|(actual, expected)| actual.mode != ParamMode::Owned || actual.ty != *expected)
+                .zip(arguments)
+                .enumerate()
+                .any(|(i, ((actual, expected), arg))| {
+                    // A borrowed string uses const KuString*, whereas an
+                    // owned string is passed by value. Verify the precise ABI.
+                    let Some(slot) = caller.slots.get(arg.0) else {
+                        return true;
+                    };
+                    let view = string_views & (1u64 << i) != 0;
+                    let borrowed = matches!(
+                        slot.ty,
+                        ir::task::TaskSlotType::Value { borrowed: true, .. }
+                    );
+                    actual.ty != *expected
+                        || (borrowed && !view)
+                        || if view {
+                            actual.mode != crate::ast::ParamMode::View || *expected != IrType::Str
+                        } else {
+                            !ir::task::sync_call_mode(&actual.ty, actual.mode)
+                        }
+                })
             || !parameters.iter().all(ir::task::sync_call_value_type)
             || !ir::task::sync_call_result_type(result)
         {

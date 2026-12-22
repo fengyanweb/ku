@@ -1,0 +1,281 @@
+import { bytes } from "std"
+import {Op} from "./numeric.ku"
+import { MapLocal, FindLocal, ReadLocal } from "./objects_ir.ku"
+
+// A value is a typed C expression preceded by ordered checks. 'local' tracks
+// the source owner. Neither a borrowed element nor a lookup is an lvalue.
+struct MapValue {
+    ty:str
+    prep:str
+    expr:str
+    local:int
+}
+
+fn val(ty:str,prep:str,expr:str): MapValue {
+    return MapValue{ty:ty,prep:prep,expr:expr,local:0-1}
+}
+
+fn literal(&node:Op,key:str): MapValue! {
+    data=bytes.from_str(node.text.clone())?
+    if (data.len()>32768) fail "object string literal too long"
+    code="static const uint8_t "+key.clone()+"[]={"
+    for i in data.len(){code+=str(data.get(i)?)+","}
+    code+="0};\n"
+    return ok(val("str",code,"((KuProjectionString){(uint8_t *)"+key+","+str(data.len())+",0,0})"))
+}
+
+// Only a declared field may use dot syntax. A computed key can
+// overwrite its contents but cannot manufacture a declaration.
+fn FieldType(&owner:MapLocal,&name:str):str! {
+    if (owner.ty!="object") fail "expected an object"
+    for i in owner.fields.len() {
+        if (owner.fields[i].name==name) return ok(owner.fields[i].ty.clone())
+    }
+    fail "object has no field '"+name.clone()+"'"
+}
+
+fn FieldKey(&node:Op,id:str):MapValue! {
+    return literal(node,id)
+}
+
+fn SourceType(&value:MapValue):str {
+    if (value.ty=="value" || value.ty=="text" || value.ty=="mixed") return "KuValue"
+    if (value.ty=="copy_str" || value.ty=="element") return "str"
+    return value.ty.clone()
+}
+
+// Printing a field shows the live value. Operations on a statically
+// typed projection first check its tag after a possible subscript write.
+// A declared string field is a fresh value when bound, even when it is
+// read via a dynamic map. Keep the view for print and comparison. Binding
+// and insertion copy it before an existing owner can be overwritten.
+fn MapField(&ops:[Op],index:int,&vars:[MapLocal],&storage:str,display:bool):MapValue! {
+    node=ops[index].clone()
+    if (node.args.len()!=1 || ops[node.args[0]].kind!="Variable") fail "expected object variable"
+    local=ReadLocal(vars,ops[node.args[0]].text)?
+    ty=FieldType(vars[local],node.text)?
+    id="e"+str(index)
+    name=literal(node,id.clone()+"_key")?
+    code=name.prep.clone()+"KuObPayload "+id.clone()+"={0};\n"
+    code+="if(!ku_ob_get(&"+vars[local].place.clone()+","+name.expr.clone()+",&"+id.clone()+")){"
+    code+="result=ku_ob_missing("+name.expr.clone()+");goto leave;}\n"
+    if (storage=="mixed") {
+        if (display || ty=="KuValue") return ok(val("mixed",code,id))
+        test=id.clone()+".is_text"
+        if (ty=="str") test="!"+test
+        code+="if("+test+"){result=ku_ob_error(\"object field does not match its checked type\");goto leave;}\n"
+        if (ty=="str") return ok(val("copy_str",code,id+".text"))
+        return ok(val("int",code,id+".number"))
+    }
+    if (ty=="KuValue") {
+        if (storage=="text") return ok(val("text",code,id))
+        return ok(val("value",code,id))
+    }
+    if (storage=="text") return ok(val("copy_str",code,id))
+    return ok(val("int",code,id))
+}
+
+fn asInt(&v:MapValue): bool {
+    return v.ty=="int" || v.ty=="value"
+}
+
+fn TextValue(&ty:str):bool {
+    return ty=="str" || ty=="element" || ty=="text" || ty=="copy_str"
+}
+
+// The returned payload is a view for the duration of this expression.
+// A binding or insertion must move an owner or copy the view first.
+fn Payload(&v:MapValue):str! {
+    if (v.ty=="mixed") return ok(v.expr.clone())
+    if (v.ty=="int") return ok("ku_ob_int("+v.expr.clone()+")")
+    if (TextValue(v.ty)) return ok("ku_ob_string("+v.expr.clone()+")")
+    fail "unsupported object payload"
+}
+
+// A monomorphic map still returns KuValue. When tags are disjoint,
+// evaluate the operand checks and expressions before folding equality.
+// Mixed maps can contain either int or str, never bool or null.
+fn disjoint(&a:MapValue,&b:MapValue):bool {
+    if (a.ty!="mixed" && a.ty!="value" && a.ty!="text") return false
+    if (b.ty=="bool" || b.ty=="null") return true
+    return (a.ty=="value" && TextValue(b.ty)) || (a.ty=="text" && asInt(b))
+}
+
+fn binary(&op:str,&a:MapValue,&b:MapValue,key:str): MapValue! {
+    prefix=a.prep.clone()+b.prep.clone()
+    left=a.expr.clone()
+    right=b.expr.clone()
+    if (op=="==" || op=="!=") {
+        neg=""
+        if (op=="!=") neg="!"
+        if (disjoint(a,b) || disjoint(b,a)) {
+            prefix+="(void)("+left+");(void)("+right+");\n"
+            return ok(val("bool",prefix,neg+"false"))
+        }
+        if (a.ty=="mixed" || b.ty=="mixed") {
+            return ok(val("bool",prefix,"("+neg+"ku_ob_equal("+Payload(a)?+","+Payload(b)?+"))"))
+        }
+        if (TextValue(a.ty) && TextValue(b.ty)) return ok(val("bool",prefix,"("+neg+"ku_ob_same("+left+","+right+"))"))
+        if ((asInt(a) && asInt(b)) || (a.ty=="bool" && b.ty=="bool")) {
+            return ok(val("bool",prefix,"("+left+op.clone()+right+")"))
+        }
+        fail "incompatible object comparison"
+    }
+    if (a.ty!="int" || b.ty!="int") fail "integer operator requires int operands"
+    if (op=="<" || op=="<=" || op==">" || op==">=") {
+        return ok(val("bool",prefix,"("+left+op.clone()+right+")"))
+    }
+    if (op!="+" && op!="-" && op!="*" && op!="/" && op!="%") fail "unknown object operator"
+    prefix+="int64_t "+key.clone()+"=0;\n"
+    prefix+="{const char *failure=ku_ob_math('"+op.clone()+"',"+left+","+right+",&"+key.clone()+");"
+    prefix+="if(failure){result=ku_ob_error(failure);goto leave;}}\n"
+    return ok(val("int",prefix,key))
+}
+
+fn converted(&method:Op,&value:MapValue):MapValue! {
+    if (value.ty=="mixed") {
+        ptr=value.expr.clone()
+        if (method.text=="as_int") {
+            check=value.prep.clone()+"if("+ptr.clone()+".is_text){result=ku_ob_error(\"expected int value\");goto leave;}\n"
+            return ok(val("int",check,ptr+".number"))
+        }
+        check=value.prep.clone()+"if(!"+ptr.clone()+".is_text){result=ku_ob_error(\"expected str value\");goto leave;}\n"
+        if (value.local<0) return ok(val("copy_str",check,ptr+".text"))
+        return ok(MapValue{ty:"str",prep:check,expr:ptr+".text",local:value.local})
+    }
+    if (value.ty!="value" && value.ty!="text") fail "expected a dynamic value"
+    if (method.text=="as_int" && value.ty=="value") return ok(val("int",value.prep.clone(),value.expr.clone()))
+    if (method.text=="as_str" && value.ty=="text") {
+        if (value.local<0) return ok(val("copy_str",value.prep.clone(),value.expr.clone()))
+        return ok(MapValue{ty:"str",prep:value.prep.clone(),expr:value.expr.clone(),local:value.local})
+    }
+    prefix=value.prep.clone()+"(void)"+value.expr.clone()+";\n"
+    if (method.text=="as_str") {
+        prefix+="result=ku_ob_error(\"expected str value\");goto leave;\n"
+        return ok(val("str",prefix,"((KuProjectionString){0})"))
+    }
+    prefix+="result=ku_ob_error(\"expected int value\");goto leave;\n"
+    return ok(val("int",prefix,"INT64_C(0)"))
+}
+
+fn MapExpr(&ops:[Op],i:int,&vars:[MapLocal],checked:bool,&storage:str,depth:int): MapValue! {
+    if (depth>96) fail "object expression nesting limit"
+    node=ops[i].clone()
+    id="e"+str(i)
+    next=depth+1
+    argc=node.args.len()
+    if (node.kind=="Null") return ok(val("null","","0"))
+    if (node.kind=="String") return literal(node,id)
+    if (node.kind=="Int") {
+        if (node.value<0) fail "unexpected negative integer token"
+        return ok(val("int","","INT64_C("+str(node.value)+")"))
+    }
+    if (node.kind=="Bool") {
+        if (node.text!="true" && node.text!="false") fail "invalid boolean token"
+        return ok(val("bool","",node.text))
+    }
+    if (node.kind=="Variable") {
+        idx=ReadLocal(vars,node.text)?
+        return ok(MapValue{ty:vars[idx].ty.clone(),prep:"",expr:vars[idx].place.clone(),local:idx})
+    }
+    if (node.kind=="ObjectLiteral" && argc==0) return ok(val("empty","",""))
+    if (node.kind=="Binary" && argc==2) {
+        a=MapExpr(ops,node.args[0],vars,checked,storage,next)?
+        b=MapExpr(ops,node.args[1],vars,checked,storage,next)?
+        return binary(node.text,a,b,id)
+    }
+    if (node.kind=="Unary" && argc==1) {
+        value=MapExpr(ops,node.args[0],vars,checked,storage,next)?
+        if (node.text=="!" && value.ty=="bool") return ok(val("bool",value.prep.clone(),"(!"+value.expr.clone()+")"))
+        if (node.text=="-" && value.ty=="int") {
+            zero=val("int","","0")
+            return binary("-",zero,value,id)
+        }
+        fail "invalid unary operation in object expression"
+    }
+    if (node.kind=="Field") return MapField(ops,i,vars,storage,false)
+    if (node.kind=="Index" && argc==2) {
+        array=MapExpr(ops,node.args[0],vars,checked,storage,next)?
+        index=MapExpr(ops,node.args[1],vars,checked,storage,next)?
+        if (array.ty!="args" || index.ty!="int") fail "expected argument array and integer index"
+        at=id.clone()+"_at"
+        code=index.prep.clone()+"int64_t "+at.clone()+"="+index.expr.clone()+";\n"
+        code+="if ("+at.clone()+"<0 || (uint64_t)"+at.clone()+">="+array.expr.clone()+".len){\n"
+        code+="result=ku_ob_bounds("
+        code+=at.clone()+","+array.expr.clone()+".len); goto leave;}\n"
+        return ok(val("element",code,array.expr.clone()+".data["+at+"]"))
+    }
+    if (node.kind=="Call" && argc>0) {
+        method=ops[node.args[0]].clone()
+        if (method.kind!="Field" || method.args.len()!=1) fail "expected an object method"
+        recv=MapExpr(ops,method.args[0],vars,checked,storage,next)?
+        if (method.text=="len" && argc==1 && recv.ty=="args") {
+            return ok(val("int","","((int64_t)"+recv.expr.clone()+".len)"))
+        }
+        if (method.text=="clone" && argc==1) {
+            if (recv.ty=="str" || recv.ty=="element" || recv.ty=="copy_str") return ok(val("copy_str",recv.prep.clone(),recv.expr.clone()))
+            if (recv.ty=="object") return ok(val("copy_map",recv.prep.clone(),recv.expr.clone()))
+            if (recv.ty=="value" || recv.ty=="text" || recv.ty=="mixed") return ok(val(recv.ty.clone(),recv.prep.clone(),recv.expr.clone()))
+        }
+        if (method.text=="get_or" && argc==3 && recv.ty=="object") {
+            k=MapExpr(ops,node.args[1],vars,checked,storage,next)?
+            fallback=MapExpr(ops,node.args[2],vars,checked,storage,next)?
+            if (k.ty!="str" && k.ty!="element" && k.ty!="copy_str") fail "object key must be str"
+            // get_or consumes its default even on a hit. Treat its result
+            // as a view until assign/put saves it, just like a checked read.
+            if (fallback.ty=="element") fail "cannot move an owned value out of an array by indexing"
+            if (storage=="mixed") {
+                if (fallback.ty!="str" && fallback.ty!="copy_str" && fallback.ty!="int" && fallback.ty!="mixed") fail "unsupported object default"
+                init=k.prep.clone()+fallback.prep.clone()+"KuObPayload "+id.clone()+"="+Payload(fallback)?+";\n"
+                init+="(void)ku_ob_get(&"+recv.expr.clone()+","+k.expr.clone()+",&"+id.clone()+");\n"
+                return ok(val("mixed",init,id))
+            }
+            if (fallback.ty=="str" || fallback.ty=="copy_str" || fallback.ty=="text") {
+                if (storage!="text") fail "text object specialization needed"
+                view=k.prep.clone()+fallback.prep.clone()+"KuProjectionString "+id.clone()+"="+fallback.expr.clone()+";\n"
+                view+="(void)ku_ob_get(&"+recv.expr.clone()+","+k.expr.clone()+",&"+id.clone()+");\n"
+                return ok(val("text",view,id))
+            }
+            if (!asInt(fallback) || storage=="text") fail "object fallback type differs from payload"
+            code=k.prep.clone()+fallback.prep.clone()+"int64_t "+id.clone()+"="+fallback.expr.clone()+";\n"
+            code+="(void)ku_ob_get(&"+recv.expr.clone()+","+k.expr.clone()+",&"+id.clone()+");\n"
+            return ok(val("value",code,id))
+        }
+        fail "unsupported object method "+method.text
+    }
+    if (node.kind=="TryUnwrap" && argc==1) {
+        if (!checked) fail "? requires a result entry"
+        child=ops[node.args[0]].clone()
+        if (child.kind=="Index" && child.args.len()==2) {
+            recv=MapExpr(ops,child.args[0],vars,checked,storage,next)?
+            k=MapExpr(ops,child.args[1],vars,checked,storage,next)?
+            if (recv.ty!="object" || (k.ty!="str" && k.ty!="element" && k.ty!="copy_str")) fail "expected object[str]?"
+            ty="value"
+            cty="int64_t"
+            if (storage=="mixed") {
+                ty="mixed"
+                cty="KuObPayload"
+            } else if (storage=="text") {
+                ty="text"
+                cty="KuProjectionString"
+            }
+            code=k.prep.clone()+cty+" "+id.clone()+"={0};\n"
+            code+="if(!ku_ob_get(&"+recv.expr.clone()+","+k.expr.clone()+",&"+id.clone()+")){"
+            code+="result=ku_ob_missing("+k.expr.clone()+");goto leave;}\n"
+            return ok(val(ty,code,id))
+        }
+        if (child.kind!="Call" || child.args.len()!=1) fail "expected checked object conversion"
+        method=ops[child.args[0]].clone()
+        if (method.kind!="Field" || method.args.len()!=1) fail "expected checked method"
+        if (method.text=="args") {
+            src=ops[method.args[0]].clone()
+            if (src.kind!="Variable" || src.text!="cli" || FindLocal(vars,"cli")>=0) fail "invalid CLI namespace"
+            return ok(val("new_args","",""))
+        }
+        if (method.text=="as_int" || method.text=="as_str") {
+            value=MapExpr(ops,method.args[0],vars,checked,storage,next)?
+            return converted(method,value)
+        }
+    }
+    fail "unsupported object expression "+node.kind
+}

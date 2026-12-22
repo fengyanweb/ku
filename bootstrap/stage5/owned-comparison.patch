@@ -1,0 +1,26 @@
+--- a/bootstrap/semantics/linked_char_iter_c.ku
++++ b/bootstrap/semantics/linked_char_iter_c.ku
+@@ -168,7 +168,10 @@
+         left_id = LinkedNullChild(project, 1, node, 0)
+         checked = LinkedChildKindIs(project, node, 0, "TryUnwrap")
+-        if (checked || ProjectionCloneSource(project.supplied[0].named.parsed.arena.nodes,
++        // Equality with a string literal gives a known string context.
++        // A call can produce a new owner, so compare before dropping it.
++        returned = LinkedChildKindIs(project, node, 0, "Call") && LinkedChildKindIs(project, node, 1, "String")
++        if (checked || returned || ProjectionCloneSource(project.supplied[0].named.parsed.arena.nodes,
+             project.supplied[0].named.parsed.arena.edges, left_id) != 0) {
+-            // A checked value or explicit clone has a dedicated temporary.
++            // A checked value, owned call result or explicit clone has a dedicated temporary.
+             // Publish it before evaluating a second fallible operand. Keep all
+             // other right operands on the readonly path.
+--- a/bootstrap/semantics/project_manifest.ku
++++ b/bootstrap/semantics/project_manifest.ku
+@@ -330,5 +330,7 @@
+     if (found == 0) {
+         if (depth == 0) { return LowerLinkedPredicate(project, state, id) }
+-        if (!checked) { return LowerLinkedNullRead(project, state, id, depth) }
++        if (!checked && !(left.kind == "Call" && LinkedChildKindIs(project, node, 1, "String"))) {
++            return LowerLinkedNullRead(project, state, id, depth)
++        }
+         // Compare while both temporaries are alive. An enclosing logical
+         // predicate can skip this path, so outer owners and individual

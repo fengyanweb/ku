@@ -1,0 +1,214 @@
+// Only the declared reader uses this adapter. A marker is a scanner-only
+// name, impossible to spell with the source identifier grammar. The normal
+// parser still owns every expression, delimiter and diagnostic location.
+import { Token } from "./stage1/token.ku"
+import { ParseOutput, EmptyArena, ValidateParseOutput } from "./stage2/ast.ku"
+import { ParseScannedTokens } from "./stage3/parser.ku"
+import { ReadExpressionEnd } from "./stage3/body_support.ku"
+import { AppendStage3Node, RejectAt, SpanFromNode } from "./stage3/support.ku"
+
+fn NeedsEnumFlow(&tokens: [Token]): bool {
+    for i in tokens.len() {
+        if (tokens[i].kind == "Match") { return true }
+    }
+    return false
+}
+
+fn patternPart(&token: Token): bool {
+    return token.kind == "Int" || token.kind == "Float" || token.kind == "String"
+        || token.kind == "True" || token.kind == "False" || token.kind == "Null"
+}
+
+// Same grammar as the Stage 0 pattern reader. A payload may itself be
+// an enum constructor pattern. Count open constructors, never recurse.
+fn patternEnd(&tokens: [Token], start: int, last: int): int! {
+    i = start
+    depth = 0
+    reading = i < last
+    while (reading) {
+        token = tokens[i].clone()
+        i = i + 1
+        enter = false
+        if (token.kind == "Ident" && token.lexeme != "_" && tokens[i].kind == "Dot") {
+            components = 0
+            while (i < last && tokens[i].kind == "Dot") {
+                components = components + 1
+                i = i + 1
+                if (components > 2 || tokens[i].kind != "Ident") {
+                    RejectAt(tokens[i].clone(), "unexpected_token", "expected enum variant in match pattern")?
+                }
+                i = i + 1
+            }
+            if (tokens[i].kind == "LParen") {
+                i = i + 1
+                if (tokens[i].kind == "RParen") { i = i + 1 }
+                else {
+                    depth = depth + 1
+                    enter = true
+                }
+            }
+        } else if (token.kind != "Ident" && !patternPart(token)) {
+            RejectAt(token, "unsupported_match_pattern", "expected match pattern")?
+        }
+        if (!enter) {
+            while (depth > 0 && tokens[i].kind == "RParen") {
+                i = i + 1
+                depth = depth - 1
+            }
+            if (depth == 0) { return ok(i) }
+            if (tokens[i].kind != "Comma") {
+                RejectAt(tokens[i].clone(), "unexpected_token", "expected ')' after payload patterns")?
+            }
+            i = i + 1
+        }
+        reading = i < last
+    }
+    RejectAt(tokens[last].clone(), "unexpected_eof", "incomplete match pattern")?
+    return ok(last)
+}
+
+fn punctuation(&source: Token, kind: str, text: str): Token {
+    token = source.clone()
+    token.kind = kind
+    token.lexeme = text
+    token.int_value = 0
+    return token
+}
+
+fn section(&tokens: [Token], begin: int, end: int, initial: [Token], pattern: bool): [Token]! {
+    output = initial
+    if (begin < 0 || end < begin || end > tokens.len() || output.len() > 4096 - (end - begin)) {
+        fail "match expression exceeds token limit"
+    }
+    i = begin
+    while (i < end) {
+        token = tokens[i].clone()
+        if (pattern && token.kind == "Ident" && token.lexeme == "_" && (i == begin || tokens[i - 1].kind != "Dot")) {
+            token.lexeme = "#wild"
+        }
+        output = output.push(token)
+        i = i + 1
+    }
+    return ok(output)
+}
+
+// Turn a match into a temporary call with one private argument list per
+// arm. Keep the lexical locations of all user tokens, including bindings.
+// The synthetic call boundaries are removed before publication.
+fn wrapMatch(&tokens: [Token], start: int): [Token]! {
+    last = tokens.len() - 1
+    subject = start + 1
+    body = ReadExpressionEnd(tokens, subject, last, "for_header")?
+    if (body <= subject || body >= last || tokens[body].kind != "LBrace") {
+        RejectAt(tokens[start].clone(), "unexpected_token", "expected match value and '{'")?
+    }
+    empty: [Token] = []
+    stream = section(tokens, 0, start, empty, false)?
+    stream = stream.push(punctuation(tokens[start], "Ident", "#match"))
+    stream = stream.push(punctuation(tokens[start], "LParen", "("))
+    stream = section(tokens, subject, body, stream, false)?
+    i = body + 1
+    if (tokens[i].kind == "RBrace") { RejectAt(tokens[i].clone(), "unexpected_token", "expected match arm")? }
+    while (i < last && tokens[i].kind != "RBrace") {
+        pattern = patternEnd(tokens, i, last)?
+        wildcard = tokens[i].kind == "Ident" && tokens[i].lexeme == "_"
+        stream = stream.push(punctuation(tokens[i], "Comma", ","))
+        stream = stream.push(punctuation(tokens[i], "Ident", "#arm"))
+        stream = stream.push(punctuation(tokens[i], "LParen", "("))
+        stream = section(tokens, i, pattern, stream, true)?
+        arrow = pattern
+        guarded = tokens[pattern].kind == "If"
+        if (guarded) {
+            arrow = ReadExpressionEnd(tokens, pattern + 1, last, "match_guard")?
+            if (arrow <= pattern + 1) { RejectAt(tokens[pattern].clone(), "unexpected_token", "missing match guard")? }
+            stream = stream.push(punctuation(tokens[pattern], "Comma", ","))
+            stream = section(tokens, pattern + 1, arrow, stream, false)?
+        }
+        if (tokens[arrow].kind != "Arrow") {
+            RejectAt(tokens[arrow].clone(), "unexpected_token", "expected '=>' after match pattern")?
+        }
+        finish = ReadExpressionEnd(tokens, arrow + 1, last, "match_arm")?
+        if (finish <= arrow + 1) { RejectAt(tokens[arrow].clone(), "unexpected_token", "missing match arm value")? }
+        stream = stream.push(punctuation(tokens[arrow], "Comma", ","))
+        stream = section(tokens, arrow + 1, finish, stream, false)?
+        stream = stream.push(punctuation(tokens[finish - 1], "RParen", ")"))
+        i = finish
+        if (tokens[i].kind == "Comma") { i = i + 1 }
+        if (tokens[i].kind == "Semicolon") { i = i + 1 }
+        if (wildcard && !guarded && i < last && tokens[i].kind != "RBrace") {
+            RejectAt(tokens[i].clone(), "unreachable_match_arm", "match arm after catch-all pattern is unreachable")?
+        }
+    }
+    if (i == last) { RejectAt(tokens[last].clone(), "unexpected_eof", "expected '}' after match arms")? }
+    stream = stream.push(punctuation(tokens[i], "RParen", ")"))
+    return section(tokens, i + 1, tokens.len(), stream, false)
+}
+
+fn restore(parsed: ParseOutput): ParseOutput! {
+    original = parsed.arena
+    nodes = original.nodes
+    edges = original.edges
+    mapped: [int] = []
+    output = EmptyArena()
+    i = 0
+    while (i < nodes.len()) {
+        node = nodes[i].clone()
+        if (node.kind == "Variable" && (node.text == "#match" || node.text == "#arm")) {
+            mapped = mapped.push(0)
+        } else {
+            first = node.first_edge
+            stop = first + node.edge_count
+            if (node.kind == "Call" && first < stop && mapped[edges[first] - 1] == 0) {
+                marker = nodes[edges[first] - 1].text.clone()
+                first = first + 1
+                if (stop - first < 2) { fail "incomplete match" }
+                if (marker == "#match") { node.kind = "Match" }
+                else {
+                    if (marker != "#arm" || stop - first > 3) { fail "invalid match arm" }
+                    node.kind = "MatchArm"
+                }
+            }
+            if (node.kind == "Variable" && node.text == "#wild") {
+                node.kind = "MatchWildcard"
+                node.text = ""
+            }
+            children: [int] = []
+            pending = first < stop
+            while (pending) {
+                id = mapped[edges[first] - 1]
+                if (id <= 0) { fail "unresolved match marker" }
+                children = children.push(id)
+                first = first + 1
+                pending = first < stop
+            }
+            error = Token { kind: "", lexeme: "", int_value: 0, line: node.line, column: node.column,
+                offset: node.offset, end_line: node.end_line, end_column: node.end_column, end_offset: node.end_offset }
+            { arena: output, root: root } = AppendStage3Node(node.kind.clone(), node.text.clone(), node.int_value,
+                SpanFromNode(node), children, error, output)?
+            mapped = mapped.push(root)
+        }
+        i = i + 1
+    }
+    root = mapped[nodes.len() - 1]
+    return ValidateParseOutput(ParseOutput { arena: output, root: root })
+}
+
+fn EnumFlow(tokens: [Token], size: int): ParseOutput! {
+    // Handle nested forms inside out. Every rewrite preserves the prefix
+    // before its match and consumes that keyword exactly once.
+    if (tokens.len() < 2 || tokens.len() > 4096) { fail "invalid match token stream" }
+    stream = tokens
+    index = stream.len() - 1
+    work = 0
+    remaining = index > 0
+    while (remaining) {
+        index = index - 1
+        if (stream[index].kind == "Match") {
+            work = work + stream.len()
+            if (work > 131072) { fail "match expression work limit exceeded" }
+            stream = wrapMatch(stream, index)?
+        }
+        remaining = index > 0
+    }
+    return restore(ParseScannedTokens(stream, size, true)?)
+}

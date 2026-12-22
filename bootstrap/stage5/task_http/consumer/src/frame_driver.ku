@@ -1,0 +1,89 @@
+// Non-looping task subset. Every actual suspension owns a distinct poll,
+// ready, cleanup, success and failure state. No speculative compute banks.
+import { Op } from "./numeric.ku"
+import { ClientFact, ClientResult } from "./http_async_types.ku"
+import { TaskOrdinal } from "./task_abi.ku"
+import { FrameBuild, FrameMap, FramePath, FrameLiteral, FrameSuffix } from "./frame_slots.ku"
+import { FrameBinding, FrameStatement, FrameSuspend } from "./frame_edges.ku"
+import { FrameObject, FrameOperation, FrameRecord } from "./frame_values.ku"
+import { FrameStorage, FrameImage } from "./frame_storage.ku"
+
+fn lower(seed:FrameBuild,&ops:[Op],&f:ClientFact):FrameBuild! {
+    s=seed
+    op=f.action.clone()
+    if (op=="async" || op=="record.field" || op=="object.field" || op=="capture" ||
+        op=="project" || op=="task.call" || op=="discard") return ok(s)
+    if (op=="literal") return FrameLiteral(s,ops,f.node,f.type_name.clone())
+    if (op=="read" || op=="take") {
+        value=FramePath(s,ops,f.node,f.source)?
+        return FrameMap(s,f.node,value)
+    }
+    if (op=="conditional.rhs") {
+        s.lazy+=1
+        return ok(s)
+    }
+    if (op=="compare" || op=="not" || op=="concat" || op=="short.circuit" ||
+        op=="clone" || op=="call.sync") return FrameOperation(s,ops,f)
+    if (op=="record") return FrameRecord(s,ops,f.node)
+    if (op=="config" || op=="headers") return FrameObject(s,ops,f)
+    if (op=="argument" || op=="bind" || op=="rest" || op=="return.sync" ||
+        op=="closure" || op=="propagate") return FrameBinding(s,ops,f)
+    if (op=="await" || op=="time.sleep" || op=="http.request.object") return FrameSuspend(s,ops,f)
+    return FrameStatement(s,ops,f)
+}
+
+fn dispatch(&ops:[Op],&s:FrameBuild):str! {
+    id=str(s.owner)
+    fnName="ku_task_frame_"+id.clone()
+    c="static uint32_t "+fnName.clone()+"_report_compute_return(const KuTaskFrameClockV1* clock,int cleanup,"
+        +"size_t budget,size_t units,size_t operations,int mode,uint32_t status) {\n"
+    c+="  if (!cleanup && clock->host) { KuTaskAdapterHostV1* h=(KuTaskAdapterHostV1*)clock->host;\n"
+    c+="    if (mode) ku_task_driver_compute_report_reservation(h->ticket,h->control,units,operations);\n"
+    c+="    else if (budget<=64u) ku_task_driver_compute_report_states(h->ticket,h->control,64u-budget);\n"
+    c+="  }\n  return status;\n}\n"
+    c+="#define KU_FRAME_LITERAL(s) ku_string_static((const uint8_t*)(s),sizeof(s)-1)\n"
+    c+="#define KU_FRAME_RETURN(code) return "+fnName.clone()+"_report_compute_return(clock,cleanup,__ku_dispatch_budget,0u,0u,0,(code))\n"
+    c+="static uint32_t "+fnName+"_drive(KuTaskFrame_"+id.clone()+"* frame,const KuTaskFrameClockV1* clock,int cleanup) {\n"
+    c+="  size_t __ku_dispatch_budget=64u;\n"
+    if (s.states>1) {
+        c+="  const size_t __ku_reservation_base=0,__ku_reservation_limit=0,__ku_reservation_ops=0;\n"
+        c+="  const int __ku_reservation_mode=0;\n"
+    }
+    c+="  KuTaskAdapterHostV1* frame_host=(KuTaskAdapterHostV1*)clock->host;\n"
+    c+=s.literals.clone()+"  goto ku_task_dispatch;\nku_task_dispatch:;\n"
+    c+="  if (cleanup) goto ku_task_terminated;\n  if (!frame_host) goto ku_frame_invalid;\n"
+    c+="  if (ku_task_control_atomic_load(&frame_host->control->phase)!=KU_TASK_CONTROL_LIVE) {\n"
+    c+="    frame->header.cleanup_state=UINT32_MAX; frame->header.status=KU_TASK_FRAME_PENDING;\n"
+    c+="    frame->header.running=0; KU_FRAME_RETURN(KU_TASK_FRAME_PENDING);\n  }\n"
+    c+="  if (!__ku_dispatch_budget) {\n"
+    c+="    ku_task_driver_note_quantum_yield(frame_host->ticket,frame_host->control,0);\n"
+    c+="    frame->header.status=KU_TASK_FRAME_PENDING; frame->header.running=0;\n"
+    c+="    KU_FRAME_RETURN(KU_TASK_FRAME_PENDING);\n  }\n"
+    c+="  --__ku_dispatch_budget;\n  ku_task_driver_compute_close_banks(frame_host->ticket,frame_host->control);\n"
+    c+="  switch (frame->header.state) {\n"+s.code.clone()+"  default: goto ku_frame_invalid;\n  }\n"
+    c+="ku_frame_invalid: frame->header.running=0; KU_FRAME_RETURN(KU_TASK_FRAME_INVALID_STATE);\n"
+    c+="ku_task_terminated:;\n  if (!cleanup) goto ku_frame_invalid;\n"
+    c+="  if (clock->now_ms(clock->context)>=frame->header.cleanup_deadline_ms) frame->header.cleanup_timed_out=1;\n"
+    c+="  ku_stage_release_"+id+"(frame);\n"
+    c+="  if (frame->header.result_initialized) { frame->header.result_initialized=0;\n"
+    c+="    ku_result_drop_"+FrameSuffix(ops,s.result)?+"(&frame->result); }\n"
+    c+="  frame->header.running=0; KU_FRAME_RETURN(frame->header.status);\n}\n"
+    return ok(c+"#undef KU_FRAME_RETURN\n#undef KU_FRAME_LITERAL\n")
+}
+
+fn MakeFrame(&ops:[Op],&facts:[ClientFact],task:int):FrameImage! {
+    result=ClientResult(ops,task)?
+    s=FrameBuild{task:task,owner:TaskOrdinal(ops,task)?,result:result,types:[],refs:[],
+        states:1,branch:-1,caught:-1,guard:-1,lazy:0,code:"  case 0u:;\n",literals:""}
+    last=""
+    for i in facts.len() {
+        if (facts[i].task!=task) continue
+        last=facts[i].action.clone()
+        s=lower(s,ops,facts[i])?
+        if (s.code.byte_len()>524288 || s.literals.byte_len()>131072) fail "frame generated code limit"
+    }
+    if (s.lazy!=0 || s.branch>=0 || s.guard>=0 || s.caught>=0 ||
+        (last!="return" && last!="fail")) fail "frame unresolved edge"
+    c=dispatch(ops,s)?
+    return FrameStorage(ops,s,c)
+}

@@ -1,0 +1,27 @@
+import { Any, All, FilterIndices, GroupBy, Reduce } from "array"
+
+struct Entry {
+    category: str
+    payload: [str]
+}
+
+fn category(&entry: Entry): str { return entry.category.clone() }
+fn sum(count: int, &entry: Entry): int { return count + entry.payload.len() }
+
+fn main(): null! {
+    first = Entry { category: "", payload: ["a", "b"] }
+    second = Entry { category: "中文", payload: [] }
+    third = Entry { category: "", payload: ["x"] }
+    source = [first, second, third]
+    minCount = 1
+    keep = (&item: Entry): bool => item.payload.len() >= minCount
+    if (!Any(source, keep) || All(source, keep)) fail "closure"
+    if (json.encode(FilterIndices(source, keep))? != "[0,2]") fail "indices"
+    if (Reduce(source, 0, sum) != 3) fail "fold"
+    groups = GroupBy(source, category)?
+    if (groups[0].key != "" || groups[1].key != "中文") fail "keys"
+    if (json.encode(groups[0].indices)? != "[0,2]") fail "member positions"
+    if (source[groups[0].indices[1]].payload[0] != "x") fail "source ownership"
+    println("collections borrowed records ok")
+    return ok(null)
+}

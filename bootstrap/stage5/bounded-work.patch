@@ -1,0 +1,47 @@
+--- a/bootstrap/semantics/linked_null_read_c.ku
++++ b/bootstrap/semantics/linked_null_read_c.ku
+@@ -11,14 +11,13 @@
+ import { IsLinkedNegation, LinkedCopyResult, ValidLinkedNegation } from "./type_names.ku"
+ import { DeclarationSpan } from "./names.ku"
+ import { RejectLayout } from "./struct_layouts.ku"
+-import { EmitLinkedReadonlyCall } from "./linked_queue.ku"
+ import { LinkedDirectCallExpression, LinkedNullFunction, LinkedReadonlyExpression, LinkedNullExpression, LinkedNullState, LinkedNullValue, RememberLinkedCall } from "./link_plan_c.ku"
+ import { EmitCheckedScalarArithmetic, EmitScalarStringPair } from "./scalar_int_emit.ku"
+ import { GuardLinkedStringPredicate } from "./guarded_struct_c.ku"
+ import { EmitLinkedIntAppend } from "./struct_array_c.ku"
+ import { LinkedBuiltin, LinkedIntResult, LinkedNullChild, LinkedNullDependency, LinkedNullNode, LinkedNullProject, LinkedStringResult, LowerLinkedNullLeaf, SameLinkedType } from "./linked_null_types_c.ku"
+ import { LinkedJsonArgument, LinkedCheckedSource, EmitLinkedJson } from "./linked_json_values.ku"
+-import { CloneLinkedRecord, FinishLinkedFieldRead } from "./linked_field_read.ku"
++import { EmitLinkedReadonlyCall, CloneLinkedRecord, FinishLinkedFieldRead } from "./linked_field_read.ku"
+
+ fn LowerLinkedIntArrayLiteral(&project: LinkedNullProject, state: LinkedNullState, &literal: Node, id: int,
+                                binding: str, name: str): LinkedNullExpression! {
+--- a/bootstrap/semantics/scalar_project_c.ku
++++ b/bootstrap/semantics/scalar_project_c.ku
+@@ -4,7 +4,7 @@
+ import { DeclarationSpan } from "./names.ku"
+ import { FindLinkedLocalRead } from "./call_contracts.ku"
+ import { LinkedAbsoluteType, LinkedBuiltin, LinkedNullChild, LinkedIntResult, LinkedNullCType, LinkedNullNode, LinkedNullProject, LinkedNullView, LinkedStringResult } from "./linked_null_types_c.ku"
+-import { BuiltinLinkPlanType, LinkPlanDeclaration, LinkPlanType, LinkedLocalAppend, LinkedLocalAppendIndex, LinkedNullBinding, LinkedNullExpression, LinkedNullFunction, LinkedNullIntArrayOwner, LinkedNullSlot, LinkedNullState, LinkedNullValue, LinkedReadonlyExpression, LinkedScopedCallbackTypes } from "./link_plan_c.ku"
++import { BuiltinLinkPlanType, LinkPlanDeclaration, LinkPlanType, LinkedLocalAppend, LinkedLocalAppendIndex, LinkedNullBinding, LinkedNullExpression, LinkedNullFunction, LinkedScalarArrayOwner, LinkedNullIntArrayOwner, LinkedNullSlot, LinkedNullState, LinkedNullValue, LinkedReadonlyExpression, LinkedScopedCallbackTypes } from "./link_plan_c.ku"
+ import { CollectFields, HasUnitEnumMember, LayoutIndex, RejectLayout, StructFieldLayout, StructLayout } from "./struct_layouts.ku"
+ import { BuildProjectOwningLayouts, OrderCStructLayouts, OrderProjectOwningLayouts } from "./nested_struct_c.ku"
+ import { FindUnitEnumType, LinkedCopyResult, ReadUnitEnumVariant, RequireUnitEnum, SameBoundTypeIdentity, TypeNameBinding } from "./type_names.ku"
+@@ -108,7 +108,7 @@
+     work_limit = supplied.len() * 4096
+     index = 0
+     while (index < work_limit) {
+-        if (index >= reachable.len()) { return ok(plans) }
++        if (index >= reachable.len()) return ok(plans)
+         key = reachable[index]
+         // Keys combine the module ordinal and one-based node ID, without collisions.
+         module_slot = (key - 1) / 4096
+@@ -253,7 +253,7 @@
+
+ fn RequireLinkedReadonlyCall(&callee: LinkedNullFunction, &at: Span, length: bool): null! {
+     valid = LinkedCopyResult(callee.result) || callee.result.declaration_kind == "UnitEnum" || LinkedStringResult(callee.result)
+-    if (length) valid = LinkedNullIntArrayOwner(callee.result)
++    if (length) valid = LinkedScalarArrayOwner(callee.result)
+     if (callee.returns_result || !valid)
+         RejectLayout("linked_readonly_call", "expected a plain scalar, str or unit enum, or a direct scalar array result for len()", at.clone())?
+     for parameter in callee.parameters.clone() {

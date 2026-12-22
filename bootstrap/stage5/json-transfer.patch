@@ -1,0 +1,136 @@
+--- a/bootstrap/semantics/linked_null_types_c.ku
++++ b/bootstrap/semantics/linked_null_types_c.ku
+@@ -82,5 +82,5 @@
+         RejectLayout("linked_callback_type", "callback result must be a named record with the declared result mode", result.span.clone())?
+     }
+-    if (count == 1) { return ok(RetagTypeNameBinding(result, "IntRecordReaderCallback")) }
++    if (count == 1) return ok(RetagTypeNameBinding(result, "IntRecordReaderCallback"))
+     return ok(RetagTypeNameBinding(result, "IntPairResultCallback"))
+ }
+@@ -116,27 +116,18 @@
+         return readIntCallback(project, unit, node, view)
+     }
+-    if (!view) {
+-        if (node.kind == "TypeArray") {
+-            return ReadLinkedOwnedArray(project, unit, id, true, true)
+-        }
+-        return LinkedNullType(project, unit, id)
+-    }
++    if (!view && node.kind == "TypeArray") return ReadLinkedOwnedArray(project, unit, id, true, true)
+     if (node.kind == "TypeArray" && node.edge_count == 1) {
+         ty = LinkedNullType(project, unit, LinkedNullChild(project, unit, node, 0))?
+-        if (ty.declaration_kind == "Struct") {
+-            return ok(RetagTypeNameBinding(ty, "StructArray"))
+-        }
+-        if (ty.declaration_kind == "Builtin" && (ty.name == "str" || ty.name == "int")) {
+-            return ok(RetagTypeNameBinding(ty, "BuiltinArray"))
+-        }
+-    } else if (node.kind == "TypeName") {
++        if (ty.declaration_kind == "Struct") return ok(RetagTypeNameBinding(ty, "StructArray"))
++        if (ty.declaration_kind == "Builtin" && (ty.name == "str" || ty.name == "int")) return ok(RetagTypeNameBinding(ty, "BuiltinArray"))
++    } else if (!view || node.kind == "TypeName") {
+         ty = LinkedNullType(project, unit, id)?
+-        if (ty.declaration_kind == "Builtin" && ty.name == "KuValue") return ok(RetagTypeNameBinding(ty, "JsonView"))
+-        if (LinkedStringResult(ty)) {
+-            return ok(RetagTypeNameBinding(ty, "StringView"))
+-        }
+-        if (ty.declaration_kind == "Struct") {
+-            return ok(RetagTypeNameBinding(ty, "StructView"))
+-        }
++        if (ty.declaration_kind == "Builtin" && ty.name == "KuValue") {
++            if (view) return ok(RetagTypeNameBinding(ty, "JsonView"))
++            return ok(RetagTypeNameBinding(ty, "LocalJson"))
++        }
++        if (!view) return ok(ty)
++        if (LinkedStringResult(ty)) return ok(RetagTypeNameBinding(ty, "StringView"))
++        if (ty.declaration_kind == "Struct") return ok(RetagTypeNameBinding(ty, "StructView"))
+     }
+     RejectLayout("linked_entry_view", "expected a readonly str, named struct or supported array", DeclarationSpan(node))?
+@@ -235,6 +226,6 @@
+         return ok(StrArrayViewLinkPlanType())
+     }
+-    if (binding.declaration_kind == "StringView" || binding.declaration_kind == "JsonView") {
+-        return ok(BuiltinLinkPlanType(binding.name.clone(), LinkedNullCType(binding)?, true))
++    if (binding.declaration_kind == "StringView" || binding.declaration_kind == "JsonView" || binding.declaration_kind == "LocalJson") {
++        return ok(BuiltinLinkPlanType(binding.name.clone(), LinkedNullCType(binding)?, LinkedNullView(binding)))
+     }
+     type = binding.clone()
+@@ -264,8 +255,8 @@
+     node = LinkedNullNode(project, unit, id)
+     if (!checked) {
+-        if (node.kind == "TypeArray") { return ReadLinkedOwnedArray(project, unit, id, true, true) }
++        if (node.kind == "TypeArray") return ReadLinkedOwnedArray(project, unit, id, true, true)
+         if (node.kind == "TypeFunction") {
+             reader = LinkedNullParameterType(project, unit, id, false)?
+-            if (reader.declaration_kind == "NullableRecordViewReader") { return ok(reader) }
++            if (reader.declaration_kind == "NullableRecordViewReader") return ok(reader)
+             RejectLayout("linked_callback_escape", "only the owned nullable reader may be returned", DeclarationSpan(node))?
+         }
+@@ -301,12 +292,12 @@
+     operation = ProjectionBuiltinLinkFor(id)
+     input_name = "str"
+-    if (id == 4) { input_name = "bytes" }
++    if (id == 4) input_name = "bytes"
+     input = RetagTypeNameBinding(LinkedBuiltin(input_name, at.clone()), "StringView")
+     index_type = LinkedBuiltin("int", at.clone())
+     parameters = ProjectionBuiltinInputs(id, input)
+-    if (id == 2) { parameters = parameters.push(index_type.clone()) }
+-    if (id == 2 || id == 4) { parameters = parameters.push(index_type) }
++    if (id == 2) parameters = parameters.push(index_type.clone())
++    if (id == 2 || id == 4) parameters = parameters.push(index_type)
+     binding = LinkedBuiltin(ProjectionBuiltinResultName(id), at)
+-    if (id == 8 || id == 14) { binding.declaration_kind = "OwnedStringArray" }
++    if (id == 8 || id == 14) binding.declaration_kind = "OwnedStringArray"
+     return ok(LinkedNullFunction { unit: 0, node: id, symbol: operation.symbol,
+         parameters: parameters, result: binding, returns_result: id != 5 && id != 15 && id != 16 && id != 17 && id != 19 })
+@@ -326,5 +317,5 @@
+         if (id == 0) {
+             builtin = ProjectionBuiltinLinkId(target.text, checked)
+-            if (builtin != 0) { return LinkedBuiltinDependency(project, from_unit, target, builtin) }
++            if (builtin != 0) return LinkedBuiltinDependency(project, from_unit, target, builtin)
+         }
+     }
+@@ -384,6 +375,6 @@
+
+ fn LinkedCheckedResultCType(&result: TypeNameBinding): str! {
+-    if (result.declaration_kind == "OwnedStringArray") { return ok("KuBootstrapResultStringArray") }
+-    if (LinkedNullHasResultValue(result)) { return ok("KuBootstrapResult_" + LinkedNullCType(result)?) }
++    if (result.declaration_kind == "OwnedStringArray") return ok("KuBootstrapResultStringArray")
++    if (LinkedNullHasResultValue(result)) return ok("KuBootstrapResult_" + LinkedNullCType(result)?)
+     return ok("KuBootstrapResultNull")
+ }
+@@ -406,7 +397,7 @@
+ fn LowerLinkedNullLeaf(state: LinkedNullState, &node: Node): LinkedNullExpression! {
+     at = DeclarationSpan(node)
+-    if (node.kind == "Variable" && node.edge_count == 0) { return ReadLinkedNullBinding(state, node) }
++    if (node.kind == "Variable" && node.edge_count == 0) return ReadLinkedNullBinding(state, node)
+     value = LinkedScalarLiteralC(node)?
+-    if (value.kind != "") { return ok(LinkedReadonlyExpression(state, LinkedBuiltin(value.kind, at), value.text)) }
++    if (value.kind != "") return ok(LinkedReadonlyExpression(state, LinkedBuiltin(value.kind, at), value.text))
+     RejectLayout("unsupported_linked_operand", "expected a bound value, literal or checked direct call", at.clone())?
+     return ok(LinkedReadonlyExpression(state, LinkedBuiltin("", at), ""))
+--- a/bootstrap/semantics/linked_parameters_c.ku
++++ b/bootstrap/semantics/linked_parameters_c.ku
+@@ -72,6 +72,6 @@
+     index = 0
+     validation = ""
+-    reading = index < function.edge_count
+-    while (reading) {
++    reading = true
++    while (reading && index < function.edge_count) {
+         node = LinkedNullNode(project, 1, LinkedNullChild(project, 1, function, index))
+         if (node.kind == "Parameter") {
+@@ -104,11 +104,10 @@
+                     + name.clone() + "->len > (uintmax_t)INT64_MAX) { invalid_array = true; goto cleanup; }\n"
+             }
+-            // A view-only unit needs the JSON types but may have no parser call.
+-            if (ty.declaration_kind == "JsonView") validation += "    (void)ku_lj_json_parse;\n"
++            // A JSON parameter needs the JSON types but may have no parser call.
++            if (ty.declaration_kind == "JsonView" || ty.declaration_kind == "LocalJson") validation += "    (void)ku_lj_json_parse;\n"
+             slot = AddLinkedNullSlot(project, state, node.text, name.clone(), ty, true)?
+             state = slot.state
+             state.code += "    (void)" + name + ";\n"
+             index = index + 1
+-            reading = index < function.edge_count
+         } else { reading = false }
+     }

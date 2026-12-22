@@ -1,0 +1,51 @@
+// Cross the service / linked-provider boundary only after checking the
+// exported carriers, modes, ownership and arity. Match the C types on both
+// sides of the external prototype. No pointer punning or payload copies.
+import { Unit } from "./plan.ku"
+
+fn HttpTransfers():str {
+    return "typedef struct { uint8_t *ptr; size_t len; size_t capacity; uint8_t storage; } KuProjectionString;\n"
+        + "typedef struct { KuProjectionString domain, code, message; } KuBootstrapError;\n"
+        + "typedef struct { bool ok; int64_t value; KuBootstrapError error; } KuBootstrapResult_int64_t;\n"
+        + "typedef struct { bool ok; KuProjectionString value; KuBootstrapError error; } KuBootstrapResult_KuProjectionString;\n"
+        + "static KuProjectionString ku_http_give(KuString s) { return (KuProjectionString){s.ptr,s.len,s.capacity,s.storage}; }\n"
+        + "static KuString ku_http_accept_text(KuProjectionString s) { return (KuString){s.ptr,s.len,s.capacity,s.storage}; }\n"
+        + "static KuError ku_http_accept_error(KuBootstrapError e) { return (KuError){ku_http_accept_text(e.domain),ku_http_accept_text(e.code),ku_http_accept_text(e.message)}; }\n"
+}
+
+fn HttpCheckedTarget(&u:Unit,arity:int,number:bool):str! {
+    if (u.builtin || !u.decl.checked || arity<1 || arity>32 || u.decl.refs.len()!=arity+1)
+        fail "http dependency expected checked function of specified arity"
+    inTypes=""
+    inputs=""
+    args=""
+    for k in arity {
+        if (u.decl.refs[k].semantic!="Builtin/str/value/KuProjectionString" ||
+            u.decl.refs[k].carrier!="KuProjectionString") fail "http dependency expected owned string"
+        if (k>0) {
+            inTypes+=","
+            inputs+=","
+            args+=","
+        }
+        inTypes+="KuProjectionString"
+        inputs+="KuString p"+str(k)
+        args+="ku_http_give(p"+str(k)+")"
+    }
+    kind="str"
+    carrier="KuBootstrapResult_KuProjectionString"
+    take="ku_http_accept_text(r.value)"
+    if (number) {
+        kind="int"
+        carrier="KuBootstrapResult_int64_t"
+        take="r.value"
+    }
+    if (u.decl.refs[arity].semantic!="Builtin/"+kind.clone()+"/value/"+carrier.clone() ||
+        u.decl.refs[arity].carrier!=carrier) fail "http dependency invalid result"
+    sym=u.decl.symbol.clone()
+    return ok("extern "+carrier.clone()+" "+sym.clone()+"("+inTypes+");\n"
+        + "static KuResult_"+kind.clone()+" ku_http_invoke_"+sym.clone()+"("+inputs+") {\n"
+        + "    "+carrier+" r="+sym+"("+args+");\n"
+        + "    KuResult_"+kind+" result={0}; result.ok=r.ok;\n"
+        + "    if (r.ok) result.value="+take+"; else result.error=ku_http_accept_error(r.error);\n"
+        + "    return result;\n}\n")
+}

@@ -1252,7 +1252,10 @@ fn task_request_fields(function: &crate::ir::task::TaskFunction) -> Option<u32> 
                 | TaskOp::StringContainsStep { .. }
                 | TaskOp::StringClone { .. }
                 | TaskOp::PrimitiveString { .. }
+                | TaskOp::ArrayStore { .. }
+                | TaskOp::TextSpan { .. }
                 | TaskOp::StringConcat { .. }
+                | TaskOp::ArrayRead { .. }
                 | TaskOp::ArrayTryGet { .. }
                 | TaskOp::ArrayTake { .. }
                 | TaskOp::Bytes { .. }

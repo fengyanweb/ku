@@ -1,0 +1,103 @@
+// Dynamic operands are supplied by the enclosing checked function or frame.
+// Their arguments are named by the zero-based occurrence, not source spelling.
+import { Op, TextLiteral } from "./numeric.ku"
+
+struct PgOperand {
+    argument:str
+    declarations:str
+    expression:str
+}
+
+fn PgBytes(node:int,&value:str):str! {
+    // Check before expanding UTF-8 into decimal C bytes.
+    if (value.byte_len()>65536) fail "pg literal emission limit"
+    return TextLiteral(node,value)
+}
+
+fn PgStatic(node:int):str {
+    name="ku_const_"+str(node)
+    return "ku_string_static("+name.clone()+",sizeof("+name+")-1u)"
+}
+
+fn PgOperandFor(&ops:[Op],node:int,&kind:str):PgOperand! {
+    if (node<0 || node>=ops.len()) fail "pg invalid operand"
+    value=node
+    if (kind=="clone") value=ops[ops[node].args[0]].args[0]
+    if (kind=="convert") value=ops[node].args[1]
+    integer=kind=="convert" || kind=="int"
+    if (ops[value].kind=="Int" && integer) {
+        if (ops[value].value<0) fail "pg invalid integer literal"
+        return ok(PgOperand{argument:"",declarations:"",expression:"INT64_C("+str(ops[value].value)+")"})
+    }
+    if (ops[value].kind=="String" && !integer) {
+        return ok(PgOperand{argument:"",declarations:PgBytes(value,ops[value].text)?,
+            expression:PgStatic(value)})
+    }
+    if (ops[value].kind!="Variable" || ops[value].args.len()!=0) fail "pg unsupported operand"
+    name="p"+str(value)
+    ty="int64_t "
+    expression=name.clone()
+    if (!integer) {
+        if (kind=="move") {
+            ty="KuString *"
+            expression="ku_string_move("+name.clone()+")"
+        } else if (kind=="clone") {
+            ty="const KuString *"
+            expression="*"+name.clone()
+        } else fail "pg unexpected string transfer"
+    }
+    return ok(PgOperand{argument:ty+name,declarations:"",expression:expression})
+}
+
+fn PgClientCode(&ops:[Op],call:int,config:int):str! {
+    args=""
+    code="    KuObject *cfg=NULL;\n    if (!ku_object_try_new(0,&cfg)) ku_object_hard_fail_oom();\n"
+    for key in ops[config].args.clone() {
+        value=ops[key].args[0]
+        kind="int"
+        wrap="ku_v_int"
+        if (ops[key].text=="conninfo") {
+            kind="move"
+            wrap="ku_v_str"
+        }
+        operand=PgOperandFor(ops,value,kind)?
+        if (operand.argument!="") {
+            if (args!="") args+=", "
+            args+=operand.argument
+        }
+        code+=PgBytes(key,ops[key].text)?+operand.declarations
+        code+="    { KuString key="+PgStatic(key)+"; KuValue value="+wrap+"("+operand.expression+");\n"
+            +"      if (!ku_object_try_set_owned(cfg,&key,&value)) {\n"
+            +"        ku_string_drop(&key); ku_value_drop(&value); ku_object_drop(cfg); ku_object_hard_fail_oom();\n"
+            +"      } }\n"
+    }
+    if (args=="") args="void"
+    return ok("static inline KuResult_pg_client ku_stage_pg_client_"+str(call)+"("+args+") {\n"+code
+        +"    KuResult_pg_client result=ku_pg_client(cfg);\n    ku_object_drop(cfg);\n    return result;\n}\n")
+}
+
+// Task string reads must reserve result bytes through the task allocation host.
+fn PgReadCode(&ops:[Op],call:int,&action:str,task:bool):str! {
+    result="int64_t"
+    if (action=="value") result="KuResult_str"
+    else if (action=="value_int") result="KuResult_int"
+    else if (action=="is_null" || action=="value_bool") result="KuResult_bool"
+    else if (action!="rows" && action!="cols") fail "pg unbound reader"
+    host=""
+    prefix="ku_pg_"
+    values=""
+    if (task && action=="value") {
+        prefix="ku_task_host_pg_"
+        host="KuTaskAdapterHostV1 *host, "
+        values="host, "
+    }
+    args=host+"KuPgResult *owner"
+    values+="owner"
+    for i in ops[call].args.len()-1 {
+        input=PgOperandFor(ops,ops[call].args[i+1],"int")?
+        if (input.argument!="") args+=", "+input.argument
+        values+=", "+input.expression
+    }
+    return ok("static inline "+result+" ku_stage_pg_read_"+str(call)+"("+args+") {\n"
+        +"    return "+prefix+action.clone()+"("+values+");\n}\n")
+}

@@ -1,0 +1,183 @@
+// The allocator only sees Ku declarations and facts. Physical slots are
+// never recycled across labels, and no owner lives on a callback stack.
+import { Op, TextLiteral } from "./numeric.ku"
+import { Lookup, CopyType, Members } from "./products_types.ku"
+import { ClientMember } from "./http_async_types.ku"
+import { TaskBit, TaskPlace } from "./task_abi.ku"
+
+struct FrameRef {
+    node:int
+    slot:int
+    ty:str
+    expr:str
+    absent:str
+}
+
+struct FrameBuild {
+    task:int
+    owner:int
+    result:str
+    types:[str]
+    refs:[FrameRef]
+    states:int
+    branch:int
+    caught:int
+    guard:int
+    lazy:int
+    code:str
+    literals:str
+}
+
+fn FrameName(&name:str):str! {
+    if (name=="" || name.byte_len()>128 || name.starts_with("ku_c_name_") ||
+        name.starts_with("ku_dtoa_") || name.starts_with("KU_DTOA_")) fail "frame escaped identifier"
+    for ch in name.clone().chars() {
+        if (!"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789".contains(ch))
+            fail "frame unsupported identifier"
+    }
+    return ok(name.clone())
+}
+
+fn FrameSuffix(&ops:[Op],&ty:str):str! {
+    if (ty=="str" || ty=="int" || ty=="bool" || ty=="null") return ok(ty.clone())
+    if (ty=="HttpResponse") return ok("struct___ku_http_response")
+    if (ty=="#headers" || ty=="#config") return ok("kuvalue")
+    i=Lookup(ops,ty)
+    if (i<0 || ops[i].kind!="Struct") fail "frame unsupported slot type"
+    return ok("struct___ku_task_record_"+FrameName(ty)?)
+}
+
+fn FrameBare(&ty:str):str! {
+    for t in Members(ty) {
+        if (t!="null") return ok(t)
+    }
+    fail "frame expected non-null member"
+}
+
+fn FrameValue(node:int,ty:str,expr:str):FrameRef {
+    return FrameRef{node:node,slot:-1,ty:ty,expr:expr,absent:"0"}
+}
+
+fn FrameGet(&s:FrameBuild,node:int):FrameRef! {
+    for k in s.refs.len() {
+        j=s.refs.len()-1-k
+        if (s.refs[j].node==node) return ok(s.refs[j].clone())
+    }
+    fail "frame missing operand "+str(node)
+}
+
+fn FrameMap(seed:FrameBuild,node:int,value:FrameRef):FrameBuild! {
+    s=seed
+    if (s.refs.len()>=2048 || node<0 || value.expr.byte_len()>65536) fail "frame reference limit"
+    v=value
+    v.node=node
+    s.refs=s.refs.push(v)
+    return ok(s)
+}
+
+fn FrameAlloc(seed:FrameBuild,ty:str):FrameBuild! {
+    s=seed
+    if (s.types.len()>=64 || ty.contains("|") || ty.starts_with("fn(")) fail "frame physical slot limit or type"
+    s.types=s.types.push(ty)
+    return ok(s)
+}
+
+fn FrameSlot(&s:FrameBuild,index:int):FrameRef! {
+    if (index<0 || index>=s.types.len()) fail "frame invalid slot"
+    return ok(FrameRef{node:-1,slot:index,ty:s.types[index].clone(),expr:TaskPlace(index)?,absent:"0"})
+}
+
+fn FrameSet(slot:int):str {
+    return "  frame->header.initialized |= "+TaskBit(slot)+";\n"
+}
+
+fn FrameClear(&value:FrameRef):str! {
+    if (value.slot>=0 && value.expr==TaskPlace(value.slot)?) {
+        return ok("  frame->header.initialized &= ~"+TaskBit(value.slot)+";\n")
+    }
+    return ok("")
+}
+
+fn FrameMove(&ops:[Op],&value:FrameRef):str! {
+    if (value.absent!="0") fail "frame cannot transfer optional projection"
+    if (CopyType(value.ty) || (value.ty=="str" && value.slot<0)) return ok(value.expr.clone())
+    if (value.slot<0) fail "frame missing owned slot"
+    if (value.ty=="str") return ok("ku_string_move(&"+value.expr.clone()+")")
+    if (value.ty=="#headers" || value.ty=="#config") return ok("ku_value_move(&"+value.expr.clone()+")")
+    return ok("ku_move_"+FrameSuffix(ops,value.ty)?+"(&"+value.expr.clone()+")")
+}
+
+fn FrameStore(seed:FrameBuild,&ops:[Op],node:int,&value:FrameRef):FrameBuild! {
+    s=seed
+    slot=s.types.len()
+    s=FrameAlloc(s,value.ty.clone())?
+    out=FrameSlot(s,slot)?
+    s.code+="  "+out.expr.clone()+"="+FrameMove(ops,value)?+";\n"
+    if (!CopyType(value.ty)) s.code+=FrameClear(value)?
+    s.code+=FrameSet(slot)
+    return FrameMap(s,node,out)
+}
+
+fn FrameText(i:int):str {
+    n="ku_const_"+str(i)
+    return "ku_string_static("+n.clone()+",sizeof("+n+")-1)"
+}
+
+fn FrameLiteral(seed:FrameBuild,&ops:[Op],i:int,ty:str):FrameBuild! {
+    s=seed
+    text="0"
+    if (ty=="int") {
+        if (ops[i].value<0) fail "frame invalid integer"
+        text="INT64_C("+str(ops[i].value)+")"
+    }
+    else if (ty=="bool") {
+        if (ops[i].text!="true" && ops[i].text!="false") fail "frame invalid boolean"
+        text=ops[i].text.clone()
+    }
+    else if (ty=="str") {
+        s.literals+=TextLiteral(i,ops[i].text)?
+        text=FrameText(i)
+    } else if (ty!="null") fail "frame invalid literal"
+    return FrameMap(s,i,FrameValue(i,ty,text))
+}
+
+fn FrameProject(&ops:[Op],base:FrameRef,&key:str):FrameRef! {
+    v=base
+    member=ClientMember(ops,v.ty,key)?
+    v.expr="("+v.expr.clone()+")."+FrameName(key)?
+    if (member.contains("|")) {
+        v.absent="("+v.absent.clone()+" || "+v.expr.clone()+".is_null)"
+        v.expr+=".value"
+        v.ty=FrameBare(member)?
+    } else v.ty=member
+    return ok(v)
+}
+
+fn FramePath(&s:FrameBuild,&ops:[Op],node:int,binding:int):FrameRef! {
+    current=node
+    path:[int]=[]
+    while (ops[current].kind=="Field" || ops[current].kind=="OptionalField") {
+        if (path.len()>=8) fail "frame projection depth"
+        path=path.push(current)
+        current=ops[current].args[0]
+    }
+    value=FrameGet(s,binding)?
+    for j in path.len() {
+        at=path[path.len()-1-j]
+        value=FrameProject(ops,value,ops[at].text)?
+    }
+    return ok(value)
+}
+
+fn FrameExit(runtime:bool):str {
+    kind="KU_TASK_EXIT_USER_RESULT"
+    if (runtime) kind="KU_TASK_EXIT_RUNTIME_FAILURE"
+    return "  frame->header.result_initialized=1; frame->header.exit_class="+kind+";\n"
+        +"  frame->header.has_exit_deadline=0; frame->header.exit_deadline=0;\n"
+        +"  frame->header.cleanup_state=UINT32_MAX; frame->header.status=KU_TASK_FRAME_EXIT_STAGED;\n"
+        +"  frame->header.running=0; KU_FRAME_RETURN(KU_TASK_FRAME_EXIT_STAGED);\n"
+}
+
+fn FrameError(error:str,runtime:bool):str {
+    return "  frame->result.ok=false; frame->result.error="+error+";\n"+FrameExit(runtime)
+}

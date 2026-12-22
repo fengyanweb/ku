@@ -1,0 +1,168 @@
+// Only called after HttpHandlerScope and requestArity have checked the
+// unmerged ProductTree and the single-return synchronous handler.
+import { Op, TextLiteral } from "./numeric.ku"
+
+struct HttpJsonPart {
+    kind:str
+    code:str
+    slots:int
+}
+
+fn HttpJsonLiteral(id:int,&text:str):str! {
+    if (text.byte_len()>65536) fail "http.json literal limit"
+    return TextLiteral(id,text)
+}
+
+fn isName(&ops:[Op],i:int,&name:str):bool {
+    return ops[i].kind=="Variable" && ops[i].args.len()==0 && ops[i].text==name
+}
+
+// A plain variable spelling does not identify the wall clock. Reject an
+// alias, duplicate binding or shadow in the enclosing top-level declaration.
+fn clockAvailable(&ops:[Op],call:int):bool {
+    seen=false
+    start=0
+    for n in ops[ops.len()-1].args.clone() {
+        if (ops[n].kind=="Import") {
+            if (ops[n].text=="std.time" && ops[n].args.len()==0) {
+                if (seen) return false
+                seen=true
+            }
+            for k in ops[n].args.clone() {
+                for a in ops[k].args.clone() {
+                    if (ops[a].text=="time") return false
+                }
+                if (ops[k].text=="time") {
+                    if (seen || ops[k].args.len()!=0) return false
+                    if (!(ops[n].text=="std" && ops[k].kind=="ImportName") &&
+                        !(ops[n].text=="std.time" && ops[k].kind=="ImportNamespace")) return false
+                    seen=true
+                }
+            }
+        } else {
+            if (ops[n].text=="time") return false
+            if (start<=call && call<=n) {
+                for offset in n+1-start {
+                    i=start+offset
+                    if (ops[i].text=="time" && ops[i].kind!="Variable" && ops[i].kind!="Field" &&
+                        ops[i].kind!="String" && ops[i].kind!="ObjectLiteralField") return false
+                }
+            }
+        }
+        start=n+1
+    }
+    return seen
+}
+
+fn requestField(&ops:[Op],i:int,&param:str):str! {
+    if (param=="" || ops[i].kind!="Field" || ops[i].args.len()!=1 ||
+        !isName(ops,ops[i].args[0],param)) fail "http.json expected handler request"
+    return ok(ops[i].text.clone())
+}
+
+fn requestMap(&ops:[Op],i:int,&param:str,&prefix:str):str! {
+    field=requestField(ops,i,param)?
+    if (field=="params") return ok(prefix.clone()+"params")
+    if (field=="query") return ok(prefix.clone()+"query")
+    if (field=="headers") return ok(prefix.clone()+"headers")
+    fail "http.json expected request string map"
+}
+
+// The map reader already owns a copy. For an explicit clone the source
+// remains alive through the clone and is released immediately afterwards.
+fn HttpJsonCall(&ops:[Op],call:int,&param:str,&prefix:str,&dst:str):HttpJsonPart! {
+    count=ops[call].args.len()
+    if (count==0) fail "http.json missing callee"
+    method=ops[call].args[0]
+    if (ops[method].kind!="Field" || ops[method].args.len()!=1) fail "http.json unsupported call"
+    recv=ops[method].args[0]
+    if (ops[method].text=="millis" && count==1 && isName(ops,recv,"time")) {
+        if (!clockAvailable(ops,call)) fail "http.json expected standard time"
+        return ok(HttpJsonPart{kind:"int",code:dst.clone()+"=ku_v_int(ku_time_now_millis());\n",slots:1})
+    }
+    if (prefix=="") fail "http.json missing request"
+    code="{\n"
+    if (ops[method].text=="get_or" && count==3) {
+        map=requestMap(ops,recv,param,prefix)?
+        key=ops[call].args[1]
+        fallback=ops[call].args[2]
+        if (ops[key].kind!="String" || ops[fallback].kind!="String") fail "http.json expected literal lookup"
+        code+=HttpJsonLiteral(0,ops[key].text)?
+        code+=HttpJsonLiteral(1,ops[fallback].text)?
+        code+=dst.clone()+"=ku_v_str(ku_map_string(ku_object_get_or("+map
+            +",ku_string_static(ku_const_0,sizeof(ku_const_0)-1),ku_v_str(ku_string_static(ku_const_1,sizeof(ku_const_1)-1)))));\n"
+    } else if (ops[method].text=="clone" && count==1 && ops[recv].kind=="Field" && ops[recv].args.len()==1) {
+        parent=ops[recv].args[0]
+        if (ops[parent].kind=="Field") {
+            map=requestMap(ops,parent,param,prefix)?
+            code+=HttpJsonLiteral(0,ops[recv].text)?
+            code+="KuString field=ku_http_map_get("+map+",ku_string_static(ku_const_0,sizeof(ku_const_0)-1));\n"
+            code+=dst.clone()+"=ku_v_str(ku_string_clone(field));\nku_string_drop(&field);\n"
+        } else {
+            field=requestField(ops,recv,param)?
+            if (field!="path" && field!="method" && field!="body") fail "http.json expected request string"
+            code+=dst.clone()+"=ku_v_str(ku_string_clone("+prefix.clone()+field+"));\n"
+        }
+    } else fail "http.json unsupported call"
+    return ok(HttpJsonPart{kind:"str",code:code+"}\n",slots:1})
+}
+
+fn HttpJsonStatus(&ops:[Op],i:int):int! {
+    if (ops[i].kind=="Int" && ops[i].value>=0) return ok(ops[i].value)
+    if (ops[i].kind!="Field" || ops[i].args.len()!=1) fail "http.json expected constant status"
+    table=ops[i].args[0]
+    if (ops[table].kind!="Field" || ops[table].args.len()!=1 || !isName(ops,ops[table].args[0],"http"))
+        fail "http.json expected standard status"
+    return constantStatus(ops[table].text,ops[i].text)
+}
+
+// Generated from the two stdlib tables. The verifier checks every entry.
+fn constantStatus(&table:str,&name:str):int! {
+    if (table=="status") {
+        if (name=="ok") return ok(200)
+        if (name=="created") return ok(201)
+        if (name=="accepted") return ok(202)
+        if (name=="noContent") return ok(204)
+        if (name=="movedPermanently") return ok(301)
+        if (name=="found") return ok(302)
+        if (name=="seeOther") return ok(303)
+        if (name=="notModified") return ok(304)
+        if (name=="temporaryRedirect") return ok(307)
+        if (name=="permanentRedirect") return ok(308)
+        if (name=="badRequest") return ok(400)
+        if (name=="unauthorized") return ok(401)
+        if (name=="forbidden") return ok(403)
+        if (name=="notFound") return ok(404)
+        if (name=="methodNotAllowed") return ok(405)
+        if (name=="notAcceptable") return ok(406)
+        if (name=="requestTimeout") return ok(408)
+        if (name=="conflict") return ok(409)
+        if (name=="gone") return ok(410)
+        if (name=="contentTooLarge") return ok(413)
+        if (name=="uriTooLong") return ok(414)
+        if (name=="unsupportedMedia") return ok(415)
+        if (name=="rangeNotSatisfiable") return ok(416)
+        if (name=="expectationFailed") return ok(417)
+        if (name=="unprocessable") return ok(422)
+        if (name=="tooManyRequests") return ok(429)
+        if (name=="headerTooLarge") return ok(431)
+        if (name=="internalError") return ok(500)
+        if (name=="notImplemented") return ok(501)
+        if (name=="badGateway") return ok(502)
+        if (name=="serviceUnavailable") return ok(503)
+        if (name=="gatewayTimeout") return ok(504)
+    }
+    if (table=="code") {
+        if (name=="SUCCESS") return ok(200)
+        if (name=="CREATED") return ok(201)
+        if (name=="ACCEPTED") return ok(202)
+        if (name=="NO_CONTENT") return ok(204)
+        if (name=="BAD_REQUEST") return ok(400)
+        if (name=="UNAUTHORIZED") return ok(401)
+        if (name=="FORBIDDEN") return ok(403)
+        if (name=="NOT_FOUND") return ok(404)
+        if (name=="VALIDATION_FAILED") return ok(422)
+        if (name=="INTERNAL_ERROR") return ok(500)
+    }
+    fail "http.json unknown status"
+}

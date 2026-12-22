@@ -1,0 +1,428 @@
+import { fs, string, bytes } from "std"
+import { AppendText, AppendField, Digest, SourceKey } from "./digest.ku"
+import { PackageDigest } from "./tree.ku"
+
+struct LocalPackage {
+    name: str
+    prefix: str
+    nativeRoot: bool
+    bridgeDigest: str
+}
+
+struct Property {
+    key: str
+    value: str
+}
+
+fn identifier(name: str): null! {
+    if (name == "" || name.byte_len() > 64) fail "invalid package name"
+    chars = name.chars()
+    if (!"abcdefghijklmnopqrstuvwxyz".contains(chars[0])) fail "expected lowercase package name"
+    for c in chars {
+        if (!"abcdefghijklmnopqrstuvwxyz0123456789_-".contains(c)) fail "invalid package name"
+    }
+    return ok(null)
+}
+
+fn exactVersion(version: str): null! {
+    count = 0
+    component = ""
+    text = version+"."
+    for c in text.chars() {
+        if (c == ".") {
+            if (component == "" || (component.starts_with("0") && component != "0")) fail "invalid exact dependency version"
+            component = ""
+            count += 1
+        } else {
+            if (!"0123456789".contains(c) || component.len() > 8) fail "expected exact numeric version"
+            component += c
+        }
+    }
+    if (count != 3) fail "expected major.minor.patch"
+    return ok(null)
+}
+
+// Portable paths only. Parent traversal, quoting and escapes are not part of
+// this resolver's local path subset. Never reinterpret them as a cache key.
+fn PackagePath(path: str): null! {
+    if (path.byte_len() > 512 || path.contains(":") || path.contains("\\") || path.contains("\"") || path.contains("'") || path.contains("\r") || path.contains("\t") || path.contains("\n")) fail "unsafe package path"
+    check = path+"/"
+    part = ""
+    for c in check.chars() {
+        if (c == "/") {
+            if (part == "" || part == "." || part == "..") fail "unsafe package path component"
+            part = ""
+        } else { part += c }
+    }
+    return ok(null)
+}
+
+fn directory(&root: str, path: str): null! {
+    PackagePath(path.clone())?
+    cursor = root.clone()+"/"
+    check = path+"/"
+    for c in check.chars() {
+        if (c == "/" && !fs.is_dir(cursor.clone())) fail "missing directory or link in package path"
+        cursor += c
+    }
+    return ok(null)
+}
+
+fn property(line: str): Property! {
+    key = ""
+    value = ""
+    assigned = false
+    for ch in line.chars() {
+        if (!assigned && ch == "=") { assigned = true }
+        else if (assigned) { value += ch }
+        else { key += ch }
+    }
+    key = key.trim()
+    value = value.trim()
+    if (key == "" || value.len() < 2 || !value.starts_with("\"") || !value.ends_with("\"")) fail "expected a quoted manifest property"
+    text = string.slice(value.clone(),1,value.len()-1)?
+    if (text.contains("\\") || text.contains("\"") || text == "") fail "unsupported manifest value"
+    return ok(Property {key:key,value:text})
+}
+
+fn manifest(dir: str): [Property]! {
+    path = dir+"/ku.mod"
+    if (!fs.is_file(path.clone())) fail "missing or unsafe ku.mod"
+    raw = fs.read(path)?
+    if (raw.byte_len() > 32768) fail "oversized ku.mod"
+    return ReadProperties(raw,48,false)
+}
+
+fn ReadProperties(raw: str, maximum: int, fullLineComments: bool): [Property]! {
+    fields: [Property] = []
+    seen = {}
+    quoted = false
+    comment = false
+    line = ""
+    text = raw+"\n"
+    for c in text.chars() {
+        if (c == "\n") {
+            if (quoted) fail "unterminated quoted value"
+            if (line.trim() != "") {
+                item = property(line.clone())?
+                if (seen.get_or(item.key, 0).as_int()? != 0) fail "duplicate manifest key"
+                seen[item.key] = 1
+                if (fields.len() >= maximum) fail "too many manifest fields"
+                fields = fields.push(item)
+            }
+            line = ""
+            comment = false
+        } else if (!comment) {
+            if (c == "#" && !quoted) {
+                if (fullLineComments && line.trim() != "") fail "unexpected inline ku.interop comment"
+                comment = true
+            }
+            else {
+                if (c == "\"") quoted = !quoted
+                line += c
+            }
+        }
+    }
+    return ok(fields)
+}
+
+fn field(&items: [Property], name: str, fallback: str): str {
+    for i in items.len() {
+        if (items[i].key == name) return items[i].value.clone()
+    }
+    return fallback
+}
+
+// ASCII names sorted in byte order, exactly as the lock writer sorts deps.
+fn before(a: str, b: str): bool! {
+    left = bytes.from_str(a)?
+    right = bytes.from_str(b)?
+    for i in left.len() {
+        if (i == right.len()) return ok(false)
+        x = left.get(i)?
+        y = right.get(i)?
+        if (x != y) return ok(x < y)
+    }
+    return ok(true)
+}
+
+fn namesOf(&items: [Property], library: bool): [str]! {
+    names: [str] = []
+    order: [int] = []
+    for i in items.len() {
+        key = items[i].key.clone()
+        if (key == "interop.version") {
+            if (items[i].value != "1") fail "unsupported interop.version (only on locked direct dependencies and local C roots, version 1)"
+            continue
+        }
+        if (key == "name" || key == "version" || key == "root" || key == "main" || key == "type" || key == "cache" || key == "out") continue
+        if (library || !key.starts_with("dep.")) fail "expected a direct path dependency"
+        name = string.slice(key.clone(),4,key.len())?
+        if (name.ends_with(".source")) {
+            base = string.slice(name.clone(),0,name.len()-7)?
+            bound = field(items,"dep."+base,"")
+            if (bound == "") fail "unbound dependency source"
+            continue
+        }
+        identifier(name.clone())?
+        if (names.len() >= 16) fail "too many path packages"
+        // Move at most 16 integer positions during insertion. Copy each
+        // selected name once into the result instead of on every shift.
+        slot = names.len()
+        names = names.push(name)
+        order = order.push(slot)
+        index = slot
+        while (index > 0) {
+            previous = order[index-1]
+            earlier = before(names[slot].clone(),names[previous].clone())?
+            if (!earlier) break
+            order[index] = previous
+            index -= 1
+        }
+        order[index] = slot
+    }
+    sorted: [str] = []
+    for j in order.len() {
+        position = order[j]
+        sorted = sorted.push(names[position].clone())
+    }
+    return ok(sorted)
+}
+
+fn propertyLine(name: str, value: str): str {
+    return name+" = \""+value+"\"\n"
+}
+
+// ku i writes package checksums. A later ku build may add sorted
+// [[dependency]] records. Recompute each key from the regular local
+// source, never from a cache or from the record itself.
+fn lockedSource(&root: str, &packages: [LocalPackage], &path: str): str! {
+    PackagePath(path.clone())?
+    if (!path.ends_with(".ku")) fail "expected a locked .ku source"
+    file = ""
+    if (path.starts_with(packages[0].prefix)) file = path.clone()
+    for i in packages.len() {
+        prefix = "@" + packages[i].name.clone() + "/"
+        if (i > 0 && path.starts_with(prefix)) {
+            file = packages[i].prefix.clone() + string.slice(path.clone(),prefix.len(),path.len())?
+        }
+    }
+    if (file == "") fail "unknown locked source scope"
+    cursor = root.clone() + "/"
+    for c in file.chars() {
+        if (c == "/" && !fs.is_dir(cursor.clone())) fail "unsafe locked source directory"
+        cursor += c
+    }
+    if (!fs.is_file(cursor.clone())) fail "missing or unsafe locked source"
+    return fs.read(cursor)
+}
+
+fn dependencyRecords(&root: str, &packages: [LocalPackage], &text: str): str! {
+    lines: [str] = []
+    line = ""
+    for c in text.clone().chars() {
+        if (c == "\n") {
+            lines = lines.push(line)
+            line = ""
+        } else {
+            if (line.byte_len() > 2048) fail "oversized lock line"
+            line += c
+        }
+    }
+    skip = 0
+    previous = ""
+    records = ""
+    count = 0
+    total = 0
+    for i in lines.len() {
+        if (skip > 0) {
+            skip -= 1
+            continue
+        }
+        if (lines[i] == "[[dependency]]") {
+            if (i+2 >= lines.len() || count >= 64) fail "invalid dependency record count"
+            item = property(lines[i+1].clone())?
+            if (item.key != "path" || item.value == previous) fail "expected unique, sorted locked sources"
+            ordered = before(previous.clone(),item.value.clone())?
+            if (!ordered) fail "expected unique, sorted locked sources"
+            source = lockedSource(root,packages,item.value)?
+            total += source.byte_len()
+            if (total > 1000000) fail "locked module data exceeds 1000000 bytes"
+            records += "\n[[dependency]]\n"
+            records += propertyLine("path",item.value.clone())
+            records += propertyLine("cache_key",SourceKey(source)?)
+            previous = item.value
+            count += 1
+            skip = 2
+        }
+    }
+    return ok(records)
+}
+
+// Keep scope comparisons unambiguous on case-insensitive filesystems.
+// Apply these bounds to both inert and reachable interop packages.
+fn reserved(part: str): bool {
+    lower = part.lower()
+    for name in ["con","prn","aux","nul","com1","com2","com3","com4","com5","com6","com7","com8","com9",
+    "lpt1","lpt2","lpt3","lpt4","lpt5","lpt6","lpt7","lpt8","lpt9"] {
+        if (lower == name || lower.starts_with(name+".")) return true
+    }
+    return false
+}
+
+fn scopePath(path: str): null! {
+    PackagePath(path.clone())?
+    part = ""
+    depth = 0
+    for ch in (path+"/").chars() {
+        if (ch == "/") {
+            depth += 1
+            if (depth > 32 || part.ends_with(".")) fail "unsafe interop scope path"
+            disallowed = reserved(part.clone())
+            if (disallowed) fail "unsafe interop scope path"
+            part = ""
+        } else {
+            if (!"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-".contains(ch)) fail "expected portable interop scope path"
+            part += ch
+        }
+    }
+    return ok(null)
+}
+
+// A locked interop dependency contributes to the package tree and may have
+// file records from a different entry. Never expose its files through a
+// nested or case-aliased ordinary source root, even in bridge mode.
+fn checkInteropScopes(&packages: [LocalPackage], &blocked: [str], cache: str): null! {
+    scopePath(cache.clone())?
+    cacheDir = cache.lower()+"/"
+    for i in packages.len() {
+        if (reserved(packages[i].name.clone())) fail "reserved package name"
+        path = packages[i].prefix.clone()
+        scopePath(string.slice(path.clone(),0,path.len()-1)?)?
+    }
+    for i in blocked.len() {
+        folder = blocked[i].lower()
+        if (folder.starts_with(cacheDir) || cacheDir.starts_with(folder)) fail "interop dependency overlaps consumer cache"
+        for j in packages.len() {
+            if (j > 0 && packages[j].prefix == blocked[i].clone()+"src/") continue
+            other = packages[j].prefix.lower()
+            if (other.starts_with(folder) || folder.starts_with(other)) fail "overlapping interop package roots"
+        }
+    }
+    return ok(null)
+}
+
+// Accept only the canonical package lock format the official writer emits
+// for direct local packages. Unknown sections are rejected, never ignored.
+fn LockedPackages(&root: str, bridges: bool): [LocalPackage]! {
+    result: [LocalPackage] = []
+    if (!fs.exists(root.clone()+"/ku.mod")) return ok(result)
+    items = manifest(root.clone())?
+    names = namesOf(items,false)?
+    package = field(items,"name","")
+    version = field(items,"version","0.0.0")
+    src = field(items,"root","src")
+    mainFile = field(items,"main","main.ku")
+    out = field(items,"out",".ku/build")
+    cache = field(items,"cache",".ku/cache")
+    identifier(package.clone())?
+    exactVersion(version.clone())?
+    directory(root,src.clone())?
+    PackagePath(mainFile.clone())?
+    PackagePath(out.clone())?
+    PackagePath(cache.clone())?
+    interop = field(items,"interop.version","")
+    if (interop != "" && !fs.is_file(root.clone()+"/"+src.clone()+"/ku.interop")) {
+        fail "missing root ku.interop (foreign dependency descriptors are valid only on locked direct path dependencies)"
+    }
+    result = result.push(LocalPackage {name:package.clone(),prefix:src.clone()+"/",nativeRoot:interop=="1",bridgeDigest:""})
+    visible: [LocalPackage] = [result[0].clone()]
+    blocked: [str] = []
+    lock = root.clone()+"/ku.lock"
+    if (interop == "" && names.len() == 0 && !fs.exists(lock.clone())) return ok(result)
+    if (!fs.is_file(lock.clone())) fail "missing or unsafe ku.lock"
+    installed = fs.read(lock)?
+    data: [int] = []
+    data = AppendText(data,"ku-package-install-manifest-v1")?
+    data = data.push(0)
+    fields: [str] = [package.clone(),interop,version.clone(),src.clone(),mainFile.clone(),out.clone(),cache.clone(),"","","dep",str(names.len())]
+    for item in fields { data = AppendField(data,item)? }
+    expected = "# generated by ku\n"
+    expected += propertyLine("package",package.clone())
+    expected += propertyLine("version",version)
+    expected += propertyLine("root",src)
+    expected += propertyLine("main",mainFile)
+    expected += propertyLine("out",out)
+    expected += propertyLine("cache",cache.clone())
+    sections = ""
+    for name in names {
+        if (name == package) fail "self dependency"
+        requirement = field(items,"dep."+name.clone(),"")
+        exactVersion(requirement.clone())?
+        source = field(items,"dep."+name.clone()+".source","")
+        if (!source.starts_with("path:")) fail "only locked path: dependencies are supported"
+        dir = string.slice(source.clone(),5,source.len())?
+        directory(root,dir.clone())?
+        directory(root,dir.clone()+"/src")?
+        folder = root.clone()+"/"+dir.clone()
+        lib = manifest(folder.clone())?
+        nested = namesOf(lib,true)?
+        // Preserve the original short-circuit order. Each lookup returns an
+        // owned string, so keep its lifetime within that individual check.
+        matches = nested.len() == 0
+        if (matches) {
+            libRoot = field(lib,"root","src")
+            matches = libRoot == "src"
+        }
+        if (matches) {
+            libName = field(lib,"name","")
+            matches = libName == name
+        }
+        if (matches) {
+            libVersion = field(lib,"version","")
+            matches = libVersion == requirement
+        }
+        if (!matches) fail "dependency manifest identity mismatch"
+        prefix = dir.clone()+"/src/"
+        for i in result.len() {
+            if (prefix.starts_with(result[i].prefix) || result[i].prefix.starts_with(prefix)) fail "overlapping package roots"
+        }
+        libInterop = field(lib,"interop.version","")
+        foreign = libInterop == "1"
+        if (foreign) {
+            scopePath(field(lib,"main","main.ku"))?
+            scopePath(field(lib,"out",".ku/build"))?
+            scopePath(field(lib,"cache",".ku/cache"))?
+            identifier(field(lib,"type","lib"))?
+            blocked = blocked.push(dir+"/")
+        }
+        checksum = PackageDigest(folder,foreign)?
+        digest = ""
+        if (foreign && bridges) digest = checksum.clone()
+        key = name.clone()+"-"+requirement.clone()+"-tree-"+checksum.clone()
+        sections += "\n[[package_dependency]]\n"
+        sections += propertyLine("name",name.clone())
+        sections += propertyLine("requirement",requirement.clone())
+        sections += propertyLine("version",requirement.clone())
+        sections += propertyLine("source",source.clone())
+        sections += propertyLine("checksum",checksum)
+        sections += propertyLine("cache_key",key)
+        data = AppendField(data,name.clone())?
+        data = AppendField(data,requirement)?
+        data = AppendField(data,source)?
+        data = AppendField(data,"")?
+        item = LocalPackage {name:name,prefix:prefix,nativeRoot:false,bridgeDigest:digest}
+        if (!foreign || bridges) visible = visible.push(item.clone())
+        result = result.push(item)
+    }
+    data = AppendField(data,"dev")?
+    data = AppendField(data,"0")?
+    expected += propertyLine("manifest_sha256",Digest(data))
+    if (installed.byte_len() > 131072) fail "oversized ku.lock"
+    normalized = installed.replace("\r\n","\n")
+    if (normalized.contains("[[dependency]]")) expected += dependencyRecords(root,result,normalized)?
+    expected += sections
+    if (normalized != expected) fail "ku.lock does not match manifest, dependency tree or cache identity"
+    if (blocked.len() > 0) checkInteropScopes(result,blocked,cache)?
+    return ok(visible)
+}

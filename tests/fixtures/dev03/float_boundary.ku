@@ -1,0 +1,7 @@
+async fn Double(value:float):float! {
+    return ok(value + value)
+}
+async fn main():null! {
+    println((await Double(1.5))?)
+    return ok(null)
+}

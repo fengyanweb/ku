@@ -1,0 +1,11 @@
+fn Number(n: int): int! {
+    if (n < 0) { fail "negative" }
+    return ok(n)
+}
+
+fn main(): null! {
+    expected = 1
+    if (Number(1)? != expected) { fail "different" }
+    if (Number(2)? == expected) { fail "equal" }
+    return ok(null)
+}

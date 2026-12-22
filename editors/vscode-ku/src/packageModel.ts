@@ -101,7 +101,7 @@ function put(fields: Map<string, string>, key: string, value: string) {
   if (fields.has(key)) throw new Error(`ku.mod/ku.lock 存在重复字段：${key}`);
   fields.set(key, value);
 }
-function portableRelative(value: string): boolean {
+export function portableRelative(value: string): boolean {
   return !!value && !path.isAbsolute(value) && value.split("/").every((part) => !!part && part !== "." && part !== ".."
     && !/[\\:<>"|?*\x00-\x1f\x7f]/.test(part) && !/[ .]$/.test(part) && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part));
 }

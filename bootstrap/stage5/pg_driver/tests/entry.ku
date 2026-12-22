@@ -1,0 +1,24 @@
+// Isolate entry validation. The full compiler checks parameter moves
+// before calling ServiceRoutePlan and can reject the same declaration first.
+import { ProductTree } from "./products_read.ku"
+import { PgParents, PgAssignment, PgFunction, PgMethod } from "./pg_tree.ku"
+import { ServiceRoutePlan } from "./service_routes.ku"
+import { ServiceMain } from "./service_main.ku"
+
+fn main():null! {
+    ops=ProductTree("declared.ir",true,true)?
+    up=PgParents(ops)?
+    for i in ops.len() {
+        if (ops[i].kind!="Variable" || ops[i].text!="pg") continue
+        call=PgMethod(ops,up,i)?
+        if (ops[call].args.len()!=2 || ops[ops[call].args[0]].text!="client") fail "expected client"
+        binding=PgAssignment(ops,up,call)?
+        proc=PgFunction(ops,up,binding)
+        if (proc<0) fail "missing service procedure"
+        plan=ServiceRoutePlan(ops,up,proc,binding)?
+        code=ServiceMain(ops,up,proc,call,ops[call].args[1],plan.code)?
+        print(code)
+        return ok(null)
+    }
+    fail "missing client"
+}

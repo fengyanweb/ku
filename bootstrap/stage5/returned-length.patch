@@ -1,0 +1,123 @@
+--- a/bootstrap/semantics/linked_null_read_c.ku
++++ b/bootstrap/semantics/linked_null_read_c.ku
+@@ -12,10 +12,11 @@
+ import { DeclarationSpan } from "./names.ku"
+ import { FieldIndex, ReadLinkedErrorMember, RejectLayout } from "./struct_layouts.ku"
+-import { EmitLinkedReadonlyCall, LinkedDirectCallExpression, LinkedErrorField, LinkedNullFunction, LinkedReadonlyExpression, LinkedRecordFields, LinkedNullExpression, LinkedNullOwner, LinkedNullState, LinkedNullValue, RememberLinkedCall } from "./link_plan_c.ku"
++import { EmitLinkedReadonlyCall } from "./linked_queue.ku"
++import { LinkedDirectCallExpression, LinkedErrorField, LinkedNullFunction, LinkedReadonlyExpression, LinkedRecordFields, LinkedNullExpression, LinkedNullOwner, LinkedNullState, LinkedNullValue, RememberLinkedCall } from "./link_plan_c.ku"
+ import { EmitCheckedScalarArithmetic, EmitScalarStringPair } from "./scalar_int_emit.ku"
+ import { ContainsIndex } from "./struct_projection_c.ku"
+ import { GuardLinkedStringPredicate } from "./guarded_struct_c.ku"
+ import { EmitLinkedIntAppend, EmitLinkedOwnedArrayClone, OwnedRecordArrayCloneLayout, OwnedRecordArrayCloneType } from "./struct_array_c.ku"
+-import { LinkedBuiltin, LinkedIntResult, LinkedNullArrayElement, LinkedNullArrayPrefix, LinkedNullResultCleanupReference, LinkedNullChild, LinkedNullCType, LinkedNullDependency, LinkedNullNode, LinkedNullProject, LinkedStringResult, LowerLinkedNullLeaf, SameLinkedType } from "./linked_null_types_c.ku"
++import { LinkedBuiltin, LinkedIntResult, LinkedNullArrayElement, LinkedNullArrayPrefix, LinkedNullResultCleanupReference, LinkedNullChild, LinkedNullDependency, LinkedNullNode, LinkedNullProject, LinkedStringResult, LowerLinkedNullLeaf, SameLinkedType } from "./linked_null_types_c.ku"
+
+ fn LowerLinkedIntArrayLiteral(&project: LinkedNullProject, state: LinkedNullState, &literal: Node, id: int,
+@@ -85,5 +86,5 @@
+             }
+             callee = ResolveLinkedCall(project, state, node, target, false)?
+-            return readLinkedReadonlyCall(project, state, node, callee, id, depth)
++            return readLinkedReadonlyCall(project, state, node, callee, id, depth, false)
+         }
+     }
+@@ -97,11 +98,10 @@
+
+ fn readLinkedReadonlyCall(&project: LinkedNullProject, state: LinkedNullState, &call: Node,
+-                      callee: LinkedNullFunction, id: int, depth: int): LinkedNullExpression! {
+-    RequireLinkedReadonlyCall(callee, DeclarationSpan(call))?
++                      callee: LinkedNullFunction, id: int, depth: int, length: bool): LinkedNullExpression! {
++    RequireLinkedReadonlyCall(callee, DeclarationSpan(call), length)?
+     next = state
+     args = ""
+     handoff = ""
+-    index = 0
+-    while (index < callee.parameters.len()) {
++    for index in callee.parameters.len() {
+         before = next.slots.len()
+         input = LowerLinkedNullRead(project, next, LinkedNullChild(project, 1, call, index + 1), depth + 1)?
+@@ -113,16 +113,12 @@
+             RejectLayout("linked_view_move", "expected an intact View or a fresh string temporary", DeclarationSpan(call))?
+         }
+-        if (index > 0) { args += ", " }
++        if (index > 0) args += ", "
+         args += LinkedViewArgument(callee.parameters[index], input.value)?
+         // Keep each owner live if a later argument fails. The callee
+         // consumes it only on the path that executes the direct call.
+-        if (take) { handoff += "    " + input.value.text.clone() + " = (KuProjectionString){0};\n" }
++        if (take) handoff += "    " + input.value.text.clone() + " = (KuProjectionString){0};\n"
+         next = input.state
+-        index = index + 1
+-    }
+-    carrier = LinkedNullCType(callee.result)?
+-    output = EmitLinkedReadonlyCall(next, callee, id, args, carrier)
+-    if (handoff != "") { output.state.code += handoff }
+-    return ok(output)
++    }
++    return EmitLinkedReadonlyCall(project, next, callee, id, args, handoff)
+ }
+
+@@ -133,5 +129,5 @@
+         callee = ResolveLinkedCall(project, next, call, target, false)?
+         if (callee.unit == 0) {
+-            return readLinkedReadonlyCall(project, next, call, callee, id, depth)
++            return readLinkedReadonlyCall(project, next, call, callee, id, depth, false)
+         }
+     }
+@@ -141,5 +137,16 @@
+     }
+     if (call.edge_count == 1) {
+-        value = LowerLinkedNullRead(project, next, LinkedNullChild(project, 1, target, 0), depth + 1)?
++        source = LinkedNullChild(project, 1, target, 0)
++        if (target.text == "len" && depth < 31) {
++            invoke = LinkedNullNode(project, 1, source)
++            if (invoke.kind == "Call" && invoke.edge_count > 0 && invoke.edge_count <= 9) {
++                callee = LinkedNullNode(project, 1, LinkedNullChild(project, 1, invoke, 0))
++                if (callee.kind == "Variable" && callee.edge_count == 0) {
++                    fnref = ResolveLinkedCall(project, next, invoke, callee, false)?
++                    return readLinkedReadonlyCall(project, next, invoke, fnref, source, depth + 1, true)
++                }
++            }
++        }
++        value = LowerLinkedNullRead(project, next, source, depth + 1)?
+         if (target.text == "len") return FinishLinkedLength(value, call, id, true)
+         if (LinkedStringResult(value.value.ty)) {
+--- a/bootstrap/semantics/scalar_project_c.ku
++++ b/bootstrap/semantics/scalar_project_c.ku
+@@ -253,12 +253,12 @@
+ }
+
+-fn RequireLinkedReadonlyCall(&callee: LinkedNullFunction, &at: Span): null! {
+-    if (callee.returns_result || (!LinkedCopyResult(callee.result) && callee.result.declaration_kind != "UnitEnum")) {
+-        RejectLayout("linked_readonly_call", "readonly direct call requires a plain int, bool, or payload-free enum result", at.clone())?
+-    }
++fn RequireLinkedReadonlyCall(&callee: LinkedNullFunction, &at: Span, length: bool): null! {
++    valid = LinkedCopyResult(callee.result) || callee.result.declaration_kind == "UnitEnum"
++    if (length) valid = LinkedNullIntArrayOwner(callee.result)
++    if (callee.returns_result || !valid)
++        RejectLayout("linked_readonly_call", "expected a plain scalar or unit enum, or a direct [int] result for len()", at.clone())?
+     for parameter in callee.parameters.clone() {
+-        if (!LinkedCopyResult(parameter) && !LinkedNullView(parameter) && !LinkedStringResult(parameter)) {
++        if (!LinkedCopyResult(parameter) && !LinkedNullView(parameter) && !LinkedStringResult(parameter))
+             RejectLayout("linked_readonly_call", "readonly direct call requires View, scalar Copy or temporary string arguments", at.clone())?
+-        }
+     }
+     return ok(null)
+--- a/bootstrap/semantics/link_plan_c.ku
++++ b/bootstrap/semantics/link_plan_c.ku
+@@ -199,15 +199,4 @@
+ }
+
+-fn EmitLinkedReadonlyCall(state: LinkedNullState, callee: LinkedNullFunction, id: int,
+-                          &arguments: str, carrier: str): LinkedNullExpression {
+-    name = "predicate" + str(id)
+-    next = state
+-    if (callee.result.declaration_kind == "UnitEnum") { next = RegisterLinkedCarrier(next, callee.result.clone()) }
+-    next.code += "    " + carrier + " " + name.clone() + " = " + LinkedDirectCallExpression(callee, arguments) + ";\n"
+-    ty = callee.result.clone()
+-    next.links = RememberLinkedCall(next.links, callee)
+-    return LinkedReadonlyExpression(next, ty, name)
+-}
+-
+ struct LinkedCheckedCall {
+     state: LinkedNullState

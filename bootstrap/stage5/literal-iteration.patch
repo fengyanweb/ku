@@ -1,0 +1,30 @@
+--- a/bootstrap/semantics/linked_char_iter_c.ku
++++ b/bootstrap/semantics/linked_char_iter_c.ku
+@@ -236,14 +236,13 @@
+     outer = items.state.slots.clone()
+     item = AddLinkedNullSlot(project, items.state, statement.text.clone(), "t" + suffix.clone(), ty, false)?
+     item.state.slots[item.value.slot - 1].live = true
+-    name = item.value.text.clone()
+     index = "i" + suffix
+     source_item = array.clone() + ".data[" + index.clone() + "]"
+     // The array is freshly materialized and holds independent strings. Move
+     // each element into its iteration's slot before user code can fail.
+     item.state.code += "    for (size_t " + index.clone() + " = 0; " + index.clone() + " < "
+         + array + ".len; ++" + index + ") {\n"
+-        + "    " + name + " = " + source_item.clone() + ";\n"
++        + "    " + item.value.text + " = " + source_item.clone() + ";\n"
+         + "    " + source_item + " = (KuProjectionString){0};\n"
+     return ok(LinkedForLoop { state: item.state, outer: outer, before: before, direct_break: true })
+ }
+@@ -278,7 +277,10 @@
+     if (statement.edge_count != 0) {
+         source_id = LinkedNullChild(project, 1, statement, 0)
+         source = LinkedNullNode(project, 1, source_id)
+-        if (source.kind == "Field" || source.kind == "TryUnwrap" || (source.kind == "Call" && ProjectionCloneSource(
++        // Fresh arrays use the same validated header and item transfer
++        // as checked calls. The owner path rejects unsupported payloads.
++        if (source.kind == "Field" || source.kind == "TryUnwrap" || source.kind == "Array"
++            || (source.kind == "Call" && ProjectionCloneSource(
+             project.supplied[0].named.parsed.arena.nodes, project.supplied[0].named.parsed.arena.edges, source_id) != 0)) {
+             return OpenLinkedOwnedForLoop(project, state, statement, source_id, id, depth)
+         }

@@ -1,0 +1,73 @@
+// Strict alternative only: keep the record and reproduce all metered clones.
+// Emit after the record result ABI. The caller supplies the existing
+// charged start adapter between prepare and adopt, then dispatches poll.
+// Projection destinations are frame slots named by their declaration ids.
+import { Op } from "./numeric.ku"
+import { OuterLayout, OuterShape } from "./outer_shape.ku"
+import { OuterSupport } from "./outer_host.ku"
+
+fn debit(&key:str):str {
+    return "    if (!r) r=ku_task_adapter_string_charge(f->"+key.clone()+",&n);\n"
+}
+
+fn frameParts(&ops:[Op],&s:OuterShape,&ty:str,&name:str):str! {
+    tag="struct___ku_task_record_"+ops[s.record].text.clone()
+    head="typedef struct {\n    KuStageAwait w;\n    KuString projected_body;\n    KuResult_"+tag.clone()+" retained;\n    KuError error;\n    int32_t edge;\n    uint32_t exit_class,has_cleanup_deadline;\n    uint64_t cleanup_deadline;\n"
+    bill="    if (!f || !bytes) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n    size_t n=*bytes;\n    uint32_t r=ku_task_adapter_string_charge(f->w.argument,&n);\n"
+    bill+=debit("error.domain")+debit("error.code")+debit("error.message")
+    bill+=debit("projected_body")
+    cleanup="    ku_result_drop_"+tag+"(&f->retained); ku_string_drop(&f->projected_body);\n    ku_string_drop(&f->w.argument); ku_error_drop(&f->error);\n"
+    for i in s.fields.len() {
+        field=s.fields[i]
+        k="s"+str(ops[s.parent].body[i+1])
+        native="int64_t"
+        token=ops[field].args[0]
+        if (ops[token].text=="str") {
+            native="KuString"
+            bill+=debit(k)+debit("retained.value."+ops[field].text.clone())
+            cleanup+="    ku_string_drop(&f->"+k.clone()+");\n"
+        } else if (ops[token].text=="bool") native="bool"
+        else if (ops[token].text!="int") fail "outer field type"
+        head+="    "+native+" "+k+";\n"
+    }
+    head+="} "+ty.clone()+";\nstatic inline uint32_t "+name.clone()+"charge(const "+ty.clone()+" *f,size_t *bytes) {\n"+bill+"    if (!r) *bytes=n;\n    return r;\n}\n"
+    head+="static inline uint32_t "+name.clone()+"release("+ty.clone()+" *f,KuTaskAdapterHostV1 *h,uint64_t until) {\n    if (!f) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n    if (!f->w.phase || f->w.phase==KU_AWAIT_RETIRED) return KU_TASK_DRIVER_OK;\n    if (f->has_cleanup_deadline) until=ku_task_driver_min(until,f->cleanup_deadline);\n    uint32_t r=ku_stage_await_drain(&f->w,h,until);\n    if (r) return r;\n"
+    return ok(head+cleanup+"    f->w.phase=KU_AWAIT_RETIRED;\n    return h->reconcile_charge(h->allocation_context);\n}\n")
+}
+
+fn projected(&ops:[Op],&s:OuterShape):str {
+    code=""
+    for i in s.fields.len() {
+        field=s.fields[i]
+        token=ops[field].args[0]
+        source="f->retained.value."+ops[field].text.clone()
+        destination="f->s"+str(ops[s.parent].body[i+1])
+        if (ops[token].text=="str") {
+            code+="        if (!rc) rc=ku_task_host_clone_string(h,"+source+",&"+destination+");\n"
+        } else code+="        if (!rc) "+destination+"="+source+";\n"
+    }
+    return code
+}
+
+fn OuterCode(&ops:[Op],node:int):str! {
+    s=OuterLayout(ops,node)?
+    ty="KuStageOuter_"+str(node)
+    prefix="ku_stage_outer_"+str(node)+"_"
+    arg="("+ty.clone()+" *f,KuTaskAdapterHostV1 *h"
+    record="__ku_task_record_"+ops[s.record].text.clone()
+    tag="KU_TASK_OUTCOME_KIND_"+record.clone()
+    expect=","+str(s.ordinal)+"u,"+tag.clone()+");\n"
+    code=OuterSupport()+frameParts(ops,s,ty,prefix)?
+    code+="static inline uint32_t "+prefix.clone()+"fault("+ty.clone()+" *f,KuTaskAdapterHostV1 *h,uint32_t rc) {\n    if (rc!=KU_TASK_DRIVER_LIMIT && rc!=KU_TASK_HOST_ALLOCATION_FAILED) {\n        f->w.phase=KU_AWAIT_DRAIN;\n        return KU_TASK_CONTROL_INVALID_STATE;\n    }\n    bool budget=rc==KU_TASK_DRIVER_LIMIT;\n    f->error=ku_error_make(ku_string_static((const uint8_t*)\"task\",4u),\n        budget ? ku_string_static((const uint8_t*)\"memory_limit\",12u) : ku_string_static((const uint8_t*)\"out_of_memory\",13u),\n        budget ? ku_string_static((const uint8_t*)\"native Task allocation budget exceeded\",38u)\n               : ku_string_static((const uint8_t*)\"native Task allocation failed\",29u));\n    f->edge=-3; f->exit_class=KU_TASK_EXIT_RUNTIME_FAILURE; f->w.phase=KU_AWAIT_ERROR;\n    return h->reconcile_charge(h->allocation_context)?KU_TASK_CONTROL_INVALID_STATE:KU_TASK_CONTROL_OK;\n}\n"
+    code+="static inline uint32_t "+prefix.clone()+"prepare"+arg.clone()+",KuString body) {\n    if (!f || f->w.phase!=KU_AWAIT_FRESH) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n    uint32_t r=ku_stage_await_prepare(&f->w,h,body);\n    if (!r) {\n        f->projected_body=ku_string_move(&f->w.argument);\n        r=ku_task_host_clone_string(h,f->projected_body,&f->w.argument);\n        if (!r) ku_string_drop(&f->projected_body);\n    }\n    if (r && f->w.phase && "+prefix.clone()+"fault(f,h,r)!=KU_TASK_CONTROL_OK) return KU_TASK_DRIVER_INVALID_STATE;\n    return r;\n}\n"
+    code+="static inline uint32_t "+prefix.clone()+"adopt"+arg.clone()+",KuTaskValueV1 *child) {\n    if (!f) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n    return ku_stage_await_bind(&f->w,h,child"+expect.clone()+"}\n"
+    code+="static inline uint32_t "+prefix.clone()+"publish"+arg.clone()+",KuTaskAdapterOutcomeV1 *out) {\n    if (!f || !ku_stage_await_owner(&f->w,h) || f->w.phase!=KU_AWAIT_TAKEN || f->w.child.tag || h->wait->driver\n        || !out || out->result_kind!="+tag+" || (out->exit_class!=KU_TASK_EXIT_USER_RESULT && out->exit_class!=KU_TASK_EXIT_RUNTIME_FAILURE)\n        || ku_task_frame_ranges_overlap(f,sizeof(*f),out,sizeof(*out))) return KU_TASK_CONTROL_INVALID_STATE;\n"
+    code+="    KuResult_struct_"+record.clone()+" *value=&out->value.record_"+record+";\n    if (out->exit_class==KU_TASK_EXIT_RUNTIME_FAILURE && value->ok) return KU_TASK_CONTROL_INVALID_STATE;\n    if (ku_task_control_atomic_load(&h->control->phase)!=KU_TASK_CONTROL_LIVE) return KU_TASK_CONTROL_PENDING;\n    f->exit_class=out->exit_class;\n    if (value->ok) {\n"
+    code+="        f->retained=ku_result_move_struct___ku_task_record_"+ops[s.record].text.clone()+"(value);\n        uint32_t rc=KU_TASK_DRIVER_OK;\n"
+    code+=projected(ops,s)
+    code+="        if (rc) return "+prefix.clone()+"fault(f,h,rc);\n"
+    code+="        f->edge=-2; f->w.phase=KU_AWAIT_SUCCESS;\n    } else {\n        f->error=ku_error_move(&value->error); f->w.phase=KU_AWAIT_ERROR;\n        if (out->exit_class==KU_TASK_EXIT_RUNTIME_FAILURE) {\n            f->edge=-3; f->has_cleanup_deadline=out->has_cleanup_deadline; f->cleanup_deadline=out->cleanup_deadline;\n        } else f->edge="+str(s.handler)+";\n    }\n    return h->reconcile_charge(h->allocation_context)?KU_TASK_CONTROL_INVALID_STATE:KU_TASK_CONTROL_OK;\n}\n"
+    code+="static inline uint32_t "+prefix.clone()+"poll"+arg+") {\n    if (!f) return KU_TASK_CONTROL_INVALID_ARGUMENT;\n    KuTaskAdapterOutcomeV1 out={0};\n    uint32_t r=ku_stage_await_poll(&f->w,h,&out"+expect
+    code+="    if (r==KU_TASK_CONTROL_OK) r="+prefix+"publish(f,h,&out);\n    ku_task_outcome_drop(&out);\n    return r;\n}\n"
+    return ok(code)
+}

@@ -1,0 +1,182 @@
+import { bytes } from "std"
+
+// Encode exactly the length-prefixed UTF-8 fields of the existing package
+// resolver. Lengths are u64 little-endian, independent of target ABI.
+fn AppendText(input_buffer: [int], text: str): [int]! {
+    buffer = input_buffer
+    raw = bytes.from_str(text)?
+    for i in raw.len() {
+        b = raw.get(i)?
+        buffer = buffer.push(b)
+    }
+    return ok(buffer)
+}
+
+fn AppendField(input_buffer: [int], text: str): [int]! {
+    buffer = input_buffer
+    length = text.byte_len()
+    for i in 8 {
+        buffer = buffer.push(length % 256)
+        length = length / 256
+    }
+    return AppendText(buffer, text)
+}
+
+// The bootstrap subset has no bitwise operators. Pack SHA-256's XOR, Ch
+// and Maj truth tables for one nibble into a single bounded table. Only
+// non-negative values below 2^36 are ever added by the compressor.
+fn logicTable(): [int] {
+    table: [int] = []
+    for i in 4096 {
+        x = i % 16
+        y = i / 16 % 16
+        z = i / 256
+        factor = 1
+        output = 0
+        for j in 4 {
+            sum = x % 2 + y % 2 + z % 2
+            pick = x % 2 * (y % 2) + (1 - x % 2) * (z % 2)
+            output += factor * (sum % 2 + pick * 16 + sum / 2 * 256)
+            factor = factor * 2
+            x = x / 2
+            y = y / 2
+            z = z / 2
+        }
+        table = table.push(output)
+    }
+    return table
+}
+
+fn logic(&table: [int], select: int, first: int, second: int, third: int): int {
+    x=first
+    y=second
+    z=third
+    result = 0
+    factor = 1
+    for i in 8 {
+        index = x % 16 + y % 16 * 16 + z % 16 * 256
+        result += factor * (table[index] / select % 16)
+        factor = factor * 16
+        x = x / 16
+        y = y / 16
+        z = z / 16
+    }
+    return result
+}
+
+fn rotr(word: int, divisor: int): int {
+    return word / divisor + (word % divisor) * (4294967296 / divisor)
+}
+
+fn Digest(raw_data: [int]): str {
+    data = raw_data
+    k = [
+    1116352408,1899447441,3049323471,3921009573,961987163,1508970993,2453635748,2870763221,
+    3624381080,310598401,607225278,1426881987,1925078388,2162078206,2614888103,3248222580,
+    3835390401,4022224774,264347078,604807628,770255983,1249150122,1555081692,1996064986,
+    2554220882,2821834349,2952996808,3210313671,3336571891,3584528711,113926993,338241895,
+    666307205,773529912,1294757372,1396182291,1695183700,1986661051,2177026350,2456956037,
+    2730485921,2820302411,3259730800,3345764771,3516065817,3600352804,4094571909,275423344,
+    430227734,506948616,659060556,883997877,958139571,1322822218,1537002063,1747873779,
+    1955562222,2024104815,2227730452,2361852424,2428436474,2756734187,3204031479,3329325298
+    ]
+    state = [1779033703,3144134277,1013904242,2773480762,1359893119,2600822924,528734635,1541459225]
+    table = logicTable()
+    bits = data.len() * 8
+    data = data.push(128)
+    // The length trailer must begin at byte 56 of a 64-byte block.
+    padding = (120 - data.len() % 64) % 64
+    for i in padding { data = data.push(0) }
+    div = 72057594037927936
+    for i in 8 {
+        data = data.push(bits / div % 256)
+        div = div / 256
+    }
+    m = 4294967296
+    words: [int] = []
+    for i in 64 { words = words.push(0) }
+    for block in data.len() / 64 {
+        for i in 16 {
+            p = 64 * block + i * 4
+            words[i] = data[p]*16777216 + data[p+1]*65536 + data[p+2]*256 + data[p+3]
+        }
+        for offset in 48 {
+            i = offset + 16
+            x = words[i-15]
+            y = words[i-2]
+            s0 = logic(table, 1, rotr(x,128), rotr(x,262144), x/8)
+            s1 = logic(table, 1, rotr(y,131072), rotr(y,524288), y/1024)
+            words[i] = (words[i-16] + s0 + words[i-7] + s1) % m
+        }
+        a = state[0]
+        b = state[1]
+        c = state[2]
+        d = state[3]
+        e = state[4]
+        f = state[5]
+        g = state[6]
+        h = state[7]
+        for i in 64 {
+            sigma1 = logic(table,1,rotr(e,64),rotr(e,2048),rotr(e,33554432))
+            sigma0 = logic(table,1,rotr(a,4),rotr(a,8192),rotr(a,4194304))
+            first = h + sigma1 + logic(table,16,e,f,g) + k[i] + words[i]
+            second = sigma0 + logic(table,256,a,b,c)
+            h = g
+            g = f
+            f = e
+            e = (d + first) % m
+            d = c
+            c = b
+            b = a
+            a = (first + second) % m
+        }
+        round = [a,b,c,d,e,f,g,h]
+        for i in 8 { state[i] = (state[i]+round[i]) % m }
+    }
+    hex = "0123456789abcdef".chars()
+    output = "sha256-"
+    for word in state {
+        power = 268435456
+        for i in 8 {
+            output += hex[word / power % 16].clone()
+            power = power / 16
+        }
+    }
+    return output
+}
+
+// src/package.rs stable_hash_update. Two unsigned 32-bit limbs keep
+// FNV-1a's wrapping product within checked signed Ku arithmetic.
+fn SourceKey(text: str): str! {
+    data = bytes.from_str(text)?
+    hi = 3421674724
+    lo = 2216829733
+    for i in data.len() {
+        raw = data.get(i)?
+        low = lo % 256
+        bits = 0
+        power = 1
+        for bit in 8 {
+            if (low % 2 != raw % 2) bits += power
+            raw = raw / 2
+            low = low / 2
+            power = power * 2
+        }
+        lo = lo - lo % 256 + bits
+        product = lo * 435
+        hi = (hi * 435 + lo % 16777216 * 256 + product / 4294967296) % 4294967296
+        lo = product % 4294967296
+    }
+    hex = "0123456789abcdef".chars()
+    output = "ku-fnv64-"
+    for limb in 2 {
+        word = hi
+        if (limb == 1) word = lo
+        power = 268435456
+        for digit in 8 {
+            output += hex[word / power % 16].clone()
+            power = power / 16
+        }
+    }
+    return ok(output)
+}

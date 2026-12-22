@@ -1,0 +1,155 @@
+import {Op, Immutable, TextLiteral} from "./numeric.ku"
+import {FieldSpec, MapLocal, FindLocal, ReadLocal} from "./objects_ir.ku"
+import {MapExpr, MapValue, TextValue, Payload, FieldKey, FieldType, SourceType, MapField} from "./objects_expr.ku"
+
+// Evaluate the RHS before the key. Insertion borrows the key and only
+// takes an owned text operand once the operation has succeeded.
+fn put(&place:str,&value:MapValue,&key:MapValue,&storage:str):str! {
+    function="ku_ob_put"
+    arg=value.expr.clone()
+    if (storage=="mixed") {
+        if (value.ty=="element") fail "cannot move an owned value out of an array by indexing"
+        if (value.local>=0 && (value.ty=="str" || value.ty=="mixed")) {
+            function="ku_ob_take"
+            if (value.ty=="str") function="ku_ob_take_text"
+            arg="&"+arg
+        } else arg=Payload(value)?
+    } else if (value.ty=="str" || value.ty=="copy_str" || value.ty=="text") {
+        if (storage!="text") fail "text object specialization needed"
+        if (value.local>=0) {
+            function="ku_ob_take"
+            arg="&"+arg
+        }
+    } else if (storage=="text" || (value.ty!="int" && value.ty!="value")) fail "object payload type mismatch"
+    if (key.ty!="str" && key.ty!="element" && key.ty!="copy_str") fail "expected str key"
+    return ok(value.prep.clone()+key.prep.clone()+"if(!"+function+"(&"+place.clone()+","
+    +key.expr.clone()+","+arg+")){result=ku_ob_error(\"out of memory\");goto leave;}\n")
+}
+
+fn MapStore(&ops:[Op],&node:Op,&vars:[MapLocal],checked:bool,&storage:str): str! {
+    if (node.args.len()!=2) fail "invalid object write"
+    target=ops[node.args[0]].clone()
+    dot=target.kind=="Field" && target.args.len()==1
+    if ((!dot && (target.kind!="Index" || target.args.len()!=2)) || ops[target.args[0]].kind!="Variable") {
+        fail "expected an object subscript"
+    }
+    obj=ReadLocal(vars,ops[target.args[0]].text)?
+    if (vars[obj].ty!="object") fail "subscript assignment requires an object"
+    // Writing a member writes the root binding. Read and move remain legal.
+    if (vars[obj].readonly || Immutable(ops[target.args[0]])) fail "immutable object binding"
+    value=MapExpr(ops,node.args[1],vars,checked,storage,0)?
+    if (dot) {
+        if (FieldType(vars[obj],target.text)?!=SourceType(value)) fail "declared object field type mismatch"
+        field=FieldKey(target,"field"+str(node.args[0]))?
+        return put(vars[obj].place,value,field,storage)
+    }
+    key=MapExpr(ops,target.args[1],vars,checked,storage,0)?
+    return put(vars[obj].place,value,key,storage)
+}
+
+fn MapPrint(&ops:[Op],&node:Op,&vars:[MapLocal],checked:bool,&storage:str):str! {
+    if (node.args.len()!=1) fail "invalid print"
+    index=node.args[0]
+    end=""
+    if (node.kind=="ExprStmt") {
+        call=ops[index].clone()
+        if (call.kind!="Call" || call.args.len()!=2 || ops[call.args[0]].kind!="Variable" ||
+        ops[call.args[0]].text!="println" || FindLocal(vars,"println")>=0) fail "expected println(value)"
+        end="fputc('\\n',stdout);\n"
+        index=call.args[1]
+    }
+    if (ops[index].kind=="Field" && storage=="mixed") {
+        view=MapField(ops,index,vars,storage,true)?
+        return ok(view.prep.clone()+"ku_ob_print("+view.expr.clone()+");\n"+end)
+    }
+    v=MapExpr(ops,index,vars,checked,storage,0)?
+    c=v.expr.clone()
+    if (v.ty=="mixed") return ok(v.prep.clone()+"ku_ob_print("+c+");\n"+end)
+    if (v.ty=="value" || v.ty=="int") return ok(v.prep.clone()+"printf(\"%lld\",(long long)"+c+");\n"+end)
+    if (v.ty=="bool") return ok(v.prep.clone()+"fputs("+c+"?\"true\":\"false\",stdout);\n"+end)
+    if (TextValue(v.ty)) {
+        return ok(v.prep.clone()+"if("+c.clone()+".len)fwrite("+c.clone()+".ptr,1,"+c+".len,stdout);\n"+end)
+    }
+    fail "expected printable object operand"
+}
+
+// Even in a scalar representation a stored or unwrapped KuValue
+// is consumed. Track the original program's ownership even when the C type
+// is trivially copyable. Expression operands form a contiguous postorder
+// interval. Never infer the execution of a nested if/for body here.
+fn ConsumeValues(&ops:[Op],index:int,items:[MapLocal],depth:int,transfer:bool,terminal:bool):[MapLocal]! {
+    vars=items
+    // Operands validates strictly decreasing, zero-based child IDs.
+    // The first leaf and the root both belong to the postorder interval.
+    first=index
+    for step in index+1 {
+        if (ops[first].args.len()==0) break
+        child=ops[first].args[0]
+        if (child<0 || child>=first) fail "numeric IR has an invalid operand"
+        first=child
+    }
+    for offset in index+1-first {
+        cursor=first+offset
+        if (ops[cursor].kind=="Variable") {
+            local=FindLocal(vars,ops[cursor].text)
+            if (local>=0 && (vars[local].ty=="value" || vars[local].ty=="text" || vars[local].ty=="mixed" || vars[local].ty=="str")) {
+                if (vars[local].moved) fail "use of moved dynamic value '"+vars[local].name.clone()+"'"
+                take=transfer && cursor==index
+                if (cursor<index && ops[cursor+1].kind=="Field" &&
+                (ops[cursor+1].text=="as_int" || ops[cursor+1].text=="as_str")) take=true
+                if (cursor<index && ops[cursor+1].kind=="Call" && ops[cursor+1].args.len()==3 &&
+                ops[cursor+1].args[2]==cursor && ops[ops[cursor+1].args[0]].text=="get_or") take=true
+                if (take) {
+                    if (!terminal && vars[local].depth!=depth) fail "cannot consume an outer dynamic value in a region"
+                    vars[local].moved=true
+                }
+            }
+        }
+    }
+    return ok(vars)
+}
+
+struct BindingSource {
+    value:MapValue
+    vars:[MapLocal]
+    fields:[FieldSpec]
+}
+
+fn MapBinding(&ops:[Op],index:int,items:[MapLocal],depth:int,checked:bool,&storage:str):BindingSource! {
+    vars=items
+    fields:[FieldSpec]=[]
+    if (ops[index].kind!="ObjectLiteral" || ops[index].args.len()==0) {
+        operand=MapExpr(ops,index,vars,checked,storage,0)?
+        vars=ConsumeValues(ops,index,vars,depth,false,false)?
+        if (operand.ty=="copy_map" || operand.ty=="object") {
+            for j in vars.len() {
+                if (vars[j].place==operand.expr) fields=vars[j].fields.clone()
+            }
+        }
+        return ok(BindingSource{value:operand,vars:vars,fields:fields})
+    }
+    // Keep the previous binding alive until all initializers succeed.
+    // Each field sees the effects of preceding moves, in source order.
+    target="seed"+str(index)
+    code=""
+    seen={}
+    for i in ops[index].args.clone() {
+        field=ops[i].clone()
+        if (field.kind!="ObjectLiteralField" || field.args.len()!=1) fail "invalid object literal field"
+        readKey=field.text.clone()
+        if (seen.get_or(readKey,0).as_int()?!=0) fail "duplicate field '"+field.text+"' in object literal"
+        writeKey=field.text.clone()
+        seen[writeKey]=1
+        if (field.text.byte_len()>32768) fail "object string literal too long"
+        key=MapValue{ty:"str",prep:TextLiteral(i,field.text)?,
+            expr:"((KuProjectionString){(uint8_t *)ku_const_"+str(i)+","+str(field.text.byte_len())+",0,0})",local:0-1}
+        child=field.args[0]
+        value=MapExpr(ops,child,vars,checked,storage,0)?
+        code+=put(target,value,key,storage)?
+        fields=fields.push(FieldSpec{name:field.text.clone(),ty:SourceType(value)})
+        if (code.byte_len()>900000) fail "object entry too large"
+        vars=ConsumeValues(ops,child,vars,depth,true,false)?
+    }
+    built=MapValue{ty:"new_map",prep:code,expr:target,local:0-1}
+    return ok(BindingSource{value:built,vars:vars,fields:fields})
+}

@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import select
 import shutil
+import signal
 import socket
 import stat
 import struct
@@ -620,6 +621,31 @@ class DatabaseProxy:
             self.workers.append(worker)
             worker.start()
 
+    def forward_response(self, client, pending, data):
+        # Forward complete messages from this recv together. One socket write
+        # per DataRow can consume a short query budget in the test proxy alone.
+        pending.extend(data)
+        offset = 0
+        while len(pending) - offset >= 5:
+            length = struct.unpack_from("!I", pending, offset + 1)[0]
+            if not 4 <= length <= 2 * 1024 * 1024:
+                raise RuntimeError("fixture protocol frame exceeds bound")
+            end = offset + 1 + length
+            if len(pending) < end:
+                break
+            if (pending[offset] == ord("C") and pending.startswith(b"INSERT ", offset + 5, end)
+                    and self.drop_insert.is_set()):
+                if offset:
+                    client.sendall(pending[:offset])
+                self.drop_insert.clear()
+                self.dropped.set()
+                return False
+            offset = end
+        if offset:
+            client.sendall(pending[:offset])
+            del pending[:offset]
+        return True
+
     def forward(self, client):
         backend = None
         observe_frontend = self.frontend_probe.frontend() if self.frontend_probe else None
@@ -639,21 +665,8 @@ class DatabaseProxy:
                     if source is client:
                         backend.sendall(data)
                         continue
-                    pending.extend(data)
-                    while len(pending) >= 5:
-                        length = struct.unpack("!I", pending[1:5])[0]
-                        if length < 4 or length > 2 * 1024 * 1024:
-                            raise RuntimeError("fixture protocol frame exceeds bound")
-                        size = length + 1
-                        if len(pending) < size:
-                            break
-                        frame = bytes(pending[:size])
-                        del pending[:size]
-                        if frame[:1] == b"C" and frame[5:].startswith(b"INSERT ") and self.drop_insert.is_set():
-                            self.drop_insert.clear()
-                            self.dropped.set()
-                            return
-                        client.sendall(frame)
+                    if not self.forward_response(client, pending, data):
+                        return
         except ValueError as error:
             if self.frontend_probe:
                 self.frontend_probe.fail(error)
@@ -1680,6 +1693,10 @@ def run_lane(args, lane, on_checkpoint=None):
                 environment = {key: value for key, value in environment.items() if not key.upper().startswith("PG")}
             control_token = os.urandom(24).hex()
             environment["KU_SERVICE_CONTROL_TOKEN"] = control_token
+            if os.name == "posix" and not args.performance_seconds:
+                # A terminated compiler cannot run its Rust destructors.
+                # Keep link staging and lock files inside this disposable lane.
+                environment["TMPDIR"] = str(root)
             configure_runtime = (typed_example or async_example or pool_wait_example
                                  or (tasks_example and (tasks_backend != "native" or os.name == "nt")))
             if configure_runtime and not environment.get("KU_PG_RUNTIME_DIR"):
@@ -2249,4 +2266,8 @@ def main():
 
 
 if __name__ == "__main__":
+    # pg_ctl starts postgres outside the invoking process group. Let SIGTERM
+    # unwind the same fixture cleanup that handles a keyboard interruption.
+    if os.name == "posix":
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
     main()

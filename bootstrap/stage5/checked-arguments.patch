@@ -1,0 +1,214 @@
+--- a/bootstrap/semantics/linked_null_read_c.ku
++++ b/bootstrap/semantics/linked_null_read_c.ku
+@@ -1,23 +1,22 @@
+ import { FinishLinkedEnumComparison, HoldLinkedEnumTag, RequireLinkedReadonlyCall } from "./scalar_project_c.ku"
+-import { ResolveLinkedCall } from "./scalar_result_null.ku"
+-import { LinkedChildKindIs, IsLinkedBuiltinLenCall, PublishLinkedCheckedValue } from "./link_plan_json_c.ku"
+-import { FinishLinkedLength, FinishLinkedStringTransform, IsStdArrayQuery, ReadArraySize, ReadArrayItem } from "./scalar_program_c.ku"
++import { ResolveLinkedCall, LinkedNullCallSymbol } from "./scalar_result_null.ku"
++import { LinkedChildKindIs, IsLinkedBuiltinLenCall, PublishLinkedCheckedValue, LinkedNullResultType } from "./link_plan_json_c.ku"
++import { FinishLinkedLength, FinishLinkedStringTransform, IsStdArrayQuery, ReadArraySize, ReadArrayItem, ResolveLinkedChecked } from "./scalar_program_c.ku"
+ import { EmitLinkedLogicalBranch } from "./guarded_string_parts.ku"
+ import { AddLinkedNullSlot, CloneLinkedStringSlot, ReadLinkedUnitEnum, RequireLinkedArrayValidation, IsLinkedIntConversion, LowerLinkedIntString, ValidateLinkedPayload } from "./linked_parameters_c.ku"
+-import { CheckLinkedAddition, EmitLinkedMultiplyDivide, LinkedMemberUnavailable, LinkedViewArgument } from "./linked_member_ownership.ku"
+-import { Span } from "../stage2/span.ku"
+-import { LinkedLocalReadBinding } from "./call_contracts.ku"
++import { EmitLinkedMultiplyDivide, LinkedMemberUnavailable, LinkedViewArgument, DropLinkedNullScope } from "./linked_member_ownership.ku"
+ import { Node } from "../stage2/ast.ku"
+ import { IsLinkedNegation, LinkedCopyResult, ValidLinkedNegation } from "./type_names.ku"
+ import { DeclarationSpan } from "./names.ku"
+ import { RejectLayout } from "./struct_layouts.ku"
+-import { LinkedDirectCallExpression, LinkedNullFunction, LinkedReadonlyExpression, LinkedNullExpression, LinkedNullState, LinkedNullValue, RememberLinkedCall } from "./link_plan_c.ku"
+-import { EmitCheckedScalarArithmetic, EmitScalarStringPair } from "./scalar_int_emit.ku"
++import { LinkedNullFunction, LinkedReadonlyExpression, LinkedNullExpression, LinkedNullState, RememberLinkedCall, LinkedCheckedCall, AppendLinkedCheckedInvocation } from "./link_plan_c.ku"
++import { EmitCheckedScalarArithmetic } from "./scalar_int_emit.ku"
+ import { GuardLinkedStringPredicate } from "./guarded_struct_c.ku"
+ import { EmitLinkedIntAppend } from "./struct_array_c.ku"
+-import { LinkedBuiltin, LinkedIntResult, LinkedNullChild, LinkedNullDependency, LinkedNullNode, LinkedNullProject, LinkedStringResult, LowerLinkedNullLeaf, SameLinkedType } from "./linked_null_types_c.ku"
++import { LinkedBuiltin, LinkedIntResult, LinkedNullChild, LinkedNullNode, LinkedNullProject, LinkedStringResult, LowerLinkedNullLeaf, SameLinkedType, LinkedNullView } from "./linked_null_types_c.ku"
+ import { LinkedJsonArgument, LinkedCheckedSource, EmitLinkedJson } from "./linked_json_values.ku"
+-import { EmitLinkedReadonlyCall, CloneLinkedRecord, FinishLinkedFieldRead } from "./linked_field_read.ku"
++import { EmitLinkedReadonlyCall, FinishLinkedFieldRead, HoldLinkedPayload, EmitLinkedAddition } from "./linked_field_read.ku"
++import { ProjectionCloneSource } from "./struct_projection_c.ku"
+
+ fn LowerLinkedIntArrayLiteral(&project: LinkedNullProject, state: LinkedNullState, &literal: Node, id: int,
+                                binding: str, name: str): LinkedNullExpression! {
+@@ -133,7 +132,46 @@
+     next = state
+     args = ""
+     handoff = ""
++    checked = false
++    outer = next.slots.len()
+     for index in callee.parameters.len() {
++        // In a bool call a checked argument can lend its fresh result until
++        // the call returns. No transfer from an existing slot is permitted.
++        if (callee.result.name == "bool" && LinkedCopyResult(callee.result)
++            && LinkedChildKindIs(project, call, index + 1, "TryUnwrap")) {
++            unwrap = LinkedNullNode(project, 1, LinkedNullChild(project, 1, call, index + 1))
++            invocation = LinkedCheckedSource(project, next, unwrap, true)?
++            child = LinkedNullNode(project, 1, invocation)
++            if (child.kind == "Call" && LinkedChildKindIs(project, child, 0, "Variable")) {
++                if (depth >= 31) RejectLayout("linked_expression_depth", "linked null! expressions allow at most 32 levels", DeclarationSpan(unwrap))?
++                target = LinkedNullNode(project, 1, LinkedNullChild(project, 1, child, 0))
++                function = ResolveLinkedChecked(project, next, child, target, true)?
++                if (!LinkedCopyResult(function.result) && !LinkedStringResult(function.result))
++                    RejectLayout("linked_readonly_call", "expected checked int, bool or str", DeclarationSpan(unwrap))?
++                inputs = ""
++                for n in function.parameters.len() {
++                    if (!LinkedCopyResult(function.parameters[n]) && !LinkedNullView(function.parameters[n]))
++                        RejectLayout("linked_view_move", "checked readonly arguments require Copy or View parameters", DeclarationSpan(child))?
++                    part = LowerLinkedNullRead(project, next, LinkedNullChild(project, 1, child, n + 1), depth + 2)?
++                    if (LinkedMemberUnavailable(part.state, part.value, true))
++                        RejectLayout("linked_view_move", "expected an intact View", DeclarationSpan(child))?
++                    if (n > 0) inputs += ", "
++                    inputs += LinkedViewArgument(function.parameters[n], part.value)?
++                    next = part.state
++                }
++                result = "dependency" + str(invocation)
++                next.links = RememberLinkedCall(next.links, function.clone())
++                next = AppendLinkedCheckedInvocation(next, LinkedNullResultType(function)?, result,
++                    LinkedNullCallSymbol(function) + "(" + inputs + ")", "")
++                payload = HoldLinkedPayload(project, LinkedCheckedCall { state: next, result: function.result, text: result, id: invocation })?
++                if (index > 0) args += ", "
++                args += LinkedViewArgument(callee.parameters[index], payload.value)?
++                if (LinkedStringResult(callee.parameters[index])) handoff += "    " + payload.value.text + " = (KuProjectionString){0};\n"
++                next = payload.state
++                checked = true
++                continue
++            }
++        }
+         before = next.slots.len()
+         input = LowerLinkedNullRead(project, next, LinkedNullChild(project, 1, call, index + 1), depth + 1)?
+         // A readonly call must not consume an outer owner. LowerLinkedNullRead
+@@ -152,7 +190,11 @@
+         if (take) handoff += "    " + input.value.text.clone() + " = (KuProjectionString){0};\n"
+         next = input.state
+     }
+-    return EmitLinkedReadonlyCall(project, next, callee, id, args, handoff)
++    if (!checked) return EmitLinkedReadonlyCall(project, next, callee, id, args, handoff)
++    // EmitLinkedReadonlyCall materializes the bool before ending the loans.
++    output = EmitLinkedReadonlyCall(project, next, callee, id, args, handoff)?
++    output.state = DropLinkedNullScope(output.state, outer)
++    return ok(output)
+ }
+
+ fn readLinkedMethod(&project: LinkedNullProject, state: LinkedNullState, &call: Node, &target: Node, id: int, depth: int): LinkedNullExpression! {
+@@ -242,63 +284,6 @@
+     return ReadArrayItem(array.value, index, node, id)
+ }
+
+-fn ReadLinkedLocalArrayItem(&project: LinkedNullProject, &reader: LinkedLocalReadBinding, input: LinkedNullExpression,
+-                           &at: Node, id: int): LinkedNullExpression! {
+-    argument = input
+-    array = argument.state.slots[reader.captured_slot - 1].value.clone()
+-    if (LinkedMemberUnavailable(argument.state, array, true))
+-        RejectLayout("linked_local_reader_capture", "the array captured by this declaration is no longer live", DeclarationSpan(at))?
+-    if (!LinkedIntResult(argument.value.ty))
+-        RejectLayout("linked_local_reader_argument", "a local reader requires an int index", DeclarationSpan(at))?
+-    if (reader.index_shift != 0) {
+-        shifted = "local_index" + str(reader.node) + "_" + str(id)
+-        argument.state.uses_sub = true
+-        argument.state.code += EmitCheckedScalarArithmetic("sub", argument.value.text,
+-            "INT64_C(" + str(reader.index_shift) + ")", shifted)
+-        argument.value.text = shifted
+-    }
+-    item = ReadArrayItem(array, argument, at, id)?
+-    definition = LinkedNullNode(project, 1, reader.node)
+-    exit = LinkedNullNode(project, 1, LinkedNullChild(project, 1, definition, 2))
+-    call = LinkedNullNode(project, 1, LinkedNullChild(project, 1, exit, 0))
+-    target = LinkedNullNode(project, 1, LinkedNullChild(project, 1, call, 0))
+-    if (target.kind == "Field") return CloneLinkedRecord(project, item, at, id)
+-    // Registration proves the mapper's original lexical target. Re-resolve
+-    // that module declaration, independent of shadowing at the use site.
+-    callee = LinkedNullDependency(project, 1, target, false)?
+-    args = LinkedViewArgument(callee.parameters[0], item.value)?
+-    output = AddLinkedNullSlot(project, item.state, "", "t" + str(id), callee.result.clone(), false)?
+-    output.state.code += "    " + output.value.text.clone() + " = " + LinkedDirectCallExpression(callee, args) + ";\n"
+-    output.state.links = RememberLinkedCall(output.state.links, callee)
+-    output.state.slots[output.value.slot - 1].live = true
+-    return ok(output)
+-}
+-
+-fn EmitLinkedAddition(&project: LinkedNullProject, state: LinkedNullState, &left: LinkedNullValue,
+-                      &right: LinkedNullValue, id: int, &at: Span): LinkedNullExpression! {
+-    CheckLinkedAddition(state, left, right, at)?
+-    // Shared checked integer emission for binary and compound assignments.
+-    operation = LinkedNullNode(project, 1, id)
+-    if (left.ty.name == "int") {
+-        scalar = state
+-        out = "t" + str(id)
+-        if (operation.text == "-") {
+-            scalar.uses_sub = true
+-            scalar.code += EmitCheckedScalarArithmetic("sub", left.text, right.text, out)
+-        } else {
+-            scalar.uses_add = true
+-            scalar.code += EmitCheckedScalarArithmetic("add", left.text, right.text, out)
+-        }
+-        return ok(LinkedReadonlyExpression(scalar, LinkedBuiltin("int", at.clone()), out))
+-    }
+-    if (operation.text == "-") RejectLayout("linked_binary_type", "subtraction requires int", at.clone())?
+-    output = AddLinkedNullSlot(project, state, "", "t" + str(id), left.ty.clone(), false)?
+-    output.state.uses_concat = true
+-    output.state.code += EmitScalarStringPair(left.text, right.text, output.value.text)
+-    output.state.slots[output.value.slot - 1].live = true
+-    return ok(output)
+-}
+-
+ fn readLinkedBinary(&project: LinkedNullProject, state: LinkedNullState, &node: Node, id: int, depth: int): LinkedNullExpression! {
+     before = state.slots.len()
+     left = LowerLinkedNullRead(project, state, LinkedNullChild(project, 1, node, 0), depth + 1)?
+@@ -362,3 +347,14 @@
+     RejectLayout("linked_binary_type", "unsupported readonly scalar operation", DeclarationSpan(node))?
+     return ok(LinkedReadonlyExpression(right.state, LinkedBuiltin("", DeclarationSpan(node)), ""))
+ }
++
++// A push on an explicit snapshot returns a new independent owner. Do not
++// recognize ordinary variable or namespace calls, or elide either index.
++fn ClonedArrayReceiver(&project: LinkedNullProject, &call: Node, &method: Node): int {
++    if (method.kind != "Field" || method.text != "push" || method.edge_count != 1 || call.edge_count != 2)
++        return 0
++    id = LinkedNullChild(project, 1, method, 0)
++    if (ProjectionCloneSource(project.supplied[0].named.parsed.arena.nodes,
++        project.supplied[0].named.parsed.arena.edges, id) == 0) return 0
++    return id
++}
+--- a/bootstrap/semantics/linked_null_values_c.ku
++++ b/bootstrap/semantics/linked_null_values_c.ku
+@@ -1,5 +1,6 @@
+-import { ClonedArrayReceiver, ClonedArrayElement, StoreLinkedLiteralField, HoldLinkedArgument, HoldLinkedPayload } from "./linked_field_read.ku"
+-import { LinkedFieldAppendPlace } from "./linked_parameters_c.ku"
++import { ClonedArrayReceiver, LowerLinkedIntArrayLiteral, LowerLinkedNullRead } from "./linked_null_read_c.ku"
++import { ClonedArrayElement, StoreLinkedLiteralField, HoldLinkedArgument, HoldLinkedPayload, EmitLinkedAddition, ReadLinkedLocalArrayItem } from "./linked_field_read.ku"
++import { LinkedFieldAppendPlace, AddLinkedNullSlot, CheckLinkedLocalAppendArguments, ForwardLinkedCallback, LinkedCallableSlot, IsLinkedIntConversion, LowerLinkedIntString, RegisterLinkedNullType, RestoreLinkedConcatPrefix } from "./linked_parameters_c.ku"
+ import { ArrayStorageType } from "./scalar_int_operands.ku"
+ import { LinkedCheckedSource, LinkedJsonArgument, EmitLinkedJson } from "./linked_json_values.ku"
+ import { LinkedStringReplaceApplies, LinkedReadMethod, ResolveLinkedChecked, LinkedOwnedElements, RequireArrayOwner } from "./scalar_program_c.ku"
+@@ -17,10 +18,7 @@
+ import { FieldIndex, LayoutIndex, RejectLayout } from "./struct_layouts.ku"
+ import { ContainsIndex, LinkedAppendFaultRelayCode } from "./struct_projection_c.ku"
+ import { AppendLinkedCheckedInvocation, IsLinkedScopedCallback, LinkedCheckedCall, LinkedDirectCallExpression, LinkedScalarArrayLayout, LinkedNullArguments, LinkedLocalAppendIndex, RememberLinkedCall, LinkedNullBinding, LinkedNullExpression, LinkedNullFunction, LinkedNullOwnedArray, LinkedNullState, LinkedNullValue } from "./link_plan_c.ku"
+-import { LinkedCheckedResultCType, LinkedIntResult, LinkedNullArrayElement, LinkedNullChild, LinkedNullHasResultValue, LinkedNullLiteralType,
+-         LinkedBuiltin, LinkedNullNode, LinkedNullProject, LinkedNullView, LowerLinkedContextualArgument, LowerLinkedNullLeaf } from "./linked_null_types_c.ku"
+-import { ReadLinkedLocalArrayItem, EmitLinkedAddition, LowerLinkedIntArrayLiteral, LowerLinkedNullRead } from "./linked_null_read_c.ku"
+-import { AddLinkedNullSlot, CheckLinkedLocalAppendArguments, ForwardLinkedCallback, LinkedCallableSlot, IsLinkedIntConversion, LowerLinkedIntString, RegisterLinkedNullType, RestoreLinkedConcatPrefix } from "./linked_parameters_c.ku"
++import { LinkedCheckedResultCType, LinkedIntResult, LinkedNullArrayElement, LinkedNullChild, LinkedNullHasResultValue, LinkedNullLiteralType, LinkedBuiltin, LinkedNullNode, LinkedNullProject, LinkedNullView, LowerLinkedContextualArgument, LowerLinkedNullLeaf } from "./linked_null_types_c.ku"
+
+
+ fn lowerLinkedArgument(&project: LinkedNullProject, state: LinkedNullState, &parameter: TypeNameBinding,
+--- a/bootstrap/semantics/linked_array_fields_c.ku
++++ b/bootstrap/semantics/linked_array_fields_c.ku
+@@ -1,4 +1,4 @@
+-import { CloneLinkedRecordArray, CloneLinkedRecord } from "./linked_field_read.ku"
++import { ReadLinkedLocalArrayItem, EmitLinkedAddition, CloneLinkedRecordArray, CloneLinkedRecord } from "./linked_field_read.ku"
+ import { LinkedLocalReadCaptures, FindLinkedLocalRead, LinkedLocalReadBinding, RejectLocalCapture, RequireLinkedMutableName, RejectLocalReader } from "./call_contracts.ku"
+ import { AddLinkedNullSlot, CheckLinkedLocalFunctionName, CloneLinkedStringSlot, LinkedCallableSlot, LinkedFieldAppendPlace, RequireLinkedArrayValidation } from "./linked_parameters_c.ku"
+ import { EmitLinkedIntAppend } from "./struct_array_c.ku"
+@@ -17,7 +17,7 @@
+     SameLinkedType, LinkedNullDependency } from "./linked_null_types_c.ku"
+ import { LowerLinkedStaticReaderLocal } from "./linked_nullable_reader_c.ku"
+ import { LinkedMemberUnavailable, LinkedNullDropC, MoveLinkedNullSlot, RecordLinkedMemberMove } from "./linked_member_ownership.ku"
+-import { EmitLinkedAddition, LowerLinkedIntArrayLiteral, LowerLinkedNullRead, ReadLinkedLocalArrayItem } from "./linked_null_read_c.ku"
++import { LowerLinkedIntArrayLiteral, LowerLinkedNullRead } from "./linked_null_read_c.ku"
+
+ fn LowerLinkedLocalAlias(&project: LinkedNullProject, state: LinkedNullState, &statement: Node): LinkedNullState! {
+     ty = LinkedNullParameterType(project, 1, LinkedNullChild(project, 1, statement, 0), false)?

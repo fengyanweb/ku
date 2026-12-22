@@ -1,0 +1,122 @@
+// The driver pins the installed generator, its only Ku native bridge and
+// the SDK archive. The generator pins every runtime template used in C.
+import { fs, string } from "std"
+import { Unit } from "./plan.ku"
+import { Parent } from "./common.ku"
+import { Real, StrictRun, Run, Lines, FileDigest, Sha256, Append } from "./host.ku"
+
+fn checkedFile(&path:str,&expected:str):null! {
+    if (!fs.is_file(path.clone())) fail "task client installed component mismatch (missing) "+path.clone()
+    if (Real(path)?!=path || FileDigest(path)?!=expected)
+        fail "task client installed component mismatch "+path.clone()
+    return ok(null)
+}
+
+fn checkTool(&base:str):null! {
+    checkedFile(base.clone()+"/generator","a6aafd9cdf6046578c0a457875668db35db72f1b9118523f131d48e42ad90f92")?
+    checkedFile(base.clone()+"/ku-runtime.d/interop/bedf84fc74f1e025312bad0627f5785c50dba03122fb8249b1cb58ac14753758/libku_bridge.dylib","82d55145d6cfbcc803b98baaee6988baee808222194cc63cf3cff4418f53bbc7")?
+    checkedFile(base.clone()+"/runtime/manifest.json","7fda906d078e9aaab3cb1582201660fff852bbed17da9292b218ad3d2de60b11")?
+    return ok(null)
+}
+
+fn GenerateTaskClient(&core:str,&work:str,&file:str):str! {
+    base=Parent(core)?+"/runtime/task-http"
+    checkTool(base)?
+    job=work.clone()+"/task-run"
+    fs.mkdir(job.clone())?
+    to=job.clone()+"/runtime/"
+    fs.mkdir(job.clone()+"/runtime")?
+    fromDir=base.clone()+"/runtime/"
+    for path in fs.read_dir(base.clone()+"/runtime")? {
+        if (!path.starts_with(fromDir) || !fs.is_file(path.clone()) || Real(path)?!=path)
+            fail "invalid task runtime component"
+        name=string.slice(path.clone(),fromDir.len(),path.len())?
+        if (name=="" || name.contains("/")) fail "invalid task runtime name"
+        fs.copy_new(path,to.clone()+name)?
+    }
+    input=job.clone()+"/declared.ir"
+    before=FileDigest(file)?
+    fs.move_new(file.clone(),input.clone())?
+    output=work.clone()+"/task-generated.c"
+    StrictRun([base.clone()+"/generator"],job,output,60)?
+    checkTool(base)?
+    if (FileDigest(input)?!=before) fail "task generator changed declaration tree"
+    fs.move_new(input,work.clone()+"/http-flow")?
+    expected=FileDigest(output)?
+    src=readTaskSource(output)?
+    if (expected!=TaskSourceDigest(output,src)? || !src.contains("\n#define KU_TASK_HTTP_TYPES 1\n") ||
+        !src.contains("\n#define KU_FEATURE_NATIVE_HTTP_CLIENT 1\n") ||
+        !src.contains("\nint main(void) {\n") || !src.contains("ku_task_host_http_object("))
+        fail "incomplete HTTP task translation unit"
+    return ok(src)
+}
+
+fn IsTaskClient(&unit:Unit):bool {
+    return unit.decl.symbol=="ku_stage_task_entry" && !unit.builtin && unit.decl.name=="main" &&
+        unit.plan.starts_with("{\"schema\":\"ku-bootstrap-link-plan-v1\",\"mode\":\"http-task-client\",")
+}
+
+fn WriteTaskClient(&path:str,&code:str):null! {
+    fs.write_new(path.clone(),"")?
+    offset=0
+    size=code.len()
+    while (offset<size) {
+        end=offset+240000
+        if (end>size) end=size
+        Append(path,string.slice(code.clone(),offset,end)?)?
+        offset=end
+    }
+    digest=TaskSourceDigest(path,code)?
+    if (digest.byte_len()!=64) fail "invalid published task digest"
+    return ok(null)
+}
+
+fn CompileTaskClient(&core:str,&dest:str,&unit:str,&cc:str,&output:str):null! {
+    base=Parent(core)?+"/runtime/task-http/sdk/"
+    archive=base.clone()+"libku_native_http_client.a"
+    checkedFile(base.clone()+"manifest.json","41675666ca2c7751af9527bd06924254db1b434ea8e2cfd869069dbc50dbb632")?
+    checkedFile(archive,"3b825d91bc3a929fd34c7f3f190663421e2e6572d5372ee3e48063e1db2ad514")?
+    // This pinned SDK targets Darwin arm64. Retain the first occurrence
+    // of each library. The clang driver appends libSystem on this target.
+    // Keep archive member names in the Darwin debug map without
+    // embedding the absolute path of the corresponding SDK installation.
+    debugRoot=Real(base)?+"/"
+    program=dest.clone()+"/program"
+    Run([cc.clone(),"-std=c11","-O2","-pthread","-Werror=implicit-function-declaration",
+        "-Werror=incompatible-pointer-types","-Werror=return-type","-arch","arm64","-mmacosx-version-min=11.0",
+        unit.clone(),"-o",program.clone(),"-lm",archive.clone(),"-lc","-liconv",
+        "-Xlinker","-oso_prefix","-Xlinker",debugRoot],
+        fs.cwd()?,"",120)?
+    checkedFile(archive,"3b825d91bc3a929fd34c7f3f190663421e2e6572d5372ee3e48063e1db2ad514")?
+    fs.move_new(program,output.clone())?
+    return ok(null)
+}
+
+
+// The interop limit applies to each borrowed string. Never send an entire
+// multi-megabyte translation unit across that boundary to hash it. Check
+// the actual file bytes against the in-memory source between two digests.
+fn readTaskSource(&output:str):str! {
+    // Lines refuses partial rows and embedded NUL. Each transfer is bounded
+    // by the same 1,000,000 byte limit as ordinary Stage5 IR reads.
+    src=""
+    chunk=Lines(output,0)?
+    while (chunk!="") {
+        if (src.byte_len()+chunk.byte_len()>16777216) fail "task client unit too large"
+        src+=chunk
+        chunk=Lines(output,src.byte_len())?
+    }
+    return ok(src)
+}
+
+fn TaskSourceDigest(&path:str,&code:str):str! {
+    before=FileDigest(path)?
+    if (code.byte_len()<=1000000) {
+        if (Sha256(code)?!=before) fail "task source digest mismatch"
+    } else {
+        exact=readTaskSource(path)?
+        if (code!=exact) fail "published task source differs"
+    }
+    if (FileDigest(path)?!=before) fail "task source changed"
+    return ok(before)
+}

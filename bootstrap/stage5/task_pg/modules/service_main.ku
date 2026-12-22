@@ -1,0 +1,124 @@
+// Read declarations from the original graph. All file names, strings, pool
+// limits, handlers, methods and paths are operands, never compile-time I/O.
+import { Op } from "./numeric.ku"
+import { PgDefinition } from "./pg_tree.ku"
+import { GetPlain, GetStore } from "./get_shape.ku"
+import { PgBytes, PgStatic } from "./pg_operands.ku"
+import { InputSignature, InputReader, InputOne, InputRef, InputCatch, InputReturn } from "./service_input.ku"
+
+fn serviceProgram(&ops:[Op]):int! {
+    mainId=-1
+    names={}
+    for d in ops[ops.len()-1].args.clone() {
+        if (ops[d].kind=="Import") continue
+        if (ops[d].kind!="Function" && ops[d].kind!="AsyncFunction" && ops[d].kind!="Struct")
+            fail "service unhandled top-level declaration"
+        name=ops[d].text.clone()
+        if (name=="" || names.get_or(name,0)!=0) fail "service duplicate global"
+        names[name.clone()]=1
+        if (name=="main") mainId=d
+    }
+    InputSignature(ops,mainId,0,"null")?
+    if (ops[mainId].body.len()!=4) fail "service entry body"
+    return ok(mainId)
+}
+
+fn serviceOpen(&ops:[Op],&up:[int],stmt:int,&dest:str):str! {
+    checked=GetStore(ops,stmt)?
+    call=InputOne(ops,checked,"TryUnwrap")?
+    if (!GetPlain(ops[call],"Call",3)) fail "service expected configuration call"
+    name=ops[call].args[0]
+    if (!GetPlain(ops[name],"Variable",0)) fail "service configuration target"
+    reader=PgDefinition(ops,up,name)
+    InputReader(ops,up,reader)?
+    path=ops[call].args[1]
+    message=ops[call].args[2]
+    if (!GetPlain(ops[path],"String",0) || !GetPlain(ops[message],"String",0))
+        fail "service expected configuration literals"
+    code=PgBytes(path,ops[path].text)?
+    code+=PgBytes(message,ops[message].text)?
+    code+="    error="+PgStatic(message)+";\n"
+    code+="    if (!ku_stage_pg_read("+PgStatic(path)+",&"+dest.clone()+")) goto failed;\n"
+    return ok(code)
+}
+
+fn serviceArgs(&ops:[Op],&up:[int],proc:int,config:int):null! {
+    for key in ops[config].args.clone() {
+        value=ops[key].args[0]
+        if (ops[key].text=="conninfo") InputRef(ops,up,value,ops[proc].args[0])?
+        else if (!GetPlain(ops[value],"Int",0)) fail "service dynamic pool limit"
+    }
+    return ok(null)
+}
+
+fn servicePrelude():str {
+    return "static bool ku_stage_pg_read(KuString path, KuString *out) {\n"
+        +"    KuResult_str data=ku_fs_read(path);\n"
+        +"    if (!data.ok) { ku_result_drop_str(&data); return false; }\n"
+        +"    *out=ku_string_unicode_trim(data.value);\n"
+        +"    ku_result_drop_str(&data);\n"
+        +"    return out->len!=0;\n}\n"
+        +"static KuResult_null ku_main(void) {\n"
+        +"    KuString config={0},address={0},error={0};\n"
+        +"    KuHttpServer *app=NULL;\n    KuCell_pg_client *cell=NULL;\n"
+}
+
+fn serviceFailure():str {
+    return "    KuResult_null result=ku_http_listen(app,ku_string_move(&address));\n"
+        +"    app=NULL;\n    if (!result.ok) { ku_result_drop_null(&result); goto failed; }\n"
+        +"    ku_cell_pg_client_release(cell);\n    return result;\n"
+        +"failed:\n    if (app) ku_http_server_free(app);\n"
+        +"    if (cell) ku_cell_pg_client_release(cell);\n"
+        +"    ku_string_drop(&address);\n    ku_string_drop(&config);\n"
+        +"    return (KuResult_null){false,0,ku_error_make(ku_string_static((const uint8_t*)\"ku\",2),"
+        +"ku_string_static((const uint8_t*)\"fail\",4),error)};\n}\n"
+}
+
+fn ServiceMain(&ops:[Op],&up:[int],proc:int,client:int,config:int,&registrations:str):str! {
+    mainId=serviceProgram(ops)?
+    first=ops[mainId].body[0]
+    second=ops[mainId].body[1]
+    guard=ops[mainId].body[2]
+    message=InputCatch(ops,guard)?
+    if (!GetPlain(ops[message],"String",0)) fail "service expected error literal"
+    stmt=ops[ops[guard].body[0]].body[0]
+    check=InputOne(ops,stmt,"ExprStmt")?
+    call=InputOne(ops,check,"TryUnwrap")?
+    if (!GetPlain(ops[call],"Call",3)) fail "service expected start call"
+    InputRef(ops,up,ops[call].args[0],proc)?
+    InputRef(ops,up,ops[call].args[1],first)?
+    InputRef(ops,up,ops[call].args[2],second)?
+    InputReturn(ops,up,ops[mainId].body[3],-1)?
+    serviceArgs(ops,up,proc,config)?
+    code=servicePrelude()
+    code+=serviceOpen(ops,up,first,"config")?
+    code+=serviceOpen(ops,up,second,"address")?
+    code+=PgBytes(message,ops[message].text)?
+    code+="    error="+PgStatic(message)+";\n"
+    code+="    KuResult_pg_client opened=ku_stage_pg_client_"+str(client)+"(&config);\n"
+    code+="    if (!opened.ok) { ku_result_drop_pg_client(&opened); goto failed; }\n"
+    code+="    cell=ku_cell_pg_client_new(ku_result_take_pg_client(&opened));\n"
+    code+="    if (!cell) goto failed;\n    app=ku_http_server_new();\n"
+    code+=registrations.clone()
+    code+=serviceFailure()
+    return ok(code)
+}
+
+fn ServiceExit():str {
+    return "static uint8_t ku_stage_service_entry(void) {\n"
+        + "    if (!ku_service_output_start()) { fputs(\"service output initialization failed\\n\",stderr); return 1; }\n"
+        + "    __ku_sync_reset();\n    KuResult_null result = ku_main();\n"
+        + "    KuSyncExitSignal signal = __ku_sync_take();\n"
+        + "    if (signal.kind != KU_SYNC_EXIT_NONE) {\n"
+        + "        ku_result_drop_null(&result);\n"
+        + "        ku_output_stream_write(stderr,__ku_sync_error_message(signal),__ku_sync_error_message_length(signal));\n"
+        + "        ku_output_stream_write(stderr,\"\\n\",1);\n"
+        + "        return (uint8_t)ku_service_output_exit(1);\n    }\n"
+        + "    if (!result.ok) {\n"
+        + "        ku_string_write(stderr,result.error.message);\n"
+        + "        ku_output_stream_write(stderr,\"\\n\",1);\n"
+        + "        ku_result_drop_null(&result);\n"
+        + "        return (uint8_t)ku_service_output_exit(1);\n    }\n"
+        + "    ku_result_drop_null(&result);\n"
+        + "    return (uint8_t)ku_service_output_exit(0);\n}\n"
+}

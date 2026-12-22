@@ -1,0 +1,121 @@
+/* A real external driver without a blocking pool. A valid query enters
+ * the standard checked queue refusal path and never obtains a connection. */
+#include "generated.inc"
+#include <assert.h>
+static void wake(void *ctx,size_t owner) { (void)ctx; (void)owner; }
+static void once(KuTaskDriverV1 *d) {
+    uint64_t next=0;
+    uint32_t r=ku_task_driver_pump(d,0,1,&next);
+    assert(r==KU_TASK_DRIVER_OK || r==KU_TASK_DRIVER_PENDING);
+}
+static KuString owned(const char *s) {
+    size_t n=strlen(s);
+    KuString t={malloc(n?n:1),n,n?n:1,KU_STRING_OWNED};
+    assert(t.ptr);
+    memcpy(t.ptr,s,n);
+    return t;
+}
+static void same(KuString s,const char *value) {
+    assert(s.len==strlen(value) && (!s.len || (s.ptr && !memcmp(s.ptr,value,s.len))));
+}
+typedef struct { KuEnvHeader header; unsigned pins; } Lifetime;
+static void retain_capture(void *raw) {
+    Lifetime *env=raw;
+    ++env->pins;
+}
+static void release_capture(void *raw) {
+    Lifetime *env=raw;
+    assert(env->pins);
+    --env->pins;
+}
+
+enum { NORMAL, REJECT_CHILD, CANCEL_AWAIT, CANCEL_ENTRY };
+static void exercise(bool post,const char *text,unsigned mode,int64_t status,const char *expected) {
+    KuTaskDriverV1 driver={0};
+    KuTaskDriverSlotV1 slots[2]={{0}};
+    size_t ring[2]={0};
+    size_t cap=mode==REJECT_CHILD?1u:2u;
+    uint64_t until=ku_task_driver_now_ms()+5000u;
+    KuPgClient client={0};
+    assert(!ku_pg_sync_init(&client.lock,&client.cv));
+    Lifetime env={0};
+    ku_atomic_refcount_init(&env.header.rc);
+    env.header.retain=retain_capture;
+    env.header.release=release_capture;
+    assert(!ku_task_driver_init_external(&driver,sizeof(driver),KU_TASK_DRIVER_ABI_VERSION,slots,cap,ring,cap,
+        ku_task_driver_fixed_storage_bytes(cap)+1048576u,1,until,&env,wake));
+    assert(!driver.blocking_pool);
+    KuTaskPgCapture capture={0};
+    assert(ku_task_pg_capture_acquire(&client,&env,until,&capture));
+    assert(client.capture_pins==1 && env.pins==1);
+    KuStruct___ku_http_request req={0};
+    if (post) req.body=owned(text);
+    else {
+        assert(ku_object_try_new(0,&req.params));
+        KuString key=owned("id");
+        KuValue value=ku_v_str(owned(text));
+        assert(ku_object_try_set_owned(req.params,&key,&value));
+        assert(!key.ptr && value.tag==KU_NULL);
+    }
+    KuTaskValueV1 v={0};
+    KuStagePgStart start=post?ku_stage_pg_start_@POST@:ku_stage_pg_start_@GET@;
+    assert(start(&driver,&req,&capture,(KuTaskValueV1 *)(void *)&req)==KU_TASK_DRIVER_INVALID_ARGUMENT);
+    assert((post?req.body.ptr!=NULL:req.params!=NULL) && capture.client==&client && !driver.resident);
+    assert(!start(&driver,&req,&capture,&v));
+    assert(v.tag==KU_TASK_VALUE_LIVE && v.result_kind==8u && !ku_task_value_check(&v));
+    assert(!req.body.ptr && !req.params && !capture.env && !capture.client && !capture.deadline);
+    bool cancel=mode==CANCEL_ENTRY || mode==CANCEL_AWAIT;
+    if (mode==CANCEL_AWAIT) {
+        once(&driver);
+        assert(driver.resident==2u && ku_task_control_status(&v.owner.lease)==KU_TASK_CONTROL_PENDING);
+    }
+    if (cancel) {
+        uint32_t r=ku_task_driver_request_cancel(&v.ticket,&v.owner.lease,KU_TASK_CONTROL_CANCELLED,until);
+        assert(r==KU_TASK_CONTROL_OK || r==KU_TASK_CONTROL_PENDING);
+    }
+    for (unsigned i=0;i<128u && ku_task_control_status(&v.owner.lease)==KU_TASK_CONTROL_PENDING;i++) once(&driver);
+    uint32_t terminal=ku_task_control_status(&v.owner.lease);
+    assert(!driver.blocking_pool && !client.capture_pins && !env.pins);
+    if (cancel) assert(terminal==KU_TASK_CONTROL_CANCELLED);
+    else {
+        assert(terminal==(mode==REJECT_CHILD?KU_TASK_CONTROL_FAILED:KU_TASK_CONTROL_COMPLETED));
+        KuTaskAdapterOutcomeV1 out={0},again={0};
+        assert(ku_task_value_take(&v,NULL,&out)==KU_TASK_CONTROL_OK);
+        assert(out.result_kind==8u && out.exit_class==KU_TASK_EXIT_USER_RESULT);
+        assert(ku_task_value_take(&v,NULL,&again)==KU_TASK_CONTROL_RESULT_TAKEN);
+        KuResult_struct___ku_http_response *response=&out.value.http_response;
+        if (mode==REJECT_CHILD) {
+            assert(!response->ok);
+            same(response->error.domain,"task");
+            same(response->error.code,"too_many_tasks");
+        } else {
+            assert(response->ok && response->value.status==status && response->value.headers);
+            same(response->value.body,expected);
+            KuValue *mime=ku_object_get(response->value.headers,ku_string_static((const uint8_t*)"content-type",12u));
+            assert(mime && mime->tag==KU_STR);
+            same(mime->as.s,"application/json; charset=utf-8");
+        }
+        ku_task_outcome_drop(&out);
+    }
+    assert(!ku_task_value_drop(&v,until) && !v.tag);
+    for (unsigned i=0;i<128u && driver.resident;i++) once(&driver);
+    assert(!driver.resident && !driver.reserved_bytes && !driver.binding_count);
+    assert(!ku_task_driver_request_close(&driver,until));
+    once(&driver);
+    assert(!ku_task_driver_join(&driver,until));
+    assert(!ku_task_driver_destroy(&driver));
+    ku_pg_sync_destroy(&client.lock,&client.cv);
+}
+int main(void) {
+    /*REFERENCES*/
+    exercise(false,"01",NORMAL,400,"{\"error\":\"invalid_id\"}");
+    exercise(false,"42",NORMAL,503,"{\"error\":\"database_error\"}");
+    exercise(true,"{",NORMAL,400,"{\"error\":\"invalid_title\"}");
+    exercise(true,"{\"title\":\"y\",\"request_id\":false}",NORMAL,400,"{\"error\":\"invalid_request_id\"}");
+    exercise(true,"{\"title\":\"ok\"}",NORMAL,503,"{\"error\":\"database_error\"}");
+    exercise(true,"{\"title\":\"ok\",\"request_id\":\"q\"}",NORMAL,503,"{\"error\":\"database_error\"}");
+    exercise(true,"{}",REJECT_CHILD,0,NULL);
+    exercise(true,"{}",CANCEL_AWAIT,0,NULL);
+    exercise(false,"7",CANCEL_ENTRY,0,NULL);
+    return 0;
+}

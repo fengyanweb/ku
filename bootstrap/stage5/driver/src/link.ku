@@ -1,0 +1,168 @@
+import { IsTaskClient, WriteTaskClient } from "./task_runtime.ku"
+import { cli, fs } from "std"
+import { Unit } from "./plan.ku"
+import { Run } from "./host.ku"
+import { Split, Full, Count } from "./common.ku"
+import { RustLink } from "./interop_rust.ku"
+import { Wrapper } from "./wrapper.ku"
+
+fn Folder(&dest: str, index: int): str {
+    digits = str(index)
+    while (digits.len() < 4) { digits = "0" + digits }
+    return dest.clone() + "/provider-" + digits
+}
+
+fn WriteUnits(&dest: str, &units: [Unit], &order: [int], &caller: str): null! {
+    include = dest.clone() + "/include"
+    fs.mkdir(include)?
+    copied = {}
+    for i in order.len() {
+        at = order[i]
+        for header in units[at].headers.clone() {
+            if (copied.get_or(header, 0) != 0) continue
+            copied[header] = 1
+            parts = Split(header, "/")
+            fs.copy_new(header, include.clone() + "/" + parts[parts.len() - 1].clone())?
+        }
+        dir = Folder(dest, i)
+        fs.mkdir(dir)?
+        if (at==0 && IsTaskClient(units[at])) WriteTaskClient(dir.clone()+"/emitted.c",units[at].code)?
+        else fs.write_new(dir.clone() + "/emitted.c", units[at].code.clone())?
+        if (at == 0) fs.write_new(dir.clone() + "/caller.c", caller.clone())?
+        fs.write_new(dir + "/unit.c", Wrapper(units[at], units, at == 0)?)?
+    }
+    return ok(null)
+}
+
+fn Compile(&dest: str, count: int, &cc: str, &output: str, core: bool): null! {
+    cwd = fs.cwd()?
+    linker = cc.clone()
+    deadline = 120
+    if (core) {
+        deadline = 60
+        if (cc.clone().contains("/") && !cc.clone().starts_with("/")) linker = Full(cc)?
+    }
+    // Native service runtime is an isolated C11 TU. Keep the existing
+    // flags for every normal provider and compiler build.
+    if (!core && count==1 && fs.is_file(dest.clone()+"/include/ku_stage_http.h")) {
+        unit=Folder(dest,0)+"/unit.c"
+        program=dest.clone()+"/program"
+        Run([cc.clone(),"-std=c11","-O2","-pthread","-Wall","-Wextra","-Werror","-pedantic-errors",
+            "-isystem",dest.clone()+"/include",
+            unit,"-lm","-o",program.clone()],cwd,"",deadline)?
+        fs.move_new(program,output.clone())?
+        return ok(null)
+    }
+    server=!core && fs.is_file(dest.clone()+"/include/ku_stage_http.h")
+    objects = [linker]
+    cxx = ""
+    locked = !core && fs.is_file(dest.clone()+"/ku-c.json")
+    multiple=false
+    flags:[str] = []
+    if (locked) {
+        raw=fs.read(dest.clone()+"/ku-c.json")?
+        multiple=raw.starts_with("{\"multi\":true,")
+        meta=json.decode(raw)?
+        libs = meta["system"]?
+        names:[str] = []
+        for j in Count(libs,"[")? { names = names.push(libs[j]?.as_str()?) }
+        flags = nativeFlags(cc,cwd,dest,names)?
+    }
+    for i in count {
+        dir = Folder(dest, i)
+        obj = dir.clone() + "/unit.o"
+        if (locked && fs.is_file(dir.clone()+"/native-c")) {
+            include = dest.clone()+"/include/ku-native"
+            relative=fs.read(dir.clone()+"/native-c")?
+            path=include.clone()+"/"+relative.clone()
+            if (multiple) {
+                fields=Split(relative,"/")
+                if (fields.len()<2 || !fields[0].starts_with("p")) fail "missing native source group"
+                include+="/"+fields[0].clone()
+            }
+            if (path.ends_with(".cpp")) {
+                if (cxx=="") {
+                    cxx = CppCompiler()?
+                    if (cppTarget(cc,cwd,dest)? != cppTarget(cxx,cwd,dest)?) fail "C and C++ compiler targets differ"
+                    objects[0] = cxx.clone()
+                }
+                Run([cxx.clone(),"-x","c++","-std=c++17","-O2","-fvisibility=hidden","-I"+include,"-c",path,"-o",obj.clone()],cwd,"",deadline)?
+            } else {
+                Run([cc.clone(),"-std=gnu11","-O2","-fvisibility=hidden","-I"+include,"-c",path,"-o",obj.clone()],cwd,"",deadline)?
+            }
+        } else if (server && fs.is_file(dir.clone()+"/caller.c")) {
+            Run([cc.clone(),"-std=c11","-O2","-pedantic-errors","-Wall","-Wextra","-Werror","-pthread",
+                "-isystem",dest.clone()+"/include","-c",dir+"/unit.c","-o",obj.clone()],cwd,"",deadline)?
+        } else {
+            Run([cc.clone(), "-std=c11", "-O2", "-pedantic-errors", "-Wall", "-Wextra", "-Werror",
+            "-I" + dest.clone() + "/include", "-c", dir + "/unit.c", "-o", obj.clone()], cwd, "", deadline)?
+        }
+        // 900 repeated absolute scratch paths can exceed ARG_MAX.
+        if (core) obj = Folder(".", i) + "/unit.o"
+        objects = objects.push(obj)
+    }
+    if (!core && fs.is_file(dest.clone()+"/ku-rust.json")) {
+        objects = RustLink(dest,objects)?
+    }
+    if (server) {
+        objects=objects.push("-pthread")
+        objects=objects.push("-lm")
+    }
+    if (locked) {
+        for flag in flags { objects = objects.push(flag) }
+    }
+    exe = dest.clone() + "/program"
+    objects = objects.push("-o")
+    objects = objects.push(exe.clone())
+    if (core) cwd = dest.clone()
+    Run(objects, cwd, "", deadline)?
+    fs.move_new(exe, output.clone())?
+    return ok(null)
+}
+
+// Link flags are derived solely from validated library names, never forwarded
+// directly from package metadata. Use the selected compiler's target.
+fn CSystemFlags(&target:str,&names:[str]):[str]! {
+    darwin = target.contains("-apple-darwin") || target.contains("-apple-macos")
+    windows = target.contains("-windows") || target.contains("-mingw")
+    if (!darwin && !windows && !target.contains("-linux")) fail "unsupported C library target"
+    flags:[str] = []
+    for lib in names.clone() {
+        if (lib != "dl" && lib != "m" && lib != "pthread") fail "unapproved C system library"
+        if (!windows && (!darwin || lib != "dl")) flags = flags.push("-l"+lib)
+    }
+    return ok(flags)
+}
+
+fn nativeFlags(&cc:str,&cwd:str,&dest:str,&names:[str]):[str]! {
+    none:[str]=[]
+    if (names.len()==0) return ok(none)
+    stamp = dest.clone()+"/cc-target"
+    Run([cc.clone(),"-dumpmachine"],cwd,stamp,20)?
+    machine = fs.read(stamp.clone())?
+    fs.remove_file(stamp)?
+    return CSystemFlags(machine.trim(),names)
+}
+
+// A single driver executable, never a shell command or metadata flag list.
+fn CppCompiler():str! {
+    name = "clang++"
+    try {
+        name = cli.env("KU_INTEROP_CXX")?
+    } catch (issue) {
+        if (issue.code!="not_found") fail issue.message
+    }
+    if (name=="" || name.starts_with("-") || name.contains("=")
+        || (name.contains("/") && !name.starts_with("/"))) fail "expected one C++ compiler executable"
+    return ok(name)
+}
+
+fn cppTarget(&tool:str,&cwd:str,&dest:str):str! {
+    probe = dest.clone()+"/cpp-target"
+    Run([tool.clone(),"-dumpmachine"],cwd,probe,20)?
+    text = fs.read(probe.clone())?
+    fs.remove_file(probe)?
+    machine = text.trim()
+    if (machine=="" || machine.contains("\n") || machine.contains(" ")) fail "invalid C++ target"
+    return ok(machine)
+}

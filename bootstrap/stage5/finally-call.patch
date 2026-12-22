@@ -1,0 +1,87 @@
+--- a/bootstrap/semantics/linked_statement_c.ku
++++ b/bootstrap/semantics/linked_statement_c.ku
+@@ -4,7 +4,7 @@
+ import { Node } from "../stage2/ast.ku"
+ import { DeclarationSpan } from "./names.ku"
+ import { LinkedErrorInitializer, LinkedErrorInitializerField, RejectLayout, ReadLinkedErrorInitializer } from "./struct_layouts.ku"
+-import { LinkedBooleanWhileCondition, LinkedBuiltinNameAvailable } from "./link_plan_json_c.ku"
++import { LinkedBooleanWhileCondition, LinkedBuiltinNameAvailable, LinkedChildKindIs } from "./link_plan_json_c.ku"
+ import { LinkedLiveIntBinding, LinkedCountedBoundWrite, BindLinkedCatch, DropLinkedNullScope, LinkedNullDropC, MoveLinkedNullSlot, UnwindLinkedNullScope } from "./linked_member_ownership.ku"
+ import { ExitLinkedFailure, HasLinkedIntCountGuard, LinkedFailureTarget, LinkedNullFunction, LinkedDirectCallExpression, LinkedLocalAppendIndex, RememberLinkedCall, LinkedNullBinding, LinkedNullExpression, LinkedNullOwner, LinkedNullSlot, LinkedNullState, PreserveLinkedOwners } from "./link_plan_c.ku"
+ import { CheckLinkedFinallyMoves, LinkedBuiltin, LinkedNullChild, LinkedNullHasResultValue, LinkedNullNode, LinkedNullProject, LinkedStringResult } from "./linked_null_types_c.ku"
+@@ -27,14 +27,9 @@
+         line = ""
+         if (newline) { line = "\\n" }
+         return "    if (fprintf(stdout, \"%lld" + line + "\", (long long)(" + text.clone()
+-            + ")) < 0) { output_failed = true; goto cleanup; }\n"
+-            + "    (void)fflush(stdout);\n"
+-    }
+-    code = "    {\n        KuProjectionString written_text = " + text.clone() + ";\n"
+-        + "        size_t offset = 0;\n        while (offset < written_text.len) {\n"
+-        + "            size_t count = fwrite(written_text.ptr + offset, 1, written_text.len - offset, stdout);\n"
+-        + "            if (!count) { output_failed = true; goto cleanup; }\n"
+-        + "            offset += count;\n        }\n"
++            + ")) < 0) { output_failed = true; goto cleanup; }\n    (void)fflush(stdout);\n"
++    }
++    code = "    {\n        KuProjectionString written_text = " + text.clone() + ";\n        size_t offset = 0;\n        while (offset < written_text.len) {\n            size_t count = fwrite(written_text.ptr + offset, 1, written_text.len - offset, stdout);\n            if (!count) { output_failed = true; goto cleanup; }\n            offset += count;\n        }\n"
+     if (newline) { code += "        if (fputc('\\n', stdout) == EOF) { output_failed = true; goto cleanup; }\n" }
+     return code + "        (void)fflush(stdout);\n    }\n"
+ }
+@@ -49,8 +44,7 @@
+         if (newline) { line = "\\n" }
+         value.state.uses_print = true
+         value.state.code += "    if (fputs((" + value.value.text.clone() + ") ? \"true" + line.clone()
+-            + "\" : \"false" + line.clone() + "\", stdout) == EOF) { output_failed = true; goto cleanup; }\n"
+-            + "    (void)fflush(stdout);\n"
++            + "\" : \"false" + line.clone() + "\", stdout) == EOF) { output_failed = true; goto cleanup; }\n    (void)fflush(stdout);\n"
+         return ok(DropLinkedNullScope(value.state, scope))
+     }
+     if (value.value.ty.declaration_kind != "Builtin" || (value.value.ty.name != "str" && !integer)) {
+@@ -173,10 +167,7 @@
+         error = LowerLinkedNullValue(project, state, id, 0)?
+         owner = error.value.clone()
+         if (LinkedStringResult(owner.ty)) {
+-            error.state.code += "    " + target + " = (KuBootstrapError){"
+-                + ".domain={(uint8_t*)\"ku\",2u,0u,KU_PROJECTION_STRING_STATIC},"
+-                + ".code={(uint8_t*)\"fail\",4u,0u,KU_PROJECTION_STRING_STATIC},"
+-                + ".message=" + owner.text.clone() + "};\n"
++            error.state.code += "    " + target + " = (KuBootstrapError){.domain={(uint8_t*)\"ku\",2u,0u,KU_PROJECTION_STRING_STATIC},.code={(uint8_t*)\"fail\",4u,0u,KU_PROJECTION_STRING_STATIC},.message=" + owner.text.clone() + "};\n"
+         } else if (owner.ty.declaration_kind == "CaughtError") {
+             error.state.code += "    " + target + " = " + owner.text.clone() + ";\n"
+         } else {
+@@ -200,9 +191,7 @@
+         destination = scratch.value.text
+     }
+     if (plan.fields.len() == 1) {
+-        next.code += "    " + destination.clone() + " = (KuBootstrapError){"
+-            + ".domain={(uint8_t*)\"ku\",2u,0u,KU_PROJECTION_STRING_STATIC},"
+-            + ".code={(uint8_t*)\"fail\",4u,0u,KU_PROJECTION_STRING_STATIC}};\n"
++        next.code += "    " + destination.clone() + " = (KuBootstrapError){.domain={(uint8_t*)\"ku\",2u,0u,KU_PROJECTION_STRING_STATIC},.code={(uint8_t*)\"fail\",4u,0u,KU_PROJECTION_STRING_STATIC}};\n"
+     }
+     for field in plan.fields {
+         value = LowerLinkedNullValue(project, next, field.expression, 0)?
+@@ -224,8 +213,7 @@
+         }
+     }
+     if (plan.scratch) {
+-        next.code += "    " + target + " = " + destination.clone() + ";\n"
+-            + "    " + destination + " = (KuBootstrapError){0};\n"
++        next.code += "    " + target + " = " + destination.clone() + ";\n    " + destination + " = (KuBootstrapError){0};\n"
+         cleared: [str] = []
+         next.moved_error_fields = cleared
+     }
+@@ -285,7 +273,14 @@
+         if ((statement.kind != "Print" && statement.kind != "ExprStmt") || statement.edge_count != 1) {
+             RejectLayout("unsupported_linked_finally_cleanup", "cleanup requires fallthrough output statements", DeclarationSpan(statement))?
+         }
++        // A standalone checked cleanup runs outside its own handler. Failure
++        // moves the replacement error to result and drops the pending outcome
++        // at function cleanup. An ordinary success leaves the old outcome live.
++        if (statement.kind == "ExprStmt" && LinkedChildKindIs(project, statement, 0, "TryUnwrap")) {
++            next.catch_slot = 0
++        }
+         next = LowerLinkedStatementCall(project, next, statement)?
++        next.catch_slot = error_slot
+         if (next.catch_edges) {
+             RejectLayout("unsupported_linked_finally_cleanup", "cleanup cannot propagate a checked Error", DeclarationSpan(statement))?
+         }

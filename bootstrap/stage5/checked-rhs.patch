@@ -1,0 +1,182 @@
+--- a/bootstrap/semantics/scalar_int_emit.ku
++++ b/bootstrap/semantics/scalar_int_emit.ku
+@@ -561,2 +561,11 @@
+     return text + "/ divisor;\n    }\n"
+ }
++
++fn StructResultHeader(): str {
++    return "typedef struct { KuProjectionString domain, code, message; } KuBootstrapError;\n" +
++        "typedef struct { bool ok; uint8_t value; KuBootstrapError error; } KuBootstrapResultNull;\n\n"
++}
++
++fn StructValueResultHeader(&value: str): str {
++    return "typedef struct { bool ok; " + value.clone() + " value; KuBootstrapError error; } KuBootstrapResult_" + value.clone() + ";\n"
++}
+--- a/bootstrap/semantics/linked_unit.ku
++++ b/bootstrap/semantics/linked_unit.ku
+@@ -1,4 +1,3 @@
+ import { ScalarStringReplaceHelpers } from "./scalar_string_replace.ku"
+-import { StructResultHeader } from "./struct_result_c.ku"
+ import { EmitLinkedArrayBody, StructArrayStatuses } from "./struct_array_c.ku"
+ import { LinkedImplicitProcedure } from "./linked_statement_c.ku"
+@@ -21,5 +20,5 @@
+ import { LinkedBuiltin, LinkedNullChild, LinkedNullNode, LinkedNullProject, LinkedNullType, LinkedStringResult, LinkedCheckedResultCType, LinkedNullCType, LinkedNullResultCleanupReference, LinkedResultPlan, LinkedNullParameterPlan } from "./linked_null_types_c.ku"
+ import { RequireProjectionLocalFunction } from "./struct_projection_c.ku"
+-import { EmitJsonInitializer, EmitStaticJsonString, ScalarCheckedMultiplyC, ScalarStringHelpers } from "./scalar_int_emit.ku"
++import { StructResultHeader, EmitJsonInitializer, EmitStaticJsonString, ScalarCheckedMultiplyC, ScalarStringHelpers } from "./scalar_int_emit.ku"
+ import { ReadStaticAsciiJsonString } from "./scalar_int_operands.ku"
+ import { LayoutIndex, StructLayout } from "./struct_layouts.ku"
+--- a/bootstrap/semantics/scalar_project_c.ku
++++ b/bootstrap/semantics/scalar_project_c.ku
+@@ -1,4 +1,3 @@
+ import { ContainsIndex, ContainsType, CTypeName, LinkedAppendFailureDeclaration, LinkedBufferResult } from "./struct_projection_c.ku"
+-import { StructValueResultHeader } from "./struct_result_c.ku"
+ import { DropLinkedNullScope } from "./linked_member_ownership.ku"
+ import { Node } from "../stage2/ast.ku"
+@@ -17,5 +16,5 @@
+ import { EmitScalarIntModule, LowerScalarIntFunction, ScalarIntC, AppendScalarIntCallees } from "./scalar_int_c.ku"
+ import { ScalarFunctionNode, ScalarIntCalleeSignature, ScalarIntImport } from "./scalar_int_calls.ku"
+-import { EmitLinkedMatchStart, ScalarIntFunction, ScalarParameterCType, ScalarResultCType } from "./scalar_int_emit.ku"
++import { StructValueResultHeader, EmitLinkedMatchStart, ScalarIntFunction, ScalarParameterCType, ScalarResultCType } from "./scalar_int_emit.ku"
+ import { HasScalarBuiltin, RejectScalarInt } from "./scalar_int_operands.ku"
+ import { ComposeScalarProgramC, LowerScalarProgramEntry } from "./scalar_program_c.ku"
+--- a/bootstrap/semantics/linked_char_iter_c.ku
++++ b/bootstrap/semantics/linked_char_iter_c.ku
+@@ -9,6 +9,6 @@
+ import { LinkedBuiltin, LinkedCheckedResultCType, LinkedIntResult, LinkedNullResultCleanupReference, LinkedNullChild, LinkedNullCType, LinkedNullNode,
+     LinkedNullProject, LinkedNullType, LinkedStringResult, LowerLinkedContextualArgument, ReadLinkedOwnedArray, ReadLinkedResult, SameLinkedType } from "./linked_null_types_c.ku"
+-import { AddLinkedNullSlot, CheckLinkedUnitDecrement, RegisterLinkedNullType } from "./linked_parameters_c.ku"
+-import { DropLinkedNullScope, LinkedIncreasingGuard, LinkedLiveIntBinding, RejectLinkedLoopWrite } from "./linked_member_ownership.ku"
++import { AddLinkedNullSlot, RestoreLinkedConcatPrefix, RegisterLinkedNullType } from "./linked_parameters_c.ku"
++import { DropLinkedNullScope, LinkedIncreasingGuard, LinkedLiveIntBinding } from "./linked_member_ownership.ku"
+ import { LowerLinkedNullValue } from "./linked_null_values_c.ku"
+ import { LowerLinkedNullRead } from "./linked_null_read_c.ku"
+@@ -17,5 +17,5 @@
+ import { FinishLinkedFunctionC } from "./guarded_struct_c.ku"
+ import { ManagedSourceCharactersErrors } from "./guarded_string_parts.ku"
+-import { LinkedChildKindIs, RestoreLinkedThunkFrame } from "./link_plan_json_c.ku"
++import { HoldLinkedCopyOperand, LinkedChildKindIs, RestoreLinkedThunkFrame } from "./link_plan_json_c.ku"
+ import { EmitLinkedOptionalIntTest, HasLinkedContextualArgument, StartLinkedThunkFrame } from "./scalar_result_null.ku"
+ import { LinkedForLoop, OpenLinkedOwnedForLoop, ReadLinkedLocalCaptures, StoreLinkedCopyAssignment } from "./linked_owner_assignment_c.ku"
+@@ -167,9 +167,11 @@
+     if (equality) {
+         left_id = LinkedNullChild(project, 1, node, 0)
++        fallible = LinkedChildKindIs(project, node, 1, "TryUnwrap")
++        first = fallible && (LinkedChildKindIs(project, node, 0, "Variable") || LinkedChildKindIs(project, node, 0, "Call"))
+         checked = LinkedChildKindIs(project, node, 0, "TryUnwrap")
+         // Equality with a string literal gives a known string context.
+         // A call can produce a new owner, so compare before dropping it.
+         returned = LinkedChildKindIs(project, node, 0, "Call") && LinkedChildKindIs(project, node, 1, "String")
+-        if (checked || returned || ProjectionCloneSource(project.supplied[0].named.parsed.arena.nodes,
++        if (first || checked || returned || ProjectionCloneSource(project.supplied[0].named.parsed.arena.nodes,
+             project.supplied[0].named.parsed.arena.edges, left_id) != 0) {
+             // A checked value, owned call result or explicit clone has a dedicated temporary.
+@@ -177,7 +179,20 @@
+             // other right operands on the readonly path.
+             right = LowerLinkedNullValue(project, state, left_id, 0)?
++            // Capture a length or scalar read before a later call can move its source.
++            if (first && LinkedChildKindIs(project, node, 0, "Call")) {
++                right = HoldLinkedCopyOperand(right, left_id)?
++            }
+             left = right.value
+             rhs = LinkedNullChild(project, 1, node, 1)
+-            if (LinkedChildKindIs(project, node, 1, "TryUnwrap")) {
++            if (first && left.slot > 0 && LinkedStringResult(left.ty)) {
++                // Capture the left value before a consuming call on the right.
++                // A borrowed read needs no snapshot. Do not reorder failures.
++                prefix = right.state.code
++                right.state.code = ""
++                right = LowerLinkedNullValue(project, right.state, rhs, 0)?
++                kept = RestoreLinkedConcatPrefix(project, right.state, left, prefix, id)?
++                left = kept.value
++                right = LinkedNullExpression { state: kept.state, value: right.value }
++            } else if (fallible) {
+                 right = LowerLinkedNullValue(project, right.state, rhs, 0)?
+             } else {
+@@ -195,9 +210,9 @@
+             } else if (checked && left.ty.declaration_kind == "LocalJson" && LinkedCopyResult(right.value.ty) && right.value.ty.name == "bool") {
+                 compare = "(" + left.text.clone() + ".tag == KU_LJ_BOOL && " + left.text + ".as.b == (" + right.value.text + "))"
+-            } else if (checked && LinkedCopyResult(left.ty) && SameLinkedType(left.ty, right.value.ty)) {
++            } else if ((checked || first) && LinkedCopyResult(left.ty) && SameLinkedType(left.ty, right.value.ty)) {
+                 compare = "((" + left.text + ") == (" + right.value.text + "))"
+             } else {
+                 if (!LinkedStringResult(left.ty) || !LinkedStringResult(right.value.ty)) {
+-                    if (!checked) {
++                    if (!checked && !first) {
+                         RejectLayout("linked_cloned_comparison", "expected a cloned str and a readonly str", DeclarationSpan(node))?
+                     }
+@@ -361,20 +376,4 @@
+ }
+
+-fn LinkedCountdownIndex(&project: LinkedNullProject, &state: LinkedNullState, &loop: Node, &step: Node): int! {
+-    guard = LinkedNullNode(project, 1, LinkedNullChild(project, 1, loop, 0))
+-    if (guard.kind != "Binary" || guard.text != ">" || guard.edge_count != 2) { return ok(0) }
+-    zero = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, 1))
+-    if (zero.kind != "Int" || zero.int_value != 0 || zero.edge_count != 0) { return ok(0) }
+-    cursor = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, 0))
+-    slot = LinkedLiveIntBinding(state, cursor)
+-    at = DeclarationSpan(step)
+-    if (slot == 0 || step.kind != "Assign" || step.edge_count != 1 || step.text != cursor.text) {
+-        RejectLayout("unsupported_linked_countdown", "countdown requires a live int cursor and its final assignment", at.clone())?
+-    }
+-    CheckLinkedUnitDecrement(project, step, cursor, at)?
+-    RejectLinkedLoopWrite(project, loop, cursor.text, "linked_loop_cursor_write", "countdown can change its cursor only at the end")?
+-    return ok(slot)
+-}
+-
+ fn LowerLinkedCopyRebind(&project: LinkedNullProject, state: LinkedNullState, &assignment: Node, slot: int): LinkedNullState! {
+     destination = state.slots[slot - 1].value.clone()
+--- a/bootstrap/semantics/project_manifest.ku
++++ b/bootstrap/semantics/project_manifest.ku
+@@ -8,6 +8,6 @@
+ import { LinkedBuiltin, LinkedIntResult, LinkedNullChild, LinkedNullNode, LinkedNullProject, LinkedStringResult } from "./linked_null_types_c.ku"
+ import { GuardLinkedStringPredicate } from "./guarded_struct_c.ku"
+-import { DropLinkedNullScope, LinkedMemberUnavailable, RequireLinkedMove } from "./linked_member_ownership.ku"
+-import { AddLinkedNullSlot } from "./linked_parameters_c.ku"
++import { LinkedLiveIntBinding, RejectLinkedLoopWrite, DropLinkedNullScope, LinkedMemberUnavailable, RequireLinkedMove } from "./linked_member_ownership.ku"
++import { CheckLinkedUnitDecrement, AddLinkedNullSlot } from "./linked_parameters_c.ku"
+ import { LowerLinkedPredicate } from "./linked_char_iter_c.ku"
+ import { LinkedForLoop, LowerLinkedLocal, OpenLinkedBooleanWhile } from "./linked_owner_assignment_c.ku"
+@@ -330,5 +330,6 @@
+     if (found == 0) {
+         if (depth == 0) { return LowerLinkedPredicate(project, state, id) }
+-        if (!checked && !(left.kind == "Call" && LinkedChildKindIs(project, node, 1, "String"))) {
++        if (!checked && !((left.kind == "Variable" || left.kind == "Call") && LinkedChildKindIs(project, node, 1, "TryUnwrap"))
++            && !(left.kind == "Call" && LinkedChildKindIs(project, node, 1, "String"))) {
+             return LowerLinkedNullRead(project, state, id, depth)
+         }
+@@ -355,4 +356,20 @@
+         || LinkedNullOwnedArray(state.slots[slot - 1].value.ty)
+         || state.slots[slot - 1].value.ty.declaration_kind == "OwnedStringArray"
++}
++
++fn LinkedCountdownIndex(&project: LinkedNullProject, &state: LinkedNullState, &loop: Node, &step: Node): int! {
++    guard = LinkedNullNode(project, 1, LinkedNullChild(project, 1, loop, 0))
++    if (guard.kind != "Binary" || guard.text != ">" || guard.edge_count != 2) { return ok(0) }
++    zero = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, 1))
++    if (zero.kind != "Int" || zero.int_value != 0 || zero.edge_count != 0) { return ok(0) }
++    cursor = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, 0))
++    slot = LinkedLiveIntBinding(state, cursor)
++    at = DeclarationSpan(step)
++    if (slot == 0 || step.kind != "Assign" || step.edge_count != 1 || step.text != cursor.text) {
++        RejectLayout("unsupported_linked_countdown", "countdown requires a live int cursor and its final assignment", at.clone())?
++    }
++    CheckLinkedUnitDecrement(project, step, cursor, at)?
++    RejectLinkedLoopWrite(project, loop, cursor.text, "linked_loop_cursor_write", "countdown can change its cursor only at the end")?
++    return ok(slot)
+ }
+
+--- a/bootstrap/semantics/linked_null_c.ku
++++ b/bootstrap/semantics/linked_null_c.ku
+@@ -1,3 +1,3 @@
+-import { OpenLinkedConditionalWhile, ArrayOwnerAt, RequireCursor, BindDictionaryLocal, DictionaryPredicate, SetDictionaryTarget } from "./project_manifest.ku"
++import { LinkedCountdownIndex, OpenLinkedConditionalWhile, ArrayOwnerAt, RequireCursor, BindDictionaryLocal, DictionaryPredicate, SetDictionaryTarget } from "./project_manifest.ku"
+ import { LinkedSlotPrefix } from "./scalar_project_c.ku"
+ import { FinishLinkedOwnedReader, LinkedRetainedViewPlan, PlanLinkedRetainedView, ReadLinkedOwnedReader } from "./linked_nullable_reader_c.ku"
+@@ -6,5 +6,5 @@
+ import { ReadLinkedProtectedTail, RequireLinkedMutableBinding } from "./call_contracts.ku"
+ import { CheckLinkedLocalFunctionName, BeginLinkedFinally } from "./linked_parameters_c.ku"
+-import { OpenLinkedForLoop, CloseLinkedForLoop, LinkedCountdownIndex, LinkedCountedInitial, ReadLinkedLocalThunk, FinishLinkedLocalThunk, LowerLinkedCopyRebind, LowerLinkedCharacterLocal } from "./linked_char_iter_c.ku"
++import { OpenLinkedForLoop, CloseLinkedForLoop, LinkedCountedInitial, ReadLinkedLocalThunk, FinishLinkedLocalThunk, LowerLinkedCopyRebind, LowerLinkedCharacterLocal } from "./linked_char_iter_c.ku"
+ import { BindLinkedCatch, CheckLinkedCountedBoundWrites, DropLinkedNullScope, MergeLinkedConditionalMembers, MergeLinkedGuardOwners } from "./linked_member_ownership.ku"
+ import { FinishCountedBody, EndCursorJump, StoreLinkedFinallyReturn, LowerLinkedOwnedDestructure,

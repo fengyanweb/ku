@@ -1,0 +1,136 @@
+// Before product specialization. Accept a checked, first-statement await
+// followed by fresh field bindings. No use of the partially moved aggregate
+// is silently converted into a clone.
+import { Op } from "./numeric.ku"
+import { Identifier } from "./common.ku"
+import { Lookup } from "./products_types.ku"
+import { PgParents, PgOuter, PgHandler, PgFunction, PgDefines, PgDefinition } from "./pg_tree.ku"
+import { ObjectLayout, ObjectPlain } from "./object_shape.ku"
+
+struct OuterShape {
+    node:int
+    task:int
+    parent:int
+    ordinal:int
+    record:int
+    request:int
+    handler:int
+    fields:[int]
+}
+
+fn expect(&ops:[Op],i:int,&kind:str,arity:int):null! {
+    if (ops[i].kind!=kind || !ObjectPlain(ops[i],arity)) fail "outer expected "+kind.clone()
+    return ok(null)
+}
+
+fn checkParent(&ops:[Op],&up:[int],parent:int,head:int,call:int):int! {
+    if (parent<0 || ops[parent].kind!="AsyncFunction" || ops[parent].body.len()<2 ||
+        ops[parent].args.len()!=2 || ops[parent].body[0]!=head || ops[parent].other.len()!=0)
+        fail "outer expected leading await in handler"
+    imported=false
+    for d in ops[ops.len()-1].args.clone() {
+        if (ops[d].kind=="Import") {
+            for n in ops[d].args.clone() {
+                if (ops[n].text=="HttpRequest" || ops[n].text=="HttpResponse") fail "outer shadowed HTTP type"
+                if (ops[n].text!="http") continue
+                direct=ops[d].text=="std.http" && ops[n].kind=="ImportNamespace"
+                grouped=ops[d].text=="std" && ops[n].kind=="ImportName"
+                if (imported || (!direct && !grouped)) fail "outer ambiguous HTTP import"
+                imported=true
+            }
+        } else if (ops[d].text=="HttpRequest" || ops[d].text=="HttpResponse") fail "outer shadowed HTTP type"
+    }
+    if (!imported) fail "outer missing HTTP import"
+    req=ops[parent].args[0]
+    result=ops[parent].args[1]
+    expect(ops,req,"Parameter",1)?
+    arg=ops[req].args[0]
+    expect(ops,arg,"TypeName",0)?
+    expect(ops,result,"TypeResult",1)?
+    ty=ops[result].args[0]
+    expect(ops,ty,"TypeName",0)?
+    if (ops[arg].text!="HttpRequest" || ops[req].value!=0 || ops[ty].text!="HttpResponse")
+        fail "outer expected checked HTTP signature"
+    clone=ops[call].args[1]
+    expect(ops,clone,"Call",1)?
+    method=ops[clone].args[0]
+    expect(ops,method,"Field",1)?
+    body=ops[method].args[0]
+    expect(ops,body,"Field",1)?
+    input=ops[body].args[0]
+    expect(ops,input,"Variable",0)?
+    if (ops[method].text!="clone" || ops[body].text!="body" || PgDefinition(ops,up,input)!=req)
+        fail "outer expected cloned request body"
+    return ok(req)
+}
+
+fn projections(&ops:[Op],&up:[int],parent:int,record:int,head:int):[int]! {
+    members=ops[record].args.clone()
+    body=ops[parent].body.clone()
+    if (body.len()<=members.len()) fail "outer missing projection"
+    selected:[int]=[]
+    for i in members.len() {
+        stmt=body[i+1]
+        expect(ops,stmt,"Assign",1)?
+        Identifier(ops[stmt].text)?
+        if (PgDefinition(ops,up,stmt)>=0 || ops[stmt].text==ops[head].text)
+            fail "outer projection must initialize a fresh binding"
+        access=ops[stmt].args[0]
+        expect(ops,access,"Field",1)?
+        base=ops[access].args[0]
+        expect(ops,base,"Variable",0)?
+        if (PgDefinition(ops,up,base)!=head) fail "outer projection owner"
+        target=-1
+        for j in members.len() {
+            if (ops[members[j]].text==ops[access].text) target=members[j]
+        }
+        if (target<0) fail "outer unknown member"
+        for j in selected.len() {
+            if (selected[j]==target) fail "outer duplicate projection"
+        }
+        selected=selected.push(target)
+    }
+    last=body[members.len()]
+    for i in parent {
+        if (i<=last || ops[i].text!=ops[head].text) continue
+        if ((PgDefines(ops[i]) || ops[i].kind=="Variable") && PgDefinition(ops,up,i)==head)
+            fail "outer record used after projection"
+    }
+    return ok(selected)
+}
+
+fn OuterLayout(&ops:[Op],node:int):OuterShape! {
+    up=PgParents(ops)?
+    if (node<0 || node>=ops.len()) fail "outer missing await"
+    expect(ops,node,"Await",1)?
+    force=PgOuter(up,node)
+    if (force<0) fail "outer missing checked unwrap"
+    expect(ops,force,"TryUnwrap",1)?
+    head=PgOuter(up,force)
+    if (head<0) fail "outer missing checked owner"
+    expect(ops,head,"Assign",1)?
+    Identifier(ops[head].text)?
+    if (PgDefinition(ops,up,head)>=0) fail "outer not a fresh aggregate"
+    call=ops[node].args[0]
+    expect(ops,call,"Call",2)?
+    name=ops[call].args[0]
+    expect(ops,name,"Variable",0)?
+    task=Lookup(ops,ops[name].text)
+    if (task<0 || task>=name || PgDefinition(ops,up,name)!=task ||
+        ops[task].kind!="AsyncFunction") fail "outer unresolved child"
+    s=ObjectLayout(ops,task)?
+    parent=PgFunction(ops,up,head)
+    request=checkParent(ops,up,parent,head,call)?
+    ordinal=0
+    for i in task {
+        if (ops[i].kind=="AsyncFunction") {
+            if (PgOuter(up,i)!=ops.len()-1) fail "outer ambiguous nested ordinal"
+            ordinal+=1
+        }
+    }
+    if (ordinal>=64) fail "outer child ordinal limit"
+    fields=projections(ops,up,parent,s.record,head)?
+    handler=PgHandler(ops,up,node)?
+    return ok(OuterShape{node:node,task:task,parent:parent,ordinal:ordinal,record:s.record,
+        request:request,handler:handler,fields:fields})
+}

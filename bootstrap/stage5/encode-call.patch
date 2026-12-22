@@ -1,0 +1,79 @@
+--- a/bootstrap/semantics/scalar_program_c.ku
++++ b/bootstrap/semantics/scalar_program_c.ku
+@@ -1,2 +1,3 @@
++import { LinkedJsonEncoder } from "./linked_json_values.ku"
+ import { FindLinkedLocalRead } from "./call_contracts.ku"
+ import { EmitLinkedArrayIndexGuard } from "./guarded_string_parts.ku"
+@@ -6,5 +7,5 @@
+ import { Node } from "../stage2/ast.ku"
+ import { DeclarationSpan, TopLevelName } from "./names.ku"
+-import { TypeNameBinding, ScalarReturnType, ProjectionBuiltinLinkFor, RetagTypeNameBinding, StandardJsonView, StandardJsonName } from "./type_names.ku"
++import { TypeNameBinding, ScalarReturnType, ProjectionBuiltinLinkFor, RetagTypeNameBinding } from "./type_names.ku"
+ import { LowerIntExpression, ScalarIntImport } from "./scalar_int_calls.ku"
+ import { EmitScalarIntString, ScalarIntClause, ScalarIntFunction, ScalarIntInstruction, ScalarIntParameter } from "./scalar_int_emit.ku"
+@@ -318,5 +319,5 @@
+ // has an explicit stable view; only the slice method has an implicit input.
+ // LowerLinkedArguments still checks live bindings and tracks each loan.
+-fn ResolveLinkedChecked(&project: LinkedNullProject, &state: LinkedNullState, &call: Node, &target: Node): LinkedNullFunction! {
++fn ResolveLinkedChecked(&project: LinkedNullProject, &state: LinkedNullState, &call: Node, &target: Node, scoped: bool): LinkedNullFunction! {
+     encoding = target.text == "encode" || target.text == "stringify"
+     if (target.kind == "Field" && target.edge_count == 1 && (target.text == "slice" || encoding)) {
+@@ -329,16 +330,5 @@
+         if (encoding && unshadowed && receiver.edge_count == 0 && receiver.text == "json" && call.edge_count == 2) {
+             argument = LinkedNullNode(project, 1, LinkedNullChild(project, 1, call, 1))
+-            source = LinkedNullBinding(state.slots, argument.text)
+-            if (source > 0 && StandardJsonView(project.supplied[0].named.names.declarations,
+-                project.binding.modules[0].imports, argument, state.slots[source - 1].value.ty)) {
+-                provider = 18
+-                if (state.slots[source - 1].value.ty.declaration_kind == "Builtin") { provider = 20 }
+-            } else if (argument.kind == "Call" && StandardJsonName(project.supplied[0].named.names.declarations,
+-                project.binding.modules[0].imports, "json")) {
+-                // A call may produce an owned temporary (including a field
+-                // clone). LowerLinkedArguments validates the actual str
+-                // view and keeps the result alive through the encoder.
+-                provider = 20
+-            }
++            provider = LinkedJsonEncoder(project, state, argument, scoped)?
+         }
+         implicit = unshadowed && receiver.text == "string" && call.edge_count == 4 &&
+--- a/bootstrap/semantics/linked_function_c.ku
++++ b/bootstrap/semantics/linked_function_c.ku
+@@ -287,5 +287,5 @@
+             }
+         }
+-        target = ResolveLinkedChecked(project, state, call, callee)?
++        target = ResolveLinkedChecked(project, state, call, callee, false)?
+         if (!SameLinkedType(target.result, result)) {
+             RejectLayout("linked_tail_result", "forwarded Result must match the entry's declared payload", DeclarationSpan(call))?
+--- a/bootstrap/semantics/linked_null_values_c.ku
++++ b/bootstrap/semantics/linked_null_values_c.ku
+@@ -107,5 +107,5 @@
+         return EmitLinkedClone(project, state, target, id, depth)
+     }
+-    if (LinkedReadMethod(project, state, call, target)) { return LowerLinkedNullRead(project, state, id, depth) }
++    if (LinkedReadMethod(project, state, call, target)) return LowerLinkedNullRead(project, state, id, depth)
+     if (target.kind == "Variable" && target.edge_count == 0) {
+         local = FindLinkedLocalRead(state.local_readers, target.text)
+@@ -216,5 +216,5 @@
+         return ok(LinkedCheckedCall { state: next, result: callee.result, text: result, id: id })
+     }
+-    callee = ResolveLinkedChecked(project, state, call, target)?
++    callee = ResolveLinkedChecked(project, state, call, target, true)?
+     if (owns_value && !LinkedNullHasResultValue(callee.result)) {
+         RejectLayout("linked_dependency_result", "expected a Result with a value payload", DeclarationSpan(unwrap))?
+--- a/bootstrap/semantics/type_names.ku
++++ b/bootstrap/semantics/type_names.ku
+@@ -448,13 +448,4 @@
+ }
+
+-// Only named [str] views and named str values use these providers.
+-// A StringView parameter is a borrowed Builtin str once bound in a slot.
+-// Owned arrays and other payloads keep their existing resolution.
+-fn StandardJsonView(&names: [TopLevelName], &imports: [ImportBinding], &argument: Node, &ty: TypeNameBinding): bool {
+-    return argument.kind == "Variable" && argument.edge_count == 0 && ty.name == "str"
+-        && (ty.declaration_kind == "Builtin" || ty.declaration_kind == "BuiltinArray")
+-        && StandardJsonName(names, imports, "json")
+-}
+-
+ fn StandardJsonName(&names: [TopLevelName], &imports: [ImportBinding], &name: str): bool {
+     if (name == "json" && ModuleBuiltinNameAvailable(names, imports, name)) { return true }

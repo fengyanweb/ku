@@ -1,0 +1,59 @@
+// Async effect lowering only. The caller emits PgServiceCode first, and the
+// Task adapter is responsible for dispatch fuel, cleanup and fixed storage.
+import { Op } from "./numeric.ku"
+import { PgParents } from "./pg_tree.ku"
+import { PgServiceFacts, PgFact } from "./pg_service.ku"
+import { PgParameter } from "./pg_arguments.ku"
+import { PgOperandFor } from "./pg_operands.ku"
+import { PgWaitCore, PgWaitCharge, PgWaitPoll, PgWaitResolve } from "./pg_wait_core.ku"
+
+fn armSite(&ops:[Op],&up:[int],&site:PgFact):str! {
+    array=ops[site.node].args[2]
+    if (ops[array].args.len()>96) fail "pg parameter helper arity limit"
+    params=""
+    args=""
+    guards=""
+    for n in ops[array].args.clone() {
+        mode=PgParameter(ops,up,n)?
+        item=PgOperandFor(ops,n,mode)?
+        if (item.argument=="") continue
+        actual=n
+        if (mode=="clone") actual=ops[ops[n].args[0]].args[0]
+        if (mode=="convert") actual=ops[n].args[1]
+        if (ops[actual].kind!="Variable") fail "pg wait expected a bound operand"
+        arg="p"+str(actual)
+        params+=", "+item.argument
+        args+=", "+arg.clone()
+        if (mode=="move" || mode=="clone") {
+            guards+="    if (!"+arg+") return KU_TASK_DRIVER_INVALID_ARGUMENT;\n"
+        }
+    }
+    id=str(site.node)
+    return ok("static inline uint32_t ku_stage_pg_arm_"+id.clone()
+        +"(KuStagePgWait *w,KuTaskAdapterHostV1 *h,KuTaskPgCapture c"+params+") {\n"
+        +guards+"    uint32_t r=ku_stage_pg_init(w,h,c,"+id.clone()+"u,"+str(site.procedure)
+        +"u,"+str(site.binding)+"u,"+str(site.handler)+");\n    if (r!=KU_TASK_DRIVER_OK) return r;\n    r=ku_stage_pg_prepare_"+id+"(h,&w->params"+args+");\n    w->phase=r==KU_TASK_DRIVER_OK?KU_STAGE_PG_ARMED:KU_STAGE_PG_FAILED;\n    return r;\n}\n")
+}
+
+fn PgWaitCode(&ops:[Op]):str! {
+    facts=PgServiceFacts(ops)?
+    up=PgParents(ops)?
+    arms=""
+    polls=""
+    results=""
+    for i in facts.len() {
+        if (!facts[i].suspended) continue
+        if ((facts[i].action!="query" && facts[i].action!="query.replace") ||
+            ops[facts[i].procedure].kind!="AsyncFunction") fail "pg invalid wait site"
+        n=str(facts[i].node)
+        arms+=armSite(ops,up,facts[i])?
+        polls+="    case "+n.clone()+"u: r=ku_stage_pg_query_"+n.clone()+"(h,c,w->params,&w->incoming); break;\n"
+        results+="        case "+n.clone()+"u: if (!ku_stage_pg_take_"+n
+            +"(slot,&w->incoming)) return KU_TASK_CONTROL_INVALID_STATE; break;\n"
+        if (arms.byte_len()+polls.byte_len()+results.byte_len()>2080000) fail "pg generated wait code limit"
+    }
+    if (arms=="") return ok("")
+    text=PgWaitCore()+PgWaitCharge()+arms+PgWaitPoll(polls)+PgWaitResolve(results)
+    if (text.byte_len()>2097152) fail "pg generated wait code limit"
+    return ok(text)
+}

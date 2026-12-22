@@ -1,0 +1,267 @@
+import { Op, Signature, Immutable, Operation, BinaryType, TextLiteral, LiteralValue, NumericTypeOf as typeOf, NumericAccepts as accepts, NumericSlot as slot, NumericHeader as header, NumericNullSubject as nullSubject, NumericReadType as readType, NumericTextTakes as textTakes, NumericScalarCall as scalarCall } from "./numeric.ku"
+import { NumericState, NumericStart, NumericOpen, NumericAlternate, NumericClose, NumericFinish, RequiredColumn } from "./numeric_regions.ku"
+
+// Declarations form an undo log. Leaving an arm discards its bindings,
+// not assignments to enclosing slots. Each declaration is restored once.
+struct Binding {
+    node: int
+    shadow: int
+    previous: int
+}
+
+struct Lowered {
+    code: str
+    called: [int]
+    types: [str]
+}
+
+fn lowerVariable(initial:NumericState,&ops:[Op],&funcs:[Signature],&takes:[int],
+                 start:int,i:int,existing:int,text:str):NumericState! {
+    s=initial
+    j=start+i
+    if (existing > 0) {
+        slotIndex=existing-1-start
+        s.ty = readType(s.types[slotIndex],s.facts[s.sites[slotIndex].track])?
+        if (s.types[existing-1-start].contains("str")) {
+            column = RequiredColumn(s.sites[slotIndex].moved,existing)?
+            if (s.facts[column] == 3) fail "use of moved value " + text
+            if (takes[i] == 1 && s.ty.contains("str")) {
+                if (ops[existing-1].kind == "Parameter" && ops[existing-1].value == 1) fail "cannot move a borrowed value"
+                if (s.sites[slotIndex].borrowedIn > j) fail "conflicting text uses in expression"
+                s.facts[column] = 3
+            }
+            if (takes[i] < 0) {
+                until = 0-takes[i]-1
+                if (until > s.sites[slotIndex].borrowedIn) s.sites[slotIndex].borrowedIn = until
+            }
+        }
+        s.output = slot(existing-1)
+    } else {
+        for f in funcs.len() {
+            if (funcs[f].name == text && text != "main") s.ref = f+1
+        }
+        if (s.ref == 0 && text == "println") s.ref = -1
+        if (s.ref == 0 && text == "str") s.ref = -2
+        if (s.ref == 0) fail "unknown numeric value " + text
+    }
+    return ok(s)
+}
+
+fn lowerSimple(initial:NumericState,&ops:[Op],&funcs:[Signature],&sig:Signature,start:int,i:int,
+               &kind:str,&text:str,&args:[int],statement:bool):NumericState! {
+    s=initial
+    j=start+i
+    if (kind == "String") {
+        s.ty = "str"
+        s.emittedText += text.byte_len()
+        if (s.emittedText > 65536) fail "static text limit exceeded"
+        s.code += TextLiteral(j,text)?
+        s.output = "ku_n_s(ku_const_"+str(j)+","+str(text.byte_len())+")"
+    } else if (kind == "Null" || kind == "Bool" || kind == "Int" || kind == "Float") {
+        scalar = LiteralValue(ops[j])?
+        s.ty = scalar.ty
+        s.output = scalar.output
+    } else if (kind == "Unary" && text == "!") {
+        if (s.types[args[0]-start] != "bool") fail "logical not requires bool"
+        s.ty = "bool"
+        s.output = "ku_n_b(!ku_n_truth(" + slot(args[0]) + "))"
+    } else if (kind == "Binary") {
+        if (s.types[i-1] != "bool") fail "logical right operand must be bool"
+        position = s.sites[i].branch
+        if (position > 0) {
+            // A lazy operand can consume an owner, but cannot
+            // unconditionally re-initialise it.
+            merged = s.branches[position-1].alternate.clone()
+            for k in merged.len() {
+                if (s.facts[k] == 3) merged[k] = 3
+            }
+            s.facts = merged
+        }
+        s.ty = "bool"
+        s.code += "        " + slot(j) + " = " + slot(j-1) + ";\n    }\n"
+    } else if (kind == "Unary") {
+        left = args[0]
+        a = s.types[left-start].clone()
+        if (a == "") fail "expected scalar value"
+        if (text != "-" || (a != "float" && a != "int")) fail "invalid negation"
+        s.ty = a
+        s.output = "ku_n_neg(" + slot(left) + ")"
+    } else if (kind == "Field") {
+        if (text != "clone" || args.len() != 1 || !s.types[args[0]-start].contains("str")) fail "expected text-bearing clone"
+        s.ref = -3
+    } else if (kind == "Call") {
+        at = s.refs[args[0]-start]
+        expression = scalarCall(at,ops,funcs,args,s.types,start)?
+        if (at > 0) s.called = s.called.push(at-1)
+        s.ty = expression.ty
+        s.output = expression.output
+        s.code += expression.code
+    } else if (kind == "Return" && args.len() == 0) {
+        if (!statement) fail "invalid return"
+        if (sig.name == "main") s.code += "    return 0;\n"
+        else {
+            if (!accepts(sig.result,"null")) fail "return type mismatch"
+            s.code += "    return ku_n_null();\n"
+        }
+        s.done = true
+    } else if (kind == "Return" || kind == "Print") {
+        if (!statement || args.len() != 1 || s.types[args[0]-start] == "") fail "expected scalar result"
+        if (kind == "Return") {
+            if (sig.name == "main" && s.types[args[0]-start] == "null") {
+                s.code += "    return 0;\n"
+            } else {
+                if (!accepts(sig.result,s.types[args[0]-start])) fail "return type mismatch"
+                s.code += "    return " + slot(args[0]) + ";\n"
+            }
+            s.done = true
+        } else {
+            s.code += "    ku_n_print(" + slot(args[0]) + ",false);\n"
+        }
+    } else if (kind == "ExprStmt") {
+        if (!statement || args.len() != 1 || ops[args[0]].kind != "Call") fail "expected call statement"
+    } else if (kind != "TypeName" && kind != "TypeUnion") fail "unsupported scalar operation"
+    return ok(s)
+}
+
+fn lowerBinary(initial:NumericState,&ops:[Op],start:int,j:int,left:int,right:int,
+               originalLeft:str,originalRight:str,subject:int,&text:str,linked:bool):NumericState! {
+    s=initial
+    a=originalLeft
+    b=originalRight
+    if (subject > 0 && s.types[subject-1-start].ends_with("|null")) {
+        s.tested = RequiredColumn(s.sites[subject-1-start].track,subject)?
+        if (ops[left].kind == "Variable") a = s.types[subject-1-start].clone()
+        else b = s.types[subject-1-start].clone()
+    }
+    if (text == "+" && ops[left].kind == "String" && ops[right].kind == "String") {
+        literal = ops[left].text.clone()+ops[right].text.clone()
+        s.emittedText += literal.byte_len()
+        if (s.emittedText > 65536) fail "static text limit exceeded"
+        s.code += TextLiteral(j,literal)?
+        s.ty = "str"
+        s.output = "ku_n_s(ku_const_"+str(j)+","+str(literal.byte_len())+")"
+    } else if (linked && text == "+" && a == "str" && b == "str") {
+        s.ty = "str"
+    } else {
+        s.ty = BinaryType(text,a,b)?
+        s.output = "ku_n_" + Operation(text)? + "(" + slot(left) + "," + slot(right) + ")"
+    }
+    return ok(s)
+}
+
+fn lowerUpdate(initial:NumericState,&ops:[Op],start:int,existing:int,&args:[int],&text:str,linked:bool):NumericState! {
+    s=initial
+    if (existing == 0 || Immutable(ops[existing-1])) fail "invalid update"
+    dest = s.types[existing-1-start].clone()
+    right = s.types[args[1]-start].clone()
+    if (linked && dest == "str" && right == "str" && text == "+") {
+        if (ops[args[1]].kind == "Variable" && ops[args[1]].text == ops[args[0]].text) fail "conflicting text uses in append"
+    } else {
+        if (right == "") fail "incompatible numeric update"
+        computed = BinaryType(text,s.types[args[0]-start],right)?
+        if (!accepts(dest,computed)) fail "incompatible numeric update"
+        if (dest.ends_with("|null")) s.facts[RequiredColumn(s.sites[existing-1-start].track,existing)?] = 0
+        s.code += "    " + slot(existing-1) + " = ku_n_" + Operation(text)? + "(" + slot(args[0]) + "," + slot(args[1]) + ");\n"
+    }
+    return ok(s)
+}
+
+fn NumericLower(&ops:[Op], &funcs:[Signature], index:int, start:int, linked:bool): Lowered! {
+    sig = funcs[index].clone()
+    code = header(sig) + " {\n"
+    if (sig.name == "main") {
+        code += "    const unsigned depth = 1; (void)depth;\n"
+    } else {
+        code += "    if (depth > 512) ku_n_fail(\"maximum call depth exceeded: 512\");\n"
+    }
+    takes = textTakes(ops,funcs,start,sig.node)?
+    s=NumericStart(ops,start,sig.node,code)?
+    names={}
+    bindings:[Binding]=[]
+    tip=0
+    for i in sig.node - start {
+        j = start + i
+        s=NumericOpen(s,ops,start,i)?
+        second=s.sites[i].alternate
+        if (second != 0 || ops[j].kind == "If") {
+            while (tip > 0 && bindings[tip-1].node >= s.scope) {
+                name = ops[bindings[tip-1].node].text.clone()
+                shadow = bindings[tip-1].shadow
+                names[name] = shadow
+                tip = bindings[tip-1].previous
+            }
+        }
+        if (second!=0) s=NumericAlternate(s,start,second)
+        node = ops[j].clone()
+        kind = node.kind
+        text = node.text
+        args = node.args
+        statement=s.sites[i].statement
+        if (kind=="If") {
+            s=NumericClose(s,start,i,node.other.len()>0)?
+        } else if (kind == "Parameter") {
+            if (names.get_or(text,0) != 0) fail "duplicate parameter"
+            after = j+1
+            names[text] = after
+            s.ty = typeOf(ops,args[0])?
+            s.code += "    (void)" + slot(j) + ";\n"
+        } else if (kind == "Variable") {
+            existing = names.get_or(text,0).as_int()?
+            s=lowerVariable(s,ops,funcs,takes,start,i,existing,text)?
+        } else if (kind=="Binary" && node.body.len()!=1) {
+            left = args[0]
+            a = s.types[left-start].clone()
+            if (a == "") fail "expected scalar value"
+            right = args[1]
+            b = s.types[right-start].clone()
+            if (b == "") fail "expected right operand"
+            candidate = nullSubject(ops,j)?
+            subject = 0
+            if (candidate>0) {
+                subjectName=ops[candidate-1].text.clone()
+                subject=names.get_or(subjectName,0).as_int()?
+            }
+            s=lowerBinary(s,ops,start,j,left,right,a,b,subject,text,linked)?
+        } else if (kind == "CompoundAssign") {
+            if (!statement || args.len() != 2 || ops[args[0]].kind != "Variable") fail "expected scalar place"
+            destName=ops[args[0]].text.clone()
+            existing=names.get_or(destName,0).as_int()?
+            s=lowerUpdate(s,ops,start,existing,args,text,linked)?
+        } else if (kind == "VarDecl" || kind == "Assign") {
+            if (!statement || args.len() == 0) fail "invalid assignment"
+            value = args[args.len()-1]
+            actual = s.types[value-start].clone()
+            if (actual == "") fail "expected scalar initializer"
+            existing = names.get_or(text,0).as_int()?
+            if (existing != 0 && kind != "VarDecl") {
+                if (Immutable(ops[existing-1])) fail "invalid reassignment"
+                if (s.types[existing-1-start].contains("str")) s.facts[RequiredColumn(s.sites[existing-1-start].moved,existing)?] = 0
+                if (!accepts(s.types[existing-1-start],actual)) fail "incompatible assignment"
+                if (s.types[existing-1-start].ends_with("|null")) s.facts[RequiredColumn(s.sites[existing-1-start].track,existing)?] = 0
+                s.code += "    " + slot(existing-1) + " = " + slot(value) + ";\n"
+            } else {
+                if (existing > s.scope) fail "duplicate local binding " + text
+                if (s.scope != start) {
+                    bindings = bindings.push(Binding {node:j, shadow:existing, previous:tip})
+                    tip = bindings.len()
+                }
+                s.ty = actual
+                if (kind == "VarDecl") {
+                    s.ty = typeOf(ops,args[0])?
+                    if (!accepts(s.ty,s.types[value-start])) fail "initializer type mismatch"
+                }
+                after = j+1
+                names[text] = after
+                s.output = slot(value)
+            }
+        } else {
+            s=lowerSimple(s,ops,funcs,sig,start,i,kind,text,args,statement)?
+        }
+        s=NumericFinish(s,kind,start,i)
+    }
+    if (s.scope != start || tip != 0) fail "unbalanced numeric regions"
+    if (sig.name == "main") s.code += "    return 0;\n"
+    else if (!s.done && sig.implicit) s.code += "    return ku_n_null();\n"
+    else if (!s.done) fail "missing return"
+    return ok(Lowered {code:s.code+"}\n", called:s.called, types:s.types})
+}

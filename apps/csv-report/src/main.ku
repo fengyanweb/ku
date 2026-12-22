@@ -1,0 +1,38 @@
+import { fs, cli } from "std"
+import { Report } from "report"
+
+fn absolute(&cwd: str, path: str): str! {
+    if (path == "") fail "empty path"
+    if (path.starts_with("/")) return ok(path)
+    if (!cwd.starts_with("/")) {
+        if (path.starts_with("\\") || path.contains(":\\") || path.contains(":/")) return ok(path)
+        if (path.contains(":")) fail "expected full drive path"
+    }
+    return ok(cwd + "/" + path)
+}
+
+fn main(): null! {
+    args = cli.args()?
+    if (args.len() == 0 || args[0] == "--help") {
+        println("csv-report INPUT [--where COLUMN TEXT] [--min COLUMN N] [--max COLUMN N]")
+        println("  [--select COLUMN ... | --value COLUMN [--group COLUMN]]")
+        println("  [--sort COLUMN [--desc]] [--format csv|json] [-o NEW_FILE]")
+        println("Repeat --select to project columns. --sort uses numeric values, blanks last.")
+        println("Use --value for population statistics. Empty observations count as missing.")
+        return ok(null)
+    }
+    cwd = fs.cwd()?
+    source = absolute(cwd, args[0].clone())?
+    if (!fs.is_file(source)) fail source + ": expected a regular file"
+    input = fs.read(source)?
+    // Strip one UTF-8 signature at the file boundary only. U+FEFF within
+    // quoted fields or later records is ordinary data and must survive.
+    if (input.starts_with("﻿")) input = input.slice(1, input.len())?
+    output = Report(input, args)?
+    if (output.path == "") {
+        print(output.text)
+    } else {
+        fs.write_new(absolute(cwd, output.path.clone())?, output.text)?
+    }
+    return ok(null)
+}

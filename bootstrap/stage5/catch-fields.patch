@@ -1,0 +1,61 @@
+--- a/bootstrap/semantics/link_plan_c.ku
++++ b/bootstrap/semantics/link_plan_c.ku
+@@ -410,8 +410,6 @@
+ fn LinkedNullBinding(&slots: [LinkedNullSlot], &name: str): int {
+     if (name == "") { return 0 }
+-    index = 0
+-    while (index < slots.len()) {
++    for index in slots.len() {
+         if (slots[index].binding == name) { return index + 1 }
+-        index = index + 1
+     }
+     return 0
+@@ -419,14 +417,18 @@
+
+ fn LinkedLocalAppendIndex(&state: LinkedNullState, &name: str): int {
+-    index = 0
+-    while (index < state.local_appends.len()) {
++    for index in state.local_appends.len() {
+         if (state.local_appends[index].binding == name) { return index + 1 }
+-        index = index + 1
+     }
+     return 0
+ }
+
+-fn LinkedErrorField(receiver: LinkedNullExpression, member: str, at: Span): LinkedNullExpression {
++fn LinkedErrorField(receiver: LinkedNullExpression, member: str, at: Span): LinkedNullExpression! {
+     field = receiver
++    // A caught error owns three disjoint strings. Keep the owner live
++    // and let the normal member handoff clear only the selected field.
++    if (ContainsType(field.state.slots[field.value.slot - 1].moved_members, member)) {
++        RejectLayout("linked_error_member_moved", "caught Error field already moved", at.clone())?
++    }
++    field.value.member_path = member.clone()
+     field.value.ty.name = "str"
+     field.value.ty.declaration_kind = "Builtin"
+@@ -434,5 +436,5 @@
+     field.value.text = member
+     field.value.borrowed = true
+-    return field
++    return ok(field)
+ }
+
+@@ -477,8 +479,6 @@
+ fn LinkedSlotOwnershipMatches(&before: LinkedNullSlot, &after: LinkedNullSlot): bool {
+     if (before.live != after.live || before.moved_members.len() != after.moved_members.len()) { return false }
+-    index = 0
+-    while (index < before.moved_members.len()) {
++    for index in before.moved_members.len() {
+         if (!ContainsType(after.moved_members, before.moved_members[index])) { return false }
+-        index = index + 1
+     }
+     return true
+--- a/bootstrap/semantics/linked_null_read_c.ku
++++ b/bootstrap/semantics/linked_null_read_c.ku
+@@ -242,5 +242,5 @@
+         at = DeclarationSpan(node)
+         member = ReadLinkedErrorMember(receiver.value.text, node.text, receiver.state.moved_error_fields, at.clone())?
+-        return ok(LinkedErrorField(receiver, member, at))
++        return LinkedErrorField(receiver, member, at)
+     }
+     if (ty.declaration_kind != "Struct") {

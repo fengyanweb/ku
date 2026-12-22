@@ -1,0 +1,50 @@
+// One terminal transition with a single, constant header update. Do not
+// silently absorb extra effects or combine multiple charging boundaries.
+import { bytes } from "std"
+import { Op } from "./numeric.ku"
+import { PgParents } from "./pg_tree.ku"
+import { PgServiceFacts } from "./pg_service.ku"
+import { PgEndLayout } from "./end_shape.ku"
+import { PgEndShared, PgEndEmit } from "./end_emit.ku"
+
+fn endToken(c:int):bool {
+    if ((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122)) return true
+    if (c==33 || c==35 || c==36 || c==37 || c==38 || c==39 || c==42 || c==43) return true
+    return c==45 || c==46 || c==94 || c==95 || c==96 || c==124 || c==126
+}
+
+fn endLiteral(&text:str,key:bool):null! {
+    if (text.byte_len()>65536 || (key && text=="")) fail "end header literal bounds"
+    b=bytes.from_str(text.clone())?
+    for k in b.len() {
+        c=b.get(k)?
+        if (key && !endToken(c)) fail "end header name is not a token"
+        if (!key && ((c<32 && c!=9) || c==127)) fail "end header value contains controls"
+    }
+    return ok(null)
+}
+
+// Compose after PgBlockCode and PgResponseCode on the same unmodified IR.
+fn PgEndCode(&ops:[Op]):str! {
+    up=PgParents(ops)?
+    facts=PgServiceFacts(ops)?
+    code=""
+    for proc in ops.len() {
+        if (ops[proc].kind!="AsyncFunction") continue
+        handler=-1
+        for k in facts.len() {
+            if (!facts[k].suspended || facts[k].procedure!=proc) continue
+            if (facts[k].handler<0 || (handler>=0 && handler!=facts[k].handler))
+                fail "end query crosses protected region"
+            handler=facts[k].handler
+        }
+        if (handler<0) continue
+        shape=PgEndLayout(ops,up,proc,handler)?
+        endLiteral(ops[shape.key].text,true)?
+        endLiteral(ops[shape.value].text,false)?
+        if (code=="") code=PgEndShared()
+        code+=PgEndEmit(ops,proc,shape)?
+        if (code.byte_len()>1048576) fail "end program limit"
+    }
+    return ok(code)
+}

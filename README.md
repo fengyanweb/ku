@@ -2,19 +2,20 @@
 
 [English](README.en.md) · [官网](https://ku-lang.com/) · [中文文档](https://ku-lang.com/zh-cn/docs/getting-started/) · [安装与下载](https://ku-lang.com/zh-cn/docs/install/)
 
-Ku 是一门可以编写命令行工具、异步 HTTP 服务和 PostgreSQL 应用的编程语言，支持原生 C 编译。当前正式发行版本为 **0.0.20**，采用 [Apache-2.0](LICENSE) 许可证，第三方归属见 [NOTICE](NOTICE)。
+Ku 是一门可以编写命令行工具、异步 HTTP 服务和 PostgreSQL 应用的编程语言，支持原生 C 编译。当前正式发行版本为 **0.0.22**，采用 [Apache-2.0](LICENSE) 许可证，第三方归属见 [NOTICE](NOTICE)。
 
-本版整理已采用的 HTTP／Task／JSON 和 PostgreSQL 修复，更新 CLI、匹配 SDK 及 VS Code 扩展。具体变化见 [0.0.20 发布说明](docs/v0.0.20.md)，平台与运行限制见 [已知问题](docs/v0.0.20-known-issues.md)。
+Ku 0.0.22 新增项目测试与格式化命令，补齐更多异步程序的原生构建支持，并在 macOS 上复用校验通过的构建产物。[发布说明](docs/v0.0.22.md) · [安装和兼容性](scripts/distribution/INSTALL.md)
 
 ## 安装和运行
 
-从 [v0.0.20 Release](https://github.com/fengyanweb/ku/releases/tag/v0.0.20) 下载匹配操作系统和架构的安装包，按 `SHA256SUMS` 校验后解压，将其目录加入 `PATH`。保留包内 CLI、SDK、依赖和元数据的相对位置。
+从 [v0.0.22 Release](https://github.com/fengyanweb/ku/releases/tag/v0.0.22) 下载匹配操作系统和架构的安装包，按 `SHA256SUMS` 校验后解压，将其目录加入 `PATH`。保留包内 CLI、SDK、依赖和元数据的相对位置。
 
 ```sh
 ku -v
 ku create HelloWorld
 cd HelloWorld
 ku check
+ku fmt --check
 ku run
 ```
 
@@ -24,7 +25,7 @@ fn main() {
 }
 ```
 
-`ku run` 和 `ku check` 不要求安装 Rust。当前源码的 `ku build` 默认使用原生 C，需要目标 C 编译器及程序使用的原生库；已发布的 0.0.20 安装包仍默认使用 Runner。跨版本可显式选择后端：
+`ku run` 和 `ku check` 不需要 Rust。默认原生构建需要目标 C 编译器及程序使用的原生库。可显式选择后端。
 
 ```sh
 ku build --backend c --release hello.ku -o hello
@@ -48,6 +49,8 @@ Runner 需要与 SDK 完整编译器身份匹配的 Rust **1.99.1** 及系统链
 | 新建项目 | `ku create HelloWorld` |
 | 解释执行 | `ku run hello.ku` |
 | 静态检查 | `ku check hello.ku` |
+| 项目测试 | `ku test` |
+| 检查格式 | `ku fmt --check` |
 | JSON 诊断 | `ku check --json hello.ku` |
 | Runner 构建 | `ku build --backend runner --release hello.ku -o hello` |
 | 原生 C 构建 | `ku build --backend c --release hello.ku -o hello` |
@@ -62,11 +65,11 @@ Runner 需要与 SDK 完整编译器身份匹配的 Rust **1.99.1** 及系统链
 - [Task 和后端覆盖](docs/concurrency.md) · [Native C 能力与平台](docs/native-capabilities.md) · [CLI／SDK](docs/cli-runtime-bundle.md)。
 - [网络与数据库协议](docs/protocol-foundation.md)：连接选项、TLS 和已验证的平台支持。
 - VS Code 提供语法高亮、补全、格式化和 CLI 诊断。CLI 需另行安装。[扩展说明](editors/vscode-ku/README.zh-CN.md) · [Marketplace](https://marketplace.visualstudio.com/items?itemName=ku-lang.ku-language)
-- [本版发布说明](docs/v0.0.20.md) · [已知问题和平台要求](docs/v0.0.20-known-issues.md)。
+- [本版发布说明](docs/v0.0.22.md) · [安装和兼容性](scripts/distribution/INSTALL.md)
 
 ## 历史版本
 
-[0.0.19](docs/v0.0.19.md)、[0.0.18](docs/v0.0.18.md)、[0.0.17](docs/v0.0.17.md) 及更早版本保留原版本说明。历史性能数据仅适用于其记录的源码、负载、平台和资源条件。
+[0.0.21](docs/v0.0.21.md)、[0.0.20](docs/v0.0.20.md)、[0.0.19](docs/v0.0.19.md)、[0.0.18](docs/v0.0.18.md)、[0.0.17](docs/v0.0.17.md) 及更早版本保留原版本说明。历史性能数据仅适用于其记录的源码、负载、平台和资源条件。
 
 ## 反馈
 

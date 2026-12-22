@@ -1,0 +1,80 @@
+// This emitter binds calls to existing checked PG providers, keeping their
+// original query semantics and lexical result ownership. Never use Task
+// readers in a synchronous handler. Compiler-side facts are not runtime data.
+import { Op } from "./numeric.ku"
+import { PgFact } from "./pg_service.ku"
+import { PgDefinition } from "./pg_tree.ku"
+import { PgBytes, PgStatic } from "./pg_operands.ku"
+import { SyncAtom, SyncMethod, SyncUnwrap, SyncProtected } from "./sync_shape.ku"
+import { SyncObject } from "./sync_values.ku"
+
+fn syncChecked(&facts:[PgFact],owner:int,node:int,slot:int,handler:int,&op:str):null! {
+    for i in facts.len() {
+        if (facts[i].procedure==owner && facts[i].node==node && facts[i].binding==slot &&
+            facts[i].handler==handler && facts[i].action==op && !facts[i].suspended)
+            return ok(null)
+    }
+    fail "pg sync unbound effect"
+}
+
+fn syncRead(&ops:[Op],&up:[int],item:int):int! {
+    if (ops[item].text=="" || PgDefinition(ops,up,item)>=0) fail "pg sync expected fresh result"
+    call=SyncUnwrap(ops,item,ops[item].text)?
+    if (ops[call].args.len()!=3 || !SyncAtom(ops[ops[call].args[1]],"Int",0) ||
+        !SyncAtom(ops[ops[call].args[2]],"Int",0)) fail "pg sync expected constant indices"
+    return ok(call)
+}
+
+fn SyncQueryBody(&ops:[Op],&up:[int],&facts:[PgFact],owner:int,arg:int):str! {
+    recovery=SyncProtected(ops,owner)?
+    seed=ops[owner].body[0]
+    initial=ops[seed].args[0]
+    if (PgDefinition(ops,up,seed)>=0 || !SyncAtom(ops[arg],"Variable",0) || ops[arg].text!=ops[seed].text)
+        fail "pg sync invalid response binding"
+    region=ops[owner].body[1]
+    handler=ops[region].other[0]
+    block=ops[region].body[0]
+    n=ops[block].body.len()
+    if (n<2) fail "pg sync expected query and output"
+    slot=ops[block].body[0]
+    if (ops[slot].text=="" || PgDefinition(ops,up,slot)>=0) fail "pg sync expected query result"
+    query=SyncUnwrap(ops,slot,ops[slot].text)?
+    syncChecked(facts,owner,query,slot,handler,"query")?
+    if (ops[query].args.len()!=3 || !SyncAtom(ops[ops[query].args[2]],"Array",0))
+        fail "pg sync unexpected parameter source"
+    reads:[int]=[]
+    locals=""
+    cleanup=""
+    steps=""
+    for i in n-2 {
+        item=ops[block].body[1+i]
+        call=syncRead(ops,up,item)?
+        syncChecked(facts,owner,call,slot,handler,"value")?
+        reads=reads.push(item)
+        variable="v"+str(item)
+        locals+="KuString "+variable.clone()+"={0};\n"
+        cleanup="ku_string_drop(&"+variable.clone()+");\n"+cleanup
+        steps+="{ KuResult_str read=ku_stage_pg_read_"+str(call)+"(row);\nif (!read.ok) { ku_result_drop_str(&read); goto recover; }\n"
+        steps+=variable+"=ku_result_take_str(&read); ku_result_drop_str(&read); }\n"
+    }
+    last=ops[block].body[n-1]
+    publish=SyncUnwrap(ops,last,ops[seed].text)?
+    method=SyncMethod(ops,publish,"json")?
+    if (method!="stringify" || ops[publish].args.len()!=2) fail "pg sync expected JSON stringify"
+    obj=ops[publish].args[1]
+    if (ops[obj].kind!="ObjectLiteral") fail "pg sync expected JSON object"
+    value=SyncObject(ops,up,reads,obj,0)?
+    count=str(value.slots)
+    id=str(query)
+    text=PgBytes(initial,ops[initial].text)?
+    text+=PgBytes(recovery,ops[recovery].text)?
+    text+="KuString body="+PgStatic(initial)+";\nbool no_memory=false;\nKuPgResult *row=NULL;\n"
+    text+=locals+"KuValue values["+count.clone()+"];\nfor(size_t i=0;i<"+count.clone()+";++i) values[i]=ku_v_null();\n"
+    text+="{ KuArray_str args=ku_stage_pg_prepare_"+id.clone()+"();\nKuResult_pg_result incoming=ku_stage_pg_query_"+id.clone()+"(client,args);\nku_array_drop_str(&args);\n"
+    text+="bool ready=ku_stage_pg_take_"+id+"(&row,&incoming);\nku_result_drop_pg_result(&incoming);\nif(!ready) goto recover; }\n"
+    text+=steps+value.code
+    text+="{ KuResult_str encoded=ku_json_stringify(values[0]);\nif (!encoded.ok) { ku_result_drop_str(&encoded); goto recover; }\nku_string_drop(&body);\nbody=ku_result_take_str(&encoded);\nku_result_drop_str(&encoded); }\ngoto finished;\nunavailable:\nno_memory=true;\ngoto finished;\nrecover:\nku_string_drop(&body);\nbody="+PgStatic(recovery)+";\nfinished:\n"
+    text+="for (size_t i="+count+";i>0;--i) ku_value_drop(&values[i-1]);\n"
+    text+=cleanup+"ku_drop_pg_result(&row);\nif(no_memory) { ku_string_drop(&body); ku_object_hard_fail_oom(); }\n"
+    return ok(text)
+}

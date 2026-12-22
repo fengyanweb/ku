@@ -1,0 +1,378 @@
+--- a/bootstrap/semantics/scalar_int_calls.ku
++++ b/bootstrap/semantics/scalar_int_calls.ku
+@@ -1,4 +1,4 @@
+-import { FirstSubtreeNode, Node } from "../stage2/ast.ku"
++import { Arena, FirstSubtreeNode, Node } from "../stage2/ast.ku"
+ import { DeclarationSpan, TopLevelName } from "./names.ku"
+ import { TypeNameBinding, ScalarType as scalarType, ScalarReturnType as scalarReturnType } from "./type_names.ku"
+ import { ScalarIntInstruction, ScalarIntParameter } from "./scalar_int_emit.ku"
+@@ -310,3 +310,78 @@
+     }
+     return !counted || skips
+ }
++
++// For two half-open ranges select the first only if the second is
++// exhausted or the first is live and the tie-breaker chooses it.
++// Both-live choices are unconstrained. In either single-live case
++// only the live range can advance. Other writes to the four variables
++// would invalidate this proof, even when hidden inside an inner arm.
++fn pairGuard(&nodes: [Node], &edges: [int], &test: Node, &left: Node, &right: Node): bool {
++    if (!boundBinary(test, "||")) { return false }
++    empty = boundChild(nodes, edges, test, 0)
++    tie = boundChild(nodes, edges, test, 1)
++    if (!boundBinary(empty, ">=") || !boundBinary(tie, "&&")) { return false }
++    live = boundChild(nodes, edges, tie, 0)
++    if (!boundBinary(live, "<")) { return false }
++    i = 0
++    two = 2
++    while (i < two) {
++        a = boundChild(nodes, edges, left, i)
++        b = boundChild(nodes, edges, right, i)
++        exhausted = boundChild(nodes, edges, empty, i)
++        remaining = boundChild(nodes, edges, live, i)
++        if (!boundVariable(exhausted, b.text) || !boundVariable(remaining, a.text)) { return false }
++        i = i + 1
++    }
++    return true
++}
++
++fn CompoundRange(&arena: Arena, &loop: Node, &guard: Node, indirect: int): bool {
++    if (boundBinary(guard, "&&")) { return true }
++    // Mutable captures can write the induction variables indirectly.
++    if (indirect != 0 || !boundBinary(guard, "||")) { return false }
++    first = boundChild(arena.nodes, arena.edges, guard, 0)
++    second = boundChild(arena.nodes, arena.edges, guard, 1)
++    if (!boundBinary(first, "<") || !boundBinary(second, "<")) { return false }
++    a = boundChild(arena.nodes, arena.edges, first, 0)
++    b = boundChild(arena.nodes, arena.edges, second, 0)
++    x = boundChild(arena.nodes, arena.edges, first, 1)
++    y = boundChild(arena.nodes, arena.edges, second, 1)
++    if (a.kind != "Variable" || b.kind != "Variable" || x.kind != "Variable" || y.kind != "Variable" ||
++        a.text == b.text || a.text == x.text || a.text == y.text || b.text == x.text || b.text == y.text) {
++        return false
++    }
++    i = 0
++    count = loop.edge_count - 1
++    found = 0
++    change_a = 0
++    change_b = 0
++    while (i < count) {
++        branch = boundChild(arena.nodes, arena.edges, loop, i + 1)
++        if (branch.kind == "If" && branch.int_value > 0 && branch.int_value + 1 < branch.edge_count) {
++            test = boundChild(arena.nodes, arena.edges, branch, 0)
++            if (pairGuard(arena.nodes, arena.edges, test, first, second)) {
++                change_a = arena.edges[branch.first_edge + branch.int_value]
++                change_b = arena.edges[branch.first_edge + branch.edge_count - 1]
++                if (!narrowingArm(arena.nodes, arena.edges, arena.nodes[change_a - 1], a.text, "", "") ||
++                    !narrowingArm(arena.nodes, arena.edges, arena.nodes[change_b - 1], b.text, "", "")) {
++                    return false
++                }
++                found = found + 1
++            }
++        }
++        i = i + 1
++    }
++    if (found != 1) { return false }
++    start = arena.edges[loop.first_edge]
++    limit = arena.edges[loop.first_edge + count]
++    pos = start
++    while (pos < limit) {
++        n = arena.nodes[pos].clone()
++        if (n.kind == "Continue") { return false }
++        if (pos + 1 != change_a && pos + 1 != change_b && n.kind != "Variable" &&
++            (n.text == a.text || n.text == b.text || n.text == x.text || n.text == y.text)) { return false }
++        pos = pos + 1
++    }
++    return true
++}
+--- a/bootstrap/semantics/scalar_int_c.ku
++++ b/bootstrap/semantics/scalar_int_c.ku
+@@ -1,4 +1,5 @@
+-import { Node } from "../stage2/ast.ku"
++import { RejectLayout } from "./struct_layouts.ku"
++import { Arena, Node } from "../stage2/ast.ku"
+ import { Span } from "../stage2/span.ku"
+ import { DeclarationSpan, NamedModule, TopLevelName } from "./names.ku"
+ import { SuppliedModule } from "./imports.ku"
+@@ -326,3 +327,84 @@
+     rejectScalarInt("unknown_int_function", "undefined function '" + function_name.clone() + "'", start)?
+     return ok(ScalarIntC { symbol: "", source: "" })
+ }
++
++// Return the proven positive stride only for a geometric induction. Its
++// body may read that fact because CheckLinkedCountedBoundWrites rejects
++// rebinding the cursor before the back edge. Overflow exits via cleanup.
++fn RangeChild(&arena: Arena, &node: Node, index: int): Node {
++    return arena.nodes[arena.edges[node.first_edge + index] - 1].clone()
++}
++
++fn rangeVariable(&node: Node, &name: str): bool {
++    return node.kind == "Variable" && node.edge_count == 0 && node.text == name
++}
++
++// Each pair t = x + stride; if (t > bound) t = bound replaces a
++// strictly increasing value by its minimum with the upper bound.
++// A chain starting at x < bound must still end strictly above x.
++fn clippedStride(&arena: Arena, &loop: Node, &cursor: str, &bound: str, &stride: str, &rhs: Node): bool {
++    if (stride == "" || stride == cursor || stride == bound || rhs.kind != "Variable") { return false }
++    previous = cursor.clone()
++    first = 0
++    limit = loop.edge_count - 3
++    while (first < limit) {
++        assign = RangeChild(arena, loop, first + 1)
++        if (assign.kind != "Assign" || assign.edge_count != 1 || assign.text == cursor ||
++            assign.text == bound || assign.text == stride || assign.text == previous) { return false }
++        add = RangeChild(arena, assign, 0)
++        if (add.kind != "Binary" || add.text != "+" || add.edge_count != 2) { return false }
++        base_value = RangeChild(arena, add, 0)
++        increment = RangeChild(arena, add, 1)
++        if (!rangeVariable(base_value, previous) || !rangeVariable(increment, stride)) { return false }
++        cap = RangeChild(arena, loop, first + 2)
++        if (cap.kind != "If" || cap.int_value != 1 || cap.edge_count != 2) { return false }
++        test = RangeChild(arena, cap, 0)
++        write = RangeChild(arena, cap, 1)
++        if (test.kind != "Binary" || test.text != ">" || test.edge_count != 2 ||
++            write.kind != "Assign" || write.text != assign.text || write.edge_count != 1) { return false }
++        test_name = RangeChild(arena, test, 0)
++        test_bound = RangeChild(arena, test, 1)
++        cap_value = RangeChild(arena, write, 0)
++        if (!rangeVariable(test_name, assign.text) || !rangeVariable(test_bound, bound) ||
++            !rangeVariable(cap_value, bound)) { return false }
++        if (assign.text == rhs.text) {
++            base = arena.edges[loop.first_edge + first + 2]
++            end = arena.edges[loop.first_edge + loop.edge_count - 1] - 1
++            scan = base
++            while (scan < end) {
++                item = arena.nodes[scan].clone()
++                if (item.text == rhs.text && item.kind != "Variable") { return false }
++                scan = scan + 1
++            }
++            return true
++        }
++        previous = assign.text.clone()
++        first = first + 2
++    }
++    return false
++}
++
++fn RangeStride(&arena: Arena, &loop: Node, &left: Node, &bound: Node, &initial: Node,
++               &step: Node, &positive: str, named: bool, valid: bool, direct: bool): str! {
++    rhs = RangeChild(arena, step, 0)
++    if (direct && named && rhs.kind == "Binary" && rhs.edge_count == 2 && rhs.text == "*") {
++        start = RangeChild(arena, initial, 0)
++        factor = RangeChild(arena, rhs, 1)
++        operand = RangeChild(arena, rhs, 0)
++        if (start.kind == "Int" && start.int_value > 0 && factor.kind == "Int" && factor.int_value > 1 &&
++            rangeVariable(operand, left.text)) { return ok(left.text.clone()) }
++    }
++    if (direct && named && valid && clippedStride(arena, loop, left.text, bound.text, positive, rhs)) {
++        return ok("")
++    }
++    if (!valid || rhs.kind != "Binary" || rhs.edge_count != 2 || rhs.text != "+") {
++        RejectLayout("unsupported_linked_loop", "counted while requires a stable start and a proven increasing step", DeclarationSpan(loop))?
++    }
++    cursor = RangeChild(arena, rhs, 0)
++    amount = RangeChild(arena, rhs, 1)
++    if (!rangeVariable(cursor, left.text) ||
++        amount.kind != "Int" || amount.edge_count != 0 || amount.int_value <= 0 || (!named && amount.int_value != 1)) {
++        RejectLayout("unsupported_linked_loop", "counted while requires a positive constant step with a named int bound and a unit step otherwise", DeclarationSpan(step))?
++    }
++    return ok("")
++}
+--- a/bootstrap/semantics/linked_owner_assignment_c.ku
++++ b/bootstrap/semantics/linked_owner_assignment_c.ku
+@@ -1,5 +1,6 @@
++import { RangeStride } from "./scalar_int_c.ku"
+ import { CheckLinkedLocalInitializer, LinkedLocalCaptures, ReadLinkedParameterCaptures, RetainLinkedField } from "./linked_nullable_reader_c.ku"
+-import { RejectLocalCapture } from "./call_contracts.ku"
++import { RejectLocalCapture, RequireLinkedMutableBinding } from "./call_contracts.ku"
+ import { ContainsIndex, ContainsType } from "./struct_projection_c.ku"
+ import { TypeNameBinding } from "./type_names.ku"
+ import { Node } from "../stage2/ast.ku"
+@@ -368,7 +369,18 @@
+     return input > 0 && input != slot
+ }
+
+-fn CheckLinkedCountedIndex(&project: LinkedNullProject, &state: LinkedNullState, &loop: Node, &initial: Node, &step: Node): int! {
++fn RequireCursor(&state: LinkedNullState, i: int, &step: Node): null! {
++    return RequireLinkedMutableBinding(state.slots[i].binding, state.slots[i].source_parameter, DeclarationSpan(step))
++}
++
++struct LinkedCursor {
++    index: int
++    positive: str
++}
++
++fn ResolveLinkedCursor(&project: LinkedNullProject, &state: LinkedNullState, &loop: Node, &initial: Node, &step: Node,
++                       countdown: int, &positive: str): LinkedCursor! {
++    if (countdown > 0) { return ok(LinkedCursor { index: countdown, positive: "" }) }
+     guard = LinkedIncreasingGuard(project, loop)
+     bounded = false
+     if (guard.kind == "Binary" && guard.edge_count == 2 && guard.text == "<") {
+@@ -387,15 +399,7 @@
+     bound = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, 1))
+     named_bound = LinkedLiveIntBinding(state, bound) > 0
+     valid_start = ValidLinkedCountedStart(project, state, LinkedNullChild(project, 1, initial, 0), slot, named_bound)
+-    rhs = LinkedNullNode(project, 1, LinkedNullChild(project, 1, step, 0))
+-    if (!valid_start || rhs.kind != "Binary" || rhs.edge_count != 2 || rhs.text != "+") {
+-        RejectLayout("unsupported_linked_loop", "counted while requires initialization to zero or a supported stable int start and a fixed increment", DeclarationSpan(loop))?
+-    }
+-    cursor = LinkedNullNode(project, 1, LinkedNullChild(project, 1, rhs, 0))
+-    amount = LinkedNullNode(project, 1, LinkedNullChild(project, 1, rhs, 1))
+-    if (cursor.kind != "Variable" || cursor.edge_count != 0 || cursor.text != left.text ||
+-        amount.kind != "Int" || amount.edge_count != 0 || amount.int_value <= 0 || (!named_bound && amount.int_value != 1)) {
+-        RejectLayout("unsupported_linked_loop", "counted while requires a positive constant step with a named int bound and a unit step otherwise", DeclarationSpan(step))?
+-    }
+-    return ok(slot)
+-}
++    growth = RangeStride(project.supplied[0].named.parsed.arena, loop, left, bound, initial, step,
++                         positive, named_bound, valid_start, state.local_appends.len() == 0 && state.local_callbacks.len() == 0)?
++    return ok(LinkedCursor { index: slot, positive: growth })
++}
+--- a/bootstrap/semantics/linked_statement_c.ku
++++ b/bootstrap/semantics/linked_statement_c.ku
+@@ -1,4 +1,4 @@
+-import { AdvancingRange, ContractingRange } from "./scalar_int_calls.ku"
++import { CompoundRange, AdvancingRange, ContractingRange } from "./scalar_int_calls.ku"
+ import { FindLinkedLocalRead } from "./call_contracts.ku"
+ import { ResolveProjectionDirectFunction } from "./struct_projection_c.ku"
+ import { Node } from "../stage2/ast.ku"
+@@ -139,7 +139,8 @@
+ fn ReadLinkedWhileCondition(&project: LinkedNullProject, &state: LinkedNullState, &statement: Node): LinkedWhileCondition {
+     id = LinkedNullChild(project, 1, statement, 0)
+     guard = LinkedNullNode(project, 1, id)
+-    if (guard.kind == "Binary" && guard.text == "&&" && guard.edge_count == 2) {
++    if (CompoundRange(project.supplied[0].named.parsed.arena, statement, guard,
++                      state.local_appends.len() + state.local_callbacks.len())) {
+         return LinkedWhileCondition { conjunction: id, local: "", advances: false }
+     }
+     // Keep counted loops on their original path. A conditional loop
+@@ -328,6 +329,7 @@
+ }
+
+ struct LinkedCountedBreak {
++    positive: str
+     conditional: bool
+     advances: bool
+     boundary: int
+@@ -423,6 +425,6 @@
+     return next
+ }
+
+-fn CountedScope(boundary: int, before: [LinkedNullSlot]): LinkedCountedBreak {
+-    return LinkedCountedBreak { boundary: boundary, before: before, conditional: false, advances: false }
+-}
++fn CountedScope(boundary: int, before: [LinkedNullSlot], &positive: str): LinkedCountedBreak {
++    return LinkedCountedBreak { boundary: boundary, before: before, conditional: false, advances: false, positive: positive.clone() }
++}
+--- a/bootstrap/semantics/linked_null_c.ku
++++ b/bootstrap/semantics/linked_null_c.ku
+@@ -16,7 +16,7 @@
+ import { CheckLinkedFinallyMoves, LinkedNullChild, LinkedNullHasResultValue, LinkedNullNode, LinkedNullProject } from "./linked_null_types_c.ku"
+ import { LinkedChildKindIs } from "./link_plan_json_c.ku"
+ import { LowerLinkedNullRead } from "./linked_null_read_c.ku"
+-import { CheckLinkedCountedIndex, FinishLinkedAppendThunk, IsLinkedAppendThunk, LowerLinkedArrayAppend, LowerLinkedLocal, LowerLinkedOwnerRebind, LowerLinkedTypedArrayLocal, ReadLinkedAppendThunk } from "./linked_owner_assignment_c.ku"
++import { RequireCursor, ResolveLinkedCursor, FinishLinkedAppendThunk, IsLinkedAppendThunk, LowerLinkedArrayAppend, LowerLinkedLocal, LowerLinkedOwnerRebind, LowerLinkedTypedArrayLocal, ReadLinkedAppendThunk } from "./linked_owner_assignment_c.ku"
+ import { ReadLinkedCatchParts } from "./scalar_result_null.ku"
+ import { CountedScope, CheckLinkedFinallyContext, EnterLinkedCatchBeforeFinally, FinishLinkedFinally, LeaveLinkedProtectedScope, LowerLinkedFailure, LowerLinkedStatementCall, OpenLinkedNamedCatch, ReadLinkedWhileCondition, LinkedCountedBreak, IsLinkedDirectBreak, LowerLinkedDirectBreak, LowerLinkedRetainedPair } from "./linked_statement_c.ku"
+ import { ContainsIndex } from "./struct_projection_c.ku"
+@@ -73,16 +73,15 @@
+     return ok(LinkedNullRegion { state: next, terminal: then_terminal && else_terminal })
+ }
+
+-fn addCountedLoop(&project: LinkedNullProject, state: LinkedNullState, &statement: Node, &initial: Node,
++fn addCountedLoop(&project: LinkedNullProject, state: LinkedNullState, &statement: Node, &initial: Node, &positive: str,
+                   &result: TypeNameBinding, depth: int): LinkedNullState! {
+     if (depth >= 32) {
+         RejectLayout("linked_control_depth", "linked control flow allows at most 32 levels", DeclarationSpan(statement))?
+     }
+     step = LinkedNullNode(project, 1, LinkedNullChild(project, 1, statement, statement.edge_count - 1))
+     countdown = LinkedCountdownIndex(project, state, statement, step)?
+-    cursor = countdown
+-    if (cursor == 0) { cursor = CheckLinkedCountedIndex(project, state, statement, initial, step)? }
+-    RequireLinkedMutableBinding(state.slots[cursor - 1].binding, state.slots[cursor - 1].source_parameter, DeclarationSpan(step))?
++    cursor = ResolveLinkedCursor(project, state, statement, initial, step, countdown, positive)?
++    RequireCursor(state, cursor.index - 1, step)?
+     outer = state.slots.clone()
+     next = state
+     next.code = next.code + "    while (true) {\n"
+@@ -93,9 +92,9 @@
+     locals = next.slots.len()
+     body = statement.clone()
+     body.edge_count = body.edge_count - 1
+-    break_scope = CountedScope(locals + 1, outer)
++    break_scope = CountedScope(locals + 1, outer, cursor.positive)
+     lowered = lowerLinkedRegion(project, body, next, 1, result, depth + 1, break_scope)?
+-    return FinishCountedBody(project, lowered, body, step, break_scope.before, locals, cursor, countdown)
++    return FinishCountedBody(project, lowered, body, step, break_scope.before, locals, cursor.index, countdown)
+ }
+
+ fn lowerLinkedFinallyPath(&project: LinkedNullProject, state: LinkedNullState, body: Node,
+@@ -222,7 +221,7 @@
+ fn LowerLinkedRegion(&project: LinkedNullProject, &region: Node, state: LinkedNullState, start: int,
+                      &result: TypeNameBinding, depth: int): LinkedNullRegion! {
+     empty: [LinkedNullSlot] = []
+-    ordinary = CountedScope(0, empty)
++    ordinary = CountedScope(0, empty, "")
+     return lowerLinkedRegion(project, region, state, start, result, depth, ordinary)
+ }
+
+@@ -342,7 +341,7 @@
+                 opened = OpenLinkedForLoop(project, next, statement, id, depth)?
+                 boundary = 0
+                 if (opened.direct_break) { boundary = opened.outer.len() + 1 }
+-                exits = CountedScope(boundary, opened.outer)
++                exits = CountedScope(boundary, opened.outer, "")
+                 stepped = lowerLinkedRegion(project, statement, opened.state, 1, result, depth + 1, exits)?
+                 next = CloseLinkedForLoop(stepped, exits.before, opened.before, statement)?
+             } else if (statement.kind == "While" && statement.edge_count >= 2) {
+@@ -350,7 +349,7 @@
+                 if (condition.local != "" || condition.conjunction != 0) {
+                     advances = condition.advances
+                     opened = OpenLinkedConditionalWhile(project, next, statement, condition, depth)?
+-                    scope = LinkedCountedBreak { conditional: true, advances: advances,
++                    scope = LinkedCountedBreak { conditional: true, advances: advances, positive: "",
+                         boundary: opened.before + 1, before: opened.outer.clone() }
+                     loop = lowerLinkedRegion(project, statement, opened.state, 1, result, depth + 1, scope)?
+                     next = CloseLinkedForLoop(loop, opened.outer, opened.before, statement)?
+@@ -359,7 +358,7 @@
+                         RejectLayout("unsupported_linked_statement", "expected a fresh local, guarded statement, counted while or checked call", DeclarationSpan(statement))?
+                     }
+                     initial = LinkedCountedInitial(project, next, region, statement, start, index)?
+-                    next = addCountedLoop(project, next, statement, initial, result, depth)?
++                    next = addCountedLoop(project, next, statement, initial, break_scope.positive, result, depth)?
+                 }
+             } else if ((statement.kind == "ExprStmt" || statement.kind == "Print") && statement.edge_count == 1) {
+                 next = LowerLinkedStatementCall(project, next, statement)?
+--- a/bootstrap/semantics/linked_function_c.ku
++++ b/bootstrap/semantics/linked_function_c.ku
+@@ -11,7 +11,7 @@
+ import { CheckLinkedStringAppendTarget, FinishLinkedFieldAppend, FinishLinkedStringAppend } from "./linked_array_fields_c.ku"
+ import { DeclarationSpan } from "./names.ku"
+ import { FieldIndex, RejectLayout } from "./struct_layouts.ku"
+-import { DropLinkedNullScope, LinkedMemberPath, LinkedMemberUnavailable, LinkedNullDropC, MoveLinkedNullSlot, RecordLinkedMemberMove } from "./linked_member_ownership.ku"
++import { LinkedLiveIntBinding, DropLinkedNullScope, LinkedMemberPath, LinkedMemberUnavailable, LinkedNullDropC, MoveLinkedNullSlot, RecordLinkedMemberMove } from "./linked_member_ownership.ku"
+ import { AddLinkedNullSlot, LinkedStringArrayAssignmentPlace } from "./linked_parameters_c.ku"
+ import { ContainsIndex, ContainsType } from "./struct_projection_c.ku"
+ import { FindLinkedLocalRead, LinkedLocalReadCaptures, RequireLinkedMutableName } from "./call_contracts.ku"
+@@ -351,9 +351,17 @@
+                      &outer: [LinkedNullSlot], locals: int, cursor: int, countdown: int): LinkedNullState! {
+     if (lowered.terminal) { RejectLinkedTerminalIteration(body, countdown)? }
+     PreserveLinkedOwners(outer, lowered.state.slots, body)?
+-    next = DropLinkedNullScope(lowered.state, locals)
+-    advanced = LowerLinkedNullRead(project, next, LinkedNullChild(project, 1, step, 0), 0)?
++    // A capped stride can name a local from this iteration. Keep
++    // it live until its Copy value has been read into the cursor.
++    id = LinkedNullChild(project, 1, step, 0)
++    rhs = LinkedNullNode(project, 1, id)
++    variable = LinkedLiveIntBinding(lowered.state, rhs) != 0
++    next = lowered.state
++    if (!variable) { next = DropLinkedNullScope(next, locals) }
++    advanced = LowerLinkedNullRead(project, next, id, 0)?
+     next = advanced.state
+-    next.code += "    " + next.slots[cursor - 1].value.text.clone() + " = " + advanced.value.text + ";\n    }\n"
++    next.code += "    " + next.slots[cursor - 1].value.text.clone() + " = " + advanced.value.text + ";\n"
++    if (variable) { next = DropLinkedNullScope(next, locals) }
++    next.code += "    }\n"
+     return ok(next)
+ }

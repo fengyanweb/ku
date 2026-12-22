@@ -1179,7 +1179,6 @@ fn native_task_if_owned_reassignment_cross_scope_task_moves_and_nested_arrays_st
     }
     for source in [
         "async fn Child(): int! { return ok(1) } async fn main(): null! { outer = Child() if (true) { inner = outer } return ok(null) }",
-        "async fn main(): null! { for item in [[1], [2]] { println(item) } return ok(null) }",
         "async fn main(): null! { values=[1] values[0]=2 return ok(null) }",
     ] {
         let error = task_lower::lower_program(&checked(source)).expect_err("outside the admitted slice");
@@ -1523,17 +1522,19 @@ async fn main(): null! {
     for source in [
         "async fn F(): int! { return ok(1) } async fn main(): null! { selected = F selected = F return ok(null) }",
         "async fn Leaf(): int! { return ok(1) } async fn F(op: async fn(): int!): int! { return (await op()) } async fn main(): null! { selected = F result = await selected(Leaf) return ok(null) }",
-        "async fn main(): null! { captured = 1 selected = (n: int): int => captured + n println(selected(2)) return ok(null) }",
+        "async fn main(): null! { captured = 1 selected = fn(n: int): int { println(n) return captured+n } println(selected(2)) return ok(null) }",
     ] {
         let error = task_lower::lower_program(&checked(source)).expect_err("outside the bounded callable group");
         assert!(error.to_string().contains("native async subset"), "{error}");
     }
-    let lexical = checked("async fn main(): null! { captured = 1 selected = (): int => captured println(selected()) return ok(null) }");
-    let lexical = task_lower::lower_program(&lexical).expect("pure Task lexical capture");
-    let lexical_plan = task::verify_and_plan(&lexical.tasks, Default::default()).unwrap();
-    assert!(lexical_plan.functions[lexical.entry.0]
-        .indirect_calls
-        .is_empty());
+    for source in [
+        "async fn main(): null! { captured = 1 selected = (): int => captured println(selected()) return ok(null) }",
+        "async fn main(): null! { captured = 1 selected = (n: int): int => captured + n println(selected(2)) return ok(null) }",
+    ] {
+        let lexical = task_lower::lower_program(&checked(source)).expect("pure Task lexical capture");
+        let lexical_plan = task::verify_and_plan(&lexical.tasks, Default::default()).unwrap();
+        assert!(lexical_plan.functions[lexical.entry.0].indirect_calls.is_empty());
+    }
     let moved = parsed("async fn F(): int! { return ok(1) } async fn main(): null! { selected = F moved = selected value = selected() return ok(null) }");
     assert!(
         Checker::new().check(&moved).is_err(),
@@ -1738,8 +1739,17 @@ async fn main(): null! { total=(await Inspect())? return ok(null) }
         "async fn Bad(): [[int]]! { return ok([[1]]) } async fn main(): null! { return ok(null) }",
         "async fn Bad(values: [[int]]!): int! { return ok(1) } async fn main(): null! { return ok(null) }",
         "async fn main(): null! { values=[[1]] return ok(null) }",
+        "async fn main(): null! { values=[[[1]]] return ok(null) }",
         "async fn Child(values: [[int]]): int! { return ok(values.len()) } async fn main(): null! { selected=Child total=(await selected([[1]]))? println(total) return ok(null) }",
-    ] { assert!(task_lower::lower_program(&checked(source)).is_err()); }
+        "async fn Bad(values: [[[int]]]): int! { return ok(1) } async fn main(): null! { return ok(null) }",
+        "async fn Bad(): [[[int]]]! {return ok([[[1]]])} async fn main():null! {return ok(null)}",
+        "async fn main(): null! { for item in [[[1]], [[2]]] { println(item) } return ok(null) }",
+        "async fn main(): null! { values=[[[[1]]]] return ok(null) }",
+        "async fn main(): null! { values=[[[1]]] copied=values.clone() return ok(null) }",
+    ] {
+        let native=task_lower::lower_program(&checked(source)).unwrap();
+        task::verify_and_plan(&native.tasks,TaskLimits::default()).unwrap();
+    }
     let borrowed = parsed("async fn Bad(&values: [int]): int! { return ok(values.len()) } async fn main(): null! { return ok(null) }");
     assert!(task_lower::lower_program(&borrowed).is_err());
     let repeated = parsed("async fn Bad(left: [str], right: [str]): int! { return ok(left.len()+right.len()) } async fn main(): null! { values=[\"owned\"] total=(await Bad(values,values))? println(total) return ok(null) }");

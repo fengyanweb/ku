@@ -1,0 +1,149 @@
+// Built as flow.ku at the root of the frozen Ku compiler source tree.
+import "std.fs"
+import { ReadInlineFunctions, InlineWindows, RestoreInline } from "./stage3/functions.ku"
+import { Node, ParseOutput } from "./stage2/ast.ku"
+import { ControlFlow } from "./flow_controls.ku"
+import { Scan } from "./stage1/lexer.ku"
+import { ParseModule } from "./stage3/parser.ku"
+import { LinkPlanJsonControls, LinkPlanJsonText } from "./semantics/project_paths.ku"
+
+// Post-order IDs are stable result handles. Regions hold ordered statement
+// roots, so consumers do not evaluate a conditional arm or a thunk eagerly.
+fn operation(&node: Node): str {
+    if (node.kind == "Variable") { return "load" }
+    if (node.kind == "Assign") { return "store" }
+    if (node.kind == "VarDecl") { return "bind" }
+    if (node.kind == "AssignTarget") { return "store.member" }
+    if (node.kind == "Call") { return "call" }
+    if (node.kind == "Field") { return "project" }
+    if (node.kind == "Index") { return "index" }
+    if (node.kind == "Parameter") {
+        if (node.int_value == 1) { return "param.view" }
+        return "param.owned"
+    }
+    if (node.kind == "Int") { return "literal.i64" }
+    if (node.kind == "String") { return "literal.str" }
+    if (node.kind == "Bool") { return "literal.bool" }
+    if (node.kind == "CompoundAssign") { return "update" }
+    if (node.kind == "Array") { return "make.array" }
+    if (node.kind == "ObjectLiteral") { return "make.object" }
+    if (node.kind == "StructLiteral") { return "make.record" }
+    if (node.kind == "Unary") { return "unary" }
+    if (node.kind == "Break") { return "break" }
+    if (node.kind == "Continue") { return "continue" }
+    if (node.kind == "TryUnwrap") { return "checked.unwrap" }
+    if (node.kind == "CatchBinding") { return "bind.error" }
+    if (node.kind == "Try") { return "try" }
+    if (node.kind == "TryBody" || node.kind == "CatchBody") { return "block" }
+    if (node.kind == "Catch") { return "catch" }
+    if (node.kind == "Finally") { return "finally" }
+    if (node.kind == "Match") { return "match" }
+    if (node.kind == "MatchArm") { return "case" }
+    if (node.kind == "Binary") {
+        if (node.text == "&&" || node.text == "||") { return "short.circuit" }
+        return "binary"
+    }
+    if (node.kind == "If") { return "branch" }
+    if (node.kind == "While") { return "loop.while" }
+    if (node.kind == "For") { return "loop.for" }
+    if (node.kind == "Return") { return "return" }
+    if (node.kind == "Fail") { return "fail" }
+    if (node.kind == "Panic") { return "panic" }
+    if (node.kind == "Function") { return "function" }
+    if (node.kind == "FunctionExpr") { return "closure" }
+    if (node.kind == "AsyncFunction") { return "async.function" }
+    if (node.kind == "Print") { return "print" }
+    if (node.kind == "ExprStmt") { return "discard" }
+    // Preserve unsupported syntax as metadata, never label it executable IR.
+    return "syntax"
+}
+
+fn operands(&edges: [int], base: int, count: int): str {
+    text = "["
+    i = 0
+    while (i < count) {
+        if (i != 0) { text += "," }
+        text += str(edges[base + i])
+        i = i + 1
+    }
+    return text + "]"
+}
+
+fn groups(&nodes: [Node], &edges: [int], &node: Node, &op: str): str {
+    start = node.first_edge
+    count = node.edge_count
+    if (op == "block" || op == "finally") {
+        return "[],\"regions\":[" + operands(edges, start, count) + "]"
+    }
+    if (op == "try" || op == "match" || op == "case") {
+        // Match takes the scrutinee eagerly. Each arm guards its own result.
+        // In try/catch/finally every clause is already a region root.
+        take = 1
+        if (op == "try") { take = 0 }
+        text = operands(edges, start, take) + ",\"regions\":["
+        i = 0
+        deferred = count - take
+        while (i < deferred) {
+            if (i != 0) { text += "," }
+            text += operands(edges, start + take + i, 1)
+            i = i + 1
+        }
+        return text + "]"
+    }
+    if (op == "branch") {
+        yes = node.int_value
+        return operands(edges, start, 1) + ",\"regions\":[" + operands(edges, start + 1, yes)
+        + "," + operands(edges, start + 1 + yes, count - yes - 1) + "]"
+    }
+    if (op == "loop.while") {
+        return "[],\"regions\":[" + operands(edges, start, 1) + "," + operands(edges, start + 1, count - 1) + "]"
+    }
+    if (op == "loop.for" || op == "short.circuit" || op == "catch") {
+        return operands(edges, start, 1) + ",\"regions\":[" + operands(edges, start + 1, count - 1) + "]"
+    }
+    if (op == "function" || op == "closure" || op == "async.function") {
+        header = 0
+        while (header < count && (nodes[edges[start + header] - 1].kind == "Parameter"
+        || nodes[edges[start + header] - 1].kind.starts_with("Type"))) {
+            header = header + 1
+        }
+        return operands(edges, start, header) + ",\"regions\":[" + operands(edges, start + header, count - header) + "]"
+    }
+    return operands(edges, start, count) + ",\"regions\":[]"
+}
+
+fn emit(&nodes: [Node], &edges: [int]): null! {
+    controls = LinkPlanJsonControls()?
+    i = 0
+    while (i < nodes.len()) {
+        op = operation(nodes[i])
+        head = "{\"id\":" + str(i + 1) + ",\"op\":\"" + op.clone() + "\",\"kind\":\"" + nodes[i].kind.clone()
+        + "\",\"text\":" + LinkPlanJsonText(nodes[i].text.clone(), controls)?
+        + ",\"value\":" + str(nodes[i].int_value)
+        + ",\"span\":[" + str(nodes[i].offset) + "," + str(nodes[i].end_offset) + "]"
+        println(head + ",\"args\":" + groups(nodes, edges, nodes[i], op) + "}")
+        i = i + 1
+    }
+    return ok(null)
+}
+
+fn declared(source: str): ParseOutput! {
+    size = source.len()
+    tokens = Scan(source)?
+    items = ReadInlineFunctions(tokens, false)?
+    if (items.len() == 0) { return ControlFlow(tokens, size) }
+    stream = InlineWindows(tokens, items)?
+    raw = ControlFlow(stream, size)?
+    return RestoreInline(raw, items.len())
+}
+
+fn main(): null! {
+    mode = fs.read("mode")?
+    if (mode == "declared") {
+        raw = declared(fs.read("module.ku")?)?
+        return emit(raw.arena.nodes, raw.arena.edges)
+    }
+    if (mode != "linked") { fail "invalid inspection mode" }
+    parsed = ParseModule(fs.read("module.ku")?)?
+    return emit(parsed.arena.nodes, parsed.arena.edges)
+}

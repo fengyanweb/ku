@@ -3519,6 +3519,9 @@ fn main(): null! {
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr)
         .contains("time.elapsed: elapsed milliseconds overflow"));
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("time/invalid_time: time calculation overflow"));
+    assert!(output.stdout.is_empty(), "placeholder escaped the guard");
     fs::remove_dir_all(&dir).ok();
 }
 

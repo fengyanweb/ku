@@ -1,0 +1,102 @@
+import { Op } from "./numeric.ku"
+import { PgFact } from "./pg_service.ku"
+import { PgParameter } from "./pg_arguments.ku"
+import { PgOperandFor } from "./pg_operands.ku"
+import { BlockName, BlockType, BlockSite, BlockOperand } from "./pg_slots.ku"
+
+fn blockParams(&ops:[Op],&up:[int],call:int):str! {
+    text=""
+    for n in ops[ops[call].args[2]].args.clone() {
+        mode=PgParameter(ops,up,n)?
+        part=PgOperandFor(ops,n,mode)?
+        if (part.argument=="") continue
+        at=n
+        if (mode=="clone") at=ops[ops[n].args[0]].args[0]
+        if (mode=="convert") at=ops[n].args[1]
+        tag=BlockType(ops,up,at)?
+        if (mode=="convert" && tag=="int") text+=","
+        else if (mode!="convert" && tag=="str") text+=",&"
+        else fail "block invalid parameter type"
+        text+=BlockName(ops,up,at)?
+    }
+    return ok(text)
+}
+
+fn blockIndices(&ops:[Op],&up:[int],call:int):str! {
+    args=""
+    for i in ops[call].args.len()-1 {
+        at=ops[call].args[i+1]
+        item=PgOperandFor(ops,at,"int")?
+        if (item.argument=="") continue
+        if (BlockType(ops,up,at)?!="int") fail "block non-integer index"
+        args+=","+BlockName(ops,up,at)?
+    }
+    return ok(args)
+}
+
+fn blockObject(&ops:[Op],&up:[int],call:int):str! {
+    args=""
+    for pair in ops[ops[call].args[1]].args.clone() {
+        at=ops[pair].args[0]
+        if (ops[at].kind=="Variable") {
+            tag=BlockType(ops,up,at)?
+            if (tag=="str") args+=",&"
+            else if (tag=="int" || tag=="bool") args+=","
+            else fail "block unexpected response value"
+            args+=BlockName(ops,up,at)?
+        } else if (ops[at].kind=="TryUnwrap") args+=blockIndices(ops,up,ops[at].args[0])?
+        else if (ops[at].kind=="Call") args+=blockIndices(ops,up,at)?
+    }
+    return ok(args)
+}
+
+// One control edge on the first entry, one distinct edge for resumption.
+// Re-enter the polling case while pending, never the parameter builder.
+fn BlockStatement(&ops:[Op],&up:[int],&facts:[PgFact],at:int,handler:int):str! {
+    if (ops[at].kind!="Assign" || ops[at].args.len()!=1) fail "block unsupported statement"
+    rhs=ops[at].args[0]
+    if (ops[rhs].kind!="TryUnwrap") {
+        ty=BlockType(ops,up,at)?
+        dest=BlockName(ops,up,at)?
+        value=BlockOperand(ops,up,facts,rhs)?
+        if (value.kind!=ty) fail "block assignment mismatch"
+        prefix=value.pre
+        if (ty=="str") {
+            if (ops[rhs].kind!="String") fail "block unproven text transfer"
+            prefix+="ku_string_drop(&"+dest.clone()+");\n"
+        }
+        return ok(prefix+dest+"="+value.text+";\n")
+    }
+    if (ops[rhs].args.len()!=1) fail "block malformed unwrap"
+    call=ops[rhs].args[0]
+    if (ops[call].kind!="Call" || ops[call].args.len()==0) fail "block unsupported effect"
+    id=str(call)
+    k=BlockSite(facts,call)
+    code=""
+    if (k>=0 && facts[k].suspended) {
+        if (facts[k].handler!=handler) fail "block query catch mismatch"
+        args=blockParams(ops,up,call)?
+        code="rc=ku_stage_pg_begin_"+id.clone()+"(&s->rows,h,c"+args+");\n"
+        code+="if (rc) return rc==KU_TASK_DRIVER_LIMIT ? KU_TASK_CONTROL_LIMIT : KU_TASK_CONTROL_INVALID_STATE;\n"
+        poll=str(2049+call)
+        code+="s->pc="+poll.clone()+"u; break;\n}\ncase "+poll+"u: {\n"
+        code+="rc=ku_stage_pg_step_"+id+"(&s->rows,h,c,&s->error,&edge);\n"
+    } else {
+        ty=BlockType(ops,up,at)?
+        out=BlockName(ops,up,at)?
+        if (k>=0) {
+            if (facts[k].result_type!=ty.clone()+"!" || facts[k].handler!=handler)
+                fail "block read signature"
+            ix=blockIndices(ops,up,call)?
+            code="rc=ku_stage_pg_load_"+id+"(&s->rows,h"+ix+",&"+out+",&s->error,&edge);\n"
+        } else {
+            method=ops[call].args[0]
+            if (ty!="str" || ops[method].kind!="Field" || ops[method].text!="encode" ||
+                ops[call].args.len()!=2) fail "block unchecked effect"
+            args=blockObject(ops,up,call)?
+            code="rc=ku_stage_pg_json_"+id.clone()+"(&s->j"+id+",&s->rows,h"+args+",&"+out+",&s->error,&edge);\n"
+        }
+    }
+    code+="if (rc) return rc;\nif (edge=="+str(handler)+") { s->pc=9001u; break; }\nif (edge!=-2) return KU_TASK_CONTROL_INVALID_STATE;\n"
+    return ok(code)
+}

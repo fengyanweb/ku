@@ -7,6 +7,21 @@ const SOURCE_READ_TIMEOUT_MS = 500;
 const MAX_ACTIVE_SOURCE_READS = 4;
 let activeSourceReads = 0;
 
+// Newer compilers point at the field. Earlier builds reported the entire
+// receiver expression. Never replace that receiver, a substring or a guess.
+export function suggestedFieldReplacement(code: unknown, message: string, text: string) {
+  if (code !== "E0303" && code !== "E0001" && code !== "E0600") return undefined;
+  const [problem, ...details] = message.split("\n");
+  const field = /^struct '([A-Za-z_]\w*)' has no field '([A-Za-z_]\w*)'$/.exec(problem);
+  if (!field) return undefined;
+  const suggestions = details.filter((line) => line.startsWith("help: did you mean "));
+  if (suggestions.length !== 1) return undefined;
+  const help = /^help: did you mean field '([A-Za-z_]\w*)' of struct '([A-Za-z_]\w*)'\?$/.exec(suggestions[0]);
+  if (!help || help[2] !== field[1] || help[1] === field[2]) return undefined;
+  if (text !== field[2] && !text.endsWith("." + field[2])) return undefined;
+  return { expected: field[2], replacement: help[1] };
+}
+
 // Ku columns count Unicode scalars; VS Code columns count UTF-16 code units.
 // Preserve BOM and clamp coordinates to the actual target line.
 export function scalarColumnToUtf16(line: string, column: number): number {

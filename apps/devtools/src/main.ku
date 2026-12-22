@@ -1,0 +1,12 @@
+import { Env, Run } from "@localprocess/api"
+
+fn main(): null! {
+    // Both values are explicitly opted in by the caller. Never dump the environment.
+    program = Env("KU_DEV_CHILD")?
+    text = Env("KU_DEV_TEXT")?
+    answer = Run(program, [text, "", "a b", "--"], 2000)?
+    println("exit=" + str(answer.status))
+    println("stdout=" + answer.stdout)
+    println("stderr=" + answer.stderr)
+    return ok(null)
+}

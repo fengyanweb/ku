@@ -1,0 +1,130 @@
+// Validate the whole checked I/O path before lowering any configuration read.
+import { Op } from "./numeric.ku"
+import { PgDefinition } from "./pg_tree.ku"
+import { GetPlain, GetStore } from "./get_shape.ku"
+
+fn InputOne(&ops:[Op],node:int,&kind:str):int! {
+    if (!GetPlain(ops[node],kind,1)) fail "service expected unary node"
+    return ok(ops[node].args[0])
+}
+
+fn InputRef(&ops:[Op],&up:[int],node:int,want:int):null! {
+    if (want<0 || !GetPlain(ops[node],"Variable",0) || ops[node].text!=ops[want].text ||
+        PgDefinition(ops,up,node)!=want) fail "service unexpected binding"
+    return ok(null)
+}
+
+fn InputCall(&ops:[Op],call:int,&method:str,arity:int):int! {
+    if (!GetPlain(ops[call],"Call",arity+1)) fail "service method arity"
+    field=ops[call].args[0]
+    if (!GetPlain(ops[field],"Field",1) || ops[field].text!=method)
+        fail "service expected method"
+    return ok(ops[field].args[0])
+}
+
+fn InputGlobal(&ops:[Op],&up:[int],node:int,&name:str):null! {
+    if (!GetPlain(ops[node],"Variable",0) || ops[node].text!=name || PgDefinition(ops,up,node)>=0)
+        fail "service shadowed namespace"
+    found=false
+    for i in ops[ops.len()-1].args.clone() {
+        if (ops[i].kind!="Import") continue
+        if (ops[i].text=="std."+name.clone() && ops[i].args.len()==0) {
+            if (found) fail "service duplicate import"
+            found=true
+        }
+        for k in ops[i].args.clone() {
+            if (ops[k].text!=name) continue
+            direct=ops[i].text=="std."+name.clone() && GetPlain(ops[k],"ImportNamespace",0)
+            grouped=ops[i].text=="std" && GetPlain(ops[k],"ImportName",0)
+            if (found || (!direct && !grouped)) fail "service import collision"
+            found=true
+        }
+    }
+    if (!found) fail "service missing import"
+    return ok(null)
+}
+
+fn InputSignature(&ops:[Op],proc:int,params:int,&kind:str):null! {
+    if (proc<0 || ops[proc].kind!="Function" || ops[proc].other.len()!=0 ||
+        ops[proc].args.len()!=params+1) fail "service signature"
+    for i in params {
+        p=ops[proc].args[i]
+        t=InputOne(ops,p,"Parameter")?
+        if (ops[p].value!=0) fail "service expected owned parameter"
+        if (!GetPlain(ops[t],"TypeName",0) || ops[t].text!="str" || ops[p].text=="")
+            fail "service expected string"
+        for j in i {
+            if (ops[ops[proc].args[j]].text==ops[p].text) fail "service duplicate parameter"
+        }
+    }
+    r=InputOne(ops,ops[proc].args[params],"TypeResult")?
+    if (!GetPlain(ops[r],"TypeName",0) || ops[r].text!=kind) fail "service result type"
+    return ok(null)
+}
+
+fn InputBlock(&ops:[Op],i:int,&kind:str):int! {
+    if (ops[i].kind!=kind || ops[i].args.len()!=0 || ops[i].body.len()!=1 ||
+        ops[i].other.len()!=0) fail "service expected single statement"
+    return ok(ops[i].body[0])
+}
+
+fn InputCatch(&ops:[Op],node:int):int! {
+    if (ops[node].kind!="Try" || ops[node].args.len()!=0 || ops[node].body.len()!=1 ||
+        ops[node].other.len()!=1) fail "service requires try/catch"
+    InputBlock(ops,ops[node].body[0],"TryBody")?
+    tail=ops[node].other[0]
+    if (ops[tail].kind!="Catch" || ops[tail].args.len()!=1 || ops[tail].body.len()!=1 ||
+        ops[tail].other.len()!=0 || !GetPlain(ops[ops[tail].args[0]],"CatchBinding",0))
+        fail "service catch binding"
+    action=InputBlock(ops,ops[tail].body[0],"CatchBody")?
+    return InputOne(ops,action,"Fail")
+}
+
+fn InputReturn(&ops:[Op],&up:[int],stmt:int,target:int):null! {
+    call=InputOne(ops,stmt,"Return")?
+    if (!GetPlain(ops[call],"Call",2)) fail "service expected ok return"
+    name=ops[call].args[0]
+    if (!GetPlain(ops[name],"Variable",0) || ops[name].text!="ok" || PgDefinition(ops,up,name)>=0)
+        fail "service expected builtin ok"
+    arg=ops[call].args[1]
+    if (target>=0) return InputRef(ops,up,arg,target)
+    if (!GetPlain(ops[arg],"Null",0)) fail "service expected null"
+    return ok(null)
+}
+
+fn inputEmpty(&op:Op):bool {
+    return GetPlain(op,"String",0) && op.text==""
+}
+
+fn InputReader(&ops:[Op],&up:[int],proc:int):null! {
+    InputSignature(ops,proc,2,"str")?
+    if (ops[proc].body.len()!=4) fail "service configuration body"
+    path=ops[proc].args[0]
+    message=ops[proc].args[1]
+    local=ops[proc].body[0]
+    first=GetStore(ops,local)?
+    if (!inputEmpty(ops[first]) || ops[local].text==ops[path].text ||
+        ops[local].text==ops[message].text) fail "service initial string"
+    guard=ops[proc].body[1]
+    err=InputCatch(ops,guard)?
+    InputRef(ops,up,err,message)?
+    update=ops[ops[guard].body[0]].body[0]
+    trim=GetStore(ops,update)?
+    if (ops[update].text!=ops[local].text) fail "service wrong read destination"
+    space=InputCall(ops,trim,"trim",1)?
+    InputGlobal(ops,up,space,"string")?
+    read=InputOne(ops,ops[trim].args[1],"TryUnwrap")?
+    files=InputCall(ops,read,"read",1)?
+    InputGlobal(ops,up,files,"fs")?
+    InputRef(ops,up,ops[read].args[1],path)?
+    cond=ops[proc].body[2]
+    if (ops[cond].kind!="If" || ops[cond].args.len()!=1 || ops[cond].body.len()!=1 ||
+        ops[cond].other.len()!=0) fail "service empty check"
+    compare=ops[cond].args[0]
+    if (!GetPlain(ops[compare],"Binary",2) || ops[compare].text!="==" ||
+        !inputEmpty(ops[ops[compare].args[1]])) fail "service empty comparison"
+    InputRef(ops,up,ops[compare].args[0],local)?
+    bad=InputOne(ops,ops[cond].body[0],"Fail")?
+    InputRef(ops,up,bad,message)?
+    return InputReturn(ops,up,ops[proc].body[3],local)
+}

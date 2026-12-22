@@ -1,0 +1,141 @@
+// Declared Op indices are zero based. Only a proved service binding owns
+// registrations. The parent compiler remains responsible for listen and for
+// the order of the synchronous and Task sites.
+import { Op } from "./numeric.ku"
+import { PgDefinition, PgDefines, PgOuter } from "./pg_tree.ku"
+
+fn SyncAtom(&node:Op,&kind:str,n:int):bool {
+    return node.kind==kind && node.args.len()==n && node.body.len()==0 && node.other.len()==0
+}
+
+fn SyncNamespace(&ops:[Op],&name:str):null! {
+    seen=false
+    namespacePath="std."+name.clone()
+    for i in ops[ops.len()-1].args.clone() {
+        if (ops[i].kind!="Import") {
+            if (ops[i].text==name) fail "pg sync shadowed namespace"
+            continue
+        }
+        if (ops[i].text==namespacePath && ops[i].args.len()==0) {
+            if (seen) fail "pg sync duplicate namespace"
+            seen=true
+        }
+        for k in ops[i].args.clone() {
+            for alias in ops[k].args.clone() {
+                if (ops[alias].text==name) fail "pg sync imported alias"
+            }
+            if (ops[k].text!=name) continue
+            if (seen || ops[k].args.len()!=0 ||
+                !((ops[i].text==namespacePath && ops[k].kind=="ImportNamespace") ||
+                  (ops[i].text=="std" && ops[k].kind=="ImportName"))) fail "pg sync ambiguous namespace"
+            seen=true
+        }
+    }
+    if (!seen) fail "pg sync missing namespace"
+    for i in ops.len() {
+        if (PgDefines(ops[i]) && ops[i].text==name) fail "pg sync rebound namespace"
+    }
+    return ok(null)
+}
+
+fn SyncMethod(&ops:[Op],call:int,&name:str):str! {
+    if (ops[call].kind!="Call" || ops[call].args.len()==0 ||
+        ops[call].body.len()!=0 || ops[call].other.len()!=0) fail "pg sync expected direct call"
+    selector=ops[call].args[0]
+    if (!SyncAtom(ops[selector],"Field",1)) fail "pg sync expected method"
+    ref=ops[selector].args[0]
+    if (!SyncAtom(ops[ref],"Variable",0) || ops[ref].text!=name) fail "pg sync wrong receiver"
+    return ok(ops[selector].text.clone())
+}
+
+fn SyncServer(&ops:[Op],&up:[int],proc:int):int! {
+    binding=-1
+    for i in ops[proc].body.clone() {
+        if (!SyncAtom(ops[i],"Assign",1)) continue
+        call=ops[i].args[0]
+        if (!SyncAtom(ops[call],"Call",1)) continue
+        selector=ops[call].args[0]
+        if (!SyncAtom(ops[selector],"Field",1)) continue
+        if (ops[selector].text!="service" && ops[selector].text!="server") continue
+        SyncMethod(ops,call,"http")?
+        if (binding>=0 || ops[i].text=="" || PgDefinition(ops,up,i)>=0)
+            fail "pg sync ambiguous server"
+        binding=i
+    }
+    if (binding<0) fail "pg sync no server"
+    for i in ops.len() {
+        if (i!=binding && PgDefines(ops[i]) && ops[i].text==ops[binding].text)
+            fail "pg sync rebound server"
+    }
+    return ok(binding)
+}
+
+// Validate both edges of a try that produces a string. Unused catch
+// names are permitted. A catch shadowing its destination is rejected.
+fn SyncProtected(&ops:[Op],owner:int):int! {
+    if (ops[owner].body.len()!=3 || ops[owner].other.len()!=0)
+        fail "pg sync expected guarded string"
+    initial=ops[owner].body[0]
+    region=ops[owner].body[1]
+    if (!SyncAtom(ops[initial],"Assign",1) || ops[initial].text=="" ||
+        !SyncAtom(ops[ops[initial].args[0]],"String",0)) fail "pg sync expected initial string"
+    if (ops[region].kind!="Try" || ops[region].args.len()!=0 ||
+        ops[region].body.len()!=1 || ops[region].other.len()!=1) fail "pg sync expected try"
+    body=ops[region].body[0]
+    handler=ops[region].other[0]
+    if (ops[body].kind!="TryBody" || ops[body].args.len()!=0 ||
+        ops[body].body.len()==0 || ops[body].other.len()!=0 ||
+        ops[handler].kind!="Catch" || ops[handler].args.len()!=1 ||
+        ops[handler].body.len()!=1 || ops[handler].other.len()!=0) fail "pg sync malformed catch"
+    issue=ops[handler].args[0]
+    recovery=ops[handler].body[0]
+    if (!SyncAtom(ops[issue],"CatchBinding",0) || ops[issue].text==ops[initial].text ||
+        ops[recovery].kind!="CatchBody" || ops[recovery].body.len()!=1 ||
+        ops[recovery].args.len()!=0 || ops[recovery].other.len()!=0)
+        fail "pg sync expected string recovery"
+    assign=ops[recovery].body[0]
+    if (!SyncAtom(ops[assign],"Assign",1) || ops[assign].text!=ops[initial].text ||
+        !SyncAtom(ops[ops[assign].args[0]],"String",0)) fail "pg sync invalid fallback"
+    return ok(ops[assign].args[0])
+}
+
+fn SyncUnwrap(&ops:[Op],assign:int,&target:str):int! {
+    if (!SyncAtom(ops[assign],"Assign",1) || ops[assign].text!=target)
+        fail "pg sync wrong destination"
+    value=ops[assign].args[0]
+    if (!SyncAtom(ops[value],"TryUnwrap",1)) fail "pg sync missing error propagation"
+    call=ops[value].args[0]
+    if (ops[call].kind!="Call") fail "pg sync expected checked call"
+    return ok(call)
+}
+
+fn SyncReturn(&ops:[Op],owner:int):int! {
+    size=ops[owner].body.len()
+    if (size==0) fail "pg sync empty body"
+    ret=ops[owner].body[size-1]
+    if (!SyncAtom(ops[ret],"Return",1)) fail "pg sync expected return"
+    return ok(ops[ret].args[0])
+}
+
+fn SyncHtml(&ops:[Op],&up:[int],arg:int):int! {
+    if (!SyncAtom(ops[arg],"Call",1)) fail "pg sync expected file helper"
+    name=ops[arg].args[0]
+    if (!SyncAtom(ops[name],"Variable",0)) fail "pg sync expected function reference"
+    helper=PgDefinition(ops,up,name)
+    if (helper<0 || ops[helper].kind!="Function" || ops[helper].args.len()!=1 ||
+        PgOuter(up,helper)!=ops.len()-1) fail "pg sync unresolved file helper"
+    for i in ops[ops.len()-1].args.clone() {
+        if (i!=helper && ops[i].text==ops[name].text) fail "pg sync ambiguous file helper"
+        if (ops[i].kind=="Import") {
+            for k in ops[i].args.clone() {
+                if (ops[k].text==ops[name].text) fail "pg sync ambiguous file helper"
+                for alias in ops[k].args.clone() {
+                    if (ops[alias].text==ops[name].text) fail "pg sync ambiguous file helper"
+                }
+            }
+        }
+    }
+    ty=ops[helper].args[0]
+    if (!SyncAtom(ops[ty],"TypeName",0) || ops[ty].text!="str") fail "pg sync file return type"
+    return ok(helper)
+}

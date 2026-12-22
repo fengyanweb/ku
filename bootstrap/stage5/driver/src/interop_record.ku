@@ -1,0 +1,103 @@
+// The launcher and the frozen compiler core are separate source roots.
+// Keep the checked string helpers below identical to project_paths.ku.
+// They escape all C0 bytes (including embedded NUL), without reinterpreting
+// an untrusted name, header or type as part of a JSON document.
+import { json, string } from "std"
+
+// Kept as a checked JSON literal so the standalone bootstrap literal
+// provider and the ordinary interpreter decode the same C0 characters.
+fn LinkPlanJsonControls(): str! {
+    decoded = json.parse("\"\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\u0008\\u0009\\u000a\\u000b\\u000c\\u000d\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\"")?
+    return decoded.as_str()
+}
+
+fn linkPlanJsonCharacter(character: str, &controls: str): str! {
+    if (character == "\"") { return ok("\\\"") }
+    if (character == "\\") { return ok("\\\\") }
+    if (character == "\n") { return ok("\\n") }
+    if (character == "\r") { return ok("\\r") }
+    if (character == "\t") { return ok("\\t") }
+    if (!controls.contains(character)) { return ok(character) }
+    code = 0
+    index = 0
+    for control in string.chars(controls.clone()) {
+        if (control == character) { code = index }
+        index = index + 1
+    }
+    high = "0"
+    low = code
+    if (code >= 16) {
+        high = "1"
+        low = code - 16
+    }
+    digit = string.slice("0123456789abcdef", low, low + 1)?
+    return ok("\\u00" + high + digit)
+}
+
+fn linkPlanJsonBody(value: str, &controls: str): str! {
+    // Keep each repeated append bounded. Divide at Unicode scalar
+    // coordinates to preserve UTF-8 even when a character spans bytes.
+    if (value.byte_len() > 512) {
+        length = value.len()
+        middle = length / 2
+        left = string.slice(value.clone(), 0, middle)?
+        right = string.slice(value, middle, length)?
+        prefix = linkPlanJsonBody(left, controls)?
+        suffix = linkPlanJsonBody(right, controls)?
+        if (prefix.byte_len() + suffix.byte_len() > 999998) {
+            fail { domain: "json", code: "stringify_error", message: "json.stringify output is too large" }
+        }
+        return ok(prefix + suffix)
+    }
+    escaped = ""
+    for character in string.chars(value) {
+        escaped += linkPlanJsonCharacter(character, controls)?
+    }
+    return ok(escaped)
+}
+
+fn LinkPlanJsonText(value: str, &controls: str): str! {
+    if (value.byte_len() > 999998) {
+        fail { domain: "json", code: "stringify_error", message: "json.stringify output is too large" }
+    }
+    if (!value.contains("\"") && !value.contains("\\")) {
+        needs_escape = false
+        for control in string.chars(controls.clone()) {
+            if (value.contains(control)) { needs_escape = true }
+        }
+        if (!needs_escape) { return ok("\"" + value + "\"") }
+    }
+    body = linkPlanJsonBody(value, controls)?
+    return ok("\"" + body + "\"")
+}
+
+// Object punctuation and decimal integers count toward the same output
+// limit as the fields. Finish the entire record before publishing any file.
+fn joinRecord(prefix: str, tail: str): str! {
+    if (prefix.byte_len() > 1000000 - tail.byte_len()) {
+        fail { domain: "json", code: "stringify_error", message: "json.stringify output is too large" }
+    }
+    return ok(prefix + tail)
+}
+
+// Fixed schema, in the canonical UTF-8 key order used by the native encoder.
+// The source of every string and the entire argument list remain live.
+fn BindingRecord(&api: str, &target: str, &release: str, &result: str, &params: [str],
+                 address: int, length: int, &header: str, &digest: str): str! {
+    controls = LinkPlanJsonControls()?
+    text = "{\"address\":" + str(address) + ",\"api\":"
+    text = joinRecord(text, LinkPlanJsonText(api.clone(), controls)?)?
+    text = joinRecord(text, ",\"header\":" + LinkPlanJsonText(header.clone(), controls)?)?
+    text = joinRecord(text, ",\"length\":" + str(length) + ",\"params\":[")?
+    index = 0
+    while (index < params.len()) {
+        if (index != 0) { text = joinRecord(text, ",")? }
+        text = joinRecord(text, LinkPlanJsonText(params[index].clone(), controls)?)?
+        index = index + 1
+    }
+    text = joinRecord(text, "],\"release\":" + LinkPlanJsonText(release.clone(), controls)?)?
+    text = joinRecord(text, ",\"result\":" + LinkPlanJsonText(result.clone(), controls)?)?
+    text = joinRecord(text, ",\"sha256\":" + LinkPlanJsonText(digest.clone(), controls)?)?
+    text = joinRecord(text, ",\"target\":" + LinkPlanJsonText(target.clone(), controls)?)?
+    return joinRecord(text, "}")
+}

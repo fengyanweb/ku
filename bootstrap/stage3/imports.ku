@@ -1,5 +1,5 @@
 import { Token } from "../stage1/token.ku"
-import { RejectAt, RejectAtPoint } from "./support.ku"
+import { RejectAt, RejectAtPoint } from "./diagnostics.ku"
 
 struct ImportNameRead {
     source: Token

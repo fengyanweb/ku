@@ -18,6 +18,8 @@ mod checked_int;
 mod compression;
 #[path = "c_database_budget.rs"]
 mod database_budget;
+#[path = "c_equality.rs"]
+mod equality;
 #[path = "c_http_response_storage.rs"]
 mod http_response_storage;
 #[path = "c_http_short.rs"]
@@ -28,10 +30,16 @@ mod http_status;
 mod input;
 #[path = "c_interop.rs"]
 mod interop;
+#[path = "c_object_path.rs"]
+mod object_path;
+#[path = "c_display.rs"]
+mod presentation;
 #[path = "c_service_output.rs"]
 mod service_output;
 #[path = "c_string_unicode.rs"]
 mod string_unicode;
+#[path = "c_sum.rs"]
+mod sum;
 #[path = "c_sync.rs"]
 mod sync;
 #[path = "c_time.rs"]
@@ -132,7 +140,13 @@ fn closure_signature_suffix(
         suffix.push_str(&c_type_suffix(param)?);
     }
     suffix.push_str("__to_");
-    suffix.push_str(&c_type_suffix(ret)?);
+    // A top-level procedure thunk keeps its void ABI. Only its result
+    // position allows void. It is still invalid as an array element.
+    if *ret == IrType::Void {
+        suffix.push_str("void");
+    } else {
+        suffix.push_str(&c_type_suffix(ret)?);
+    }
     Ok(suffix)
 }
 
@@ -565,9 +579,15 @@ fn generate_c_source_with_frames_attempt(
         .map(|(tasks, _, _)| task_sync::used_functions(program, tasks))
         .transpose()?
         .unwrap_or_default();
-    let synchronous_allocation = !synchronous_helpers.is_empty();
+    let task_text = frames.is_some_and(|(t, _, _)| t.text_ops().next().is_some());
+    let task_days =
+        frames.is_some_and(|(t, _, _)| t.uses_time_op(crate::ir::task::TaskTime::DaysInMonth));
+    let task_calendar = task_days
+        || frames.is_some_and(|(t, _, _)| t.uses_time_op(crate::ir::task::TaskTime::IsLeap));
+    let synchronous_allocation = !synchronous_helpers.is_empty() || task_text || task_days;
     let checked_integer_runtime = time::uses_runtime(program)
         || sync::uses_checked_integer(program)
+        || program_uses_intrinsic(program, "__ku_union_math")
         || frames.is_some_and(|(tasks, _, _)| task::uses_checked_integer(tasks));
     sync::validate_identifiers(program, checked_integer_runtime)?;
     let task_outbound_http = frames.is_some_and(|(tasks, _, _)| task::uses_outbound_http(tasks));
@@ -606,7 +626,9 @@ fn generate_c_source_with_frames_attempt(
     let mut frame_array_elements = Vec::new();
     // Frame-only local types need their ABI even without a synchronous body.
     // These signatures are consumed only by the type emitters below.
-    let mut abi_program = program.clone();
+    // Only extra frame-only signatures require a writable list. Ordinary
+    // builds can traverse the original IR without copying every function.
+    let mut abi_program = std::borrow::Cow::Borrowed(program);
     if let Some((frames, _, _)) = frames {
         if !frames.functions.is_empty() {
             // The fixed outcome union is shared by all typed Task dispatches.
@@ -626,19 +648,32 @@ fn generate_c_source_with_frames_attempt(
         }
         for function in &frames.functions {
             collect_result_type(&function.result, &mut frame_result_types)?;
+            if matches!(&function.result, IrType::Result(inner) if crate::ir::task::local_layers(inner))
+            {
+                collect_array_element_type(&function.result, &mut frame_array_elements);
+            }
             for slot in &function.slots {
                 let ty = match &slot.ty {
                     crate::ir::task::TaskSlotType::Value { ty, .. } => ty,
                     crate::ir::task::TaskSlotType::Task { result }
                     | crate::ir::task::TaskSlotType::Callable { result, .. } => result,
                 };
-                if let IrType::Array(element) = ty {
+                if crate::ir::task::local_layers(ty)
+                    || matches!(ty, IrType::Result(inner) if crate::ir::task::local_layers(inner))
+                {
+                    // Even an entirely empty layer needs each inner typedef.
+                    collect_array_element_type(ty, &mut frame_array_elements);
+                } else if let IrType::Array(element) = ty {
                     if !frame_array_elements.contains(element.as_ref()) {
                         frame_array_elements.push(element.as_ref().clone());
                     }
                 }
                 collect_result_type(ty, &mut frame_result_types)?;
-                if matches!(ty, IrType::Nullable(_)) || crate::ir::task::http_type(ty) {
+                if matches!(ty, IrType::Nullable(_))
+                    || crate::ir::task::http_type(ty)
+                    || crate::ir::task::local_map_array(ty)
+                {
+                    let abi_program = abi_program.to_mut();
                     abi_program.functions.push(IrFunction {
                         id: FunctionId(usize::MAX - abi_program.functions.len()),
                         name: "__ku_frame_type_only".into(),
@@ -694,6 +729,9 @@ fn generate_c_source_with_frames_attempt(
         }
     }
     let mut out = COutput::new(byte_limit);
+    if fs_usage.temp {
+        out.push_str("#if defined(_WIN32) && !defined(_CRT_RAND_S)\n#define _CRT_RAND_S\n#endif\n");
+    }
     out.push_str(
         "#if defined(__linux__) && !defined(_GNU_SOURCE)\n#define _GNU_SOURCE\n#endif\n\
          #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)\n#define _DARWIN_C_SOURCE\n#endif\n\
@@ -747,8 +785,38 @@ fn generate_c_source_with_frames_attempt(
          static void ku_time_validate(KuTime value) {\n  if (value.tag != KU_TIME_TAG) ku_time_fail(\"time: expected Time value\");\n}\n\
          static KuString ku_time_kind(KuTime value) {\n  ku_time_validate(value);\n  return ku_string_static((const uint8_t*)\"time.time\", 9);\n}\n\
          static int64_t ku_time_value_millis(KuTime value) {\n  ku_time_validate(value);\n  return value.millis;\n}\n\
-         static bool ku_time_equal(KuTime left, KuTime right) {\n  ku_time_validate(left);\n  ku_time_validate(right);\n  return left.millis == right.millis;\n}\n\
-         static int64_t ku_time_elapsed(KuTime previous) {\n  ku_time_validate(previous);\n  int64_t now = ku_time_now_millis();\n  if ((previous.millis > 0 && now < INT64_MIN + previous.millis) ||\n      (previous.millis < 0 && now > INT64_MAX + previous.millis)) {\n    ku_time_fail(\"time.elapsed: elapsed milliseconds overflow\");\n  }\n  return now - previous.millis;\n}\n\
+         static bool ku_time_equal(KuTime left, KuTime right) {\n  ku_time_validate(left);\n  ku_time_validate(right);\n  return left.millis == right.millis;\n}\n",
+    );
+    // The time prelude precedes the sync mailbox. Only a synchronous elapsed
+    // call needs its declaration. Keep the original bytes for all other
+    // programs, including Task-only calls with their own checked subtraction.
+    let guarded_elapsed = program_uses_intrinsic(program, "time.elapsed");
+    if guarded_elapsed {
+        out.push_str(
+            "static void __ku_sync_raise_http_json(const uint8_t* message, size_t len);\n",
+        );
+    }
+    out.push_str(
+        r#"static int64_t ku_time_elapsed(KuTime previous) {
+  ku_time_validate(previous);
+  int64_t now = ku_time_now_millis();
+  if ((previous.millis > 0 && now < INT64_MIN + previous.millis) ||
+      (previous.millis < 0 && now > INT64_MAX + previous.millis)) {
+"#,
+    );
+    if guarded_elapsed {
+        // SyncGuard observes the static error before any use of the placeholder.
+        out.push_str(
+            r#"    static const uint8_t message[] = "time/invalid_time: time calculation overflow (time.elapsed: elapsed milliseconds overflow)";
+    __ku_sync_raise_http_json(message, sizeof(message) - 1u);
+    return 0;
+"#,
+        );
+    } else {
+        out.push_str("    ku_time_fail(\"time.elapsed: elapsed milliseconds overflow\");\n");
+    }
+    out.push_str(
+        "  }\n  return now - previous.millis;\n}\n\
          static void ku_time_print(KuTime value) {\n  ku_time_validate(value);\n  ku_output_printf(\"{ kind: time.time, millis: %lld }\", (long long)value.millis);\n}\n\n",
     );
     out.push_str(time::DURATION_SCALAR);
@@ -1015,6 +1083,7 @@ fn generate_c_source_with_frames_attempt(
         &mut out,
         &abi_program,
         &frame_result_types,
+        !program.functions.is_empty(),
         &mut nullable_emitted,
     )?;
     interop::emit(&mut out, program)?;
@@ -1022,8 +1091,13 @@ fn generate_c_source_with_frames_attempt(
     // Array helper bodies use element sizeof/clone/drop. Result and aggregate-
     // signature closure elements are complete only at this point. Result helper
     // bodies can already refer to the earlier clone/drop prototypes.
-    emit_array_helper_bodies(&mut out, &abi_program, &frame_array_elements)?;
-    time::emit(&mut out, program);
+    emit_array_helper_bodies(
+        &mut out,
+        &abi_program,
+        &frame_array_elements,
+        !program.functions.is_empty(),
+    )?;
+    time::emit(&mut out, program, task_calendar, task_days);
     emit_bytes_runtime(&mut out, program, task_bytes);
     compression::emit(
         &mut out,
@@ -1040,12 +1114,32 @@ fn generate_c_source_with_frames_attempt(
     );
     emit_windows_socket_runtime(&mut out, program, task_net);
     emit_net_runtime(&mut out, program, task_net, task_native_tls);
+    if program_uses_intrinsic(program, "__ku_string_at") {
+        out.push_str(include_str!("c_string_index.c"));
+    }
     emit_string_chars_helper(&mut out, program)?;
     emit_nullable_value_wrappers(&mut out, program, true)?;
     emit_kuvalue_array_wrappers(&mut out, program)?;
     emit_object_pattern_array_moves(&mut out, program)?;
     emit_kuvalue_typed_array_equality_helpers(&mut out, program)?;
+    if program_uses_intrinsic(program, "object.get_or") && program_uses_http(program) {
+        out.push_str(include_str!("c_string_map.c"));
+    }
+    let cli_args = program_uses_intrinsic(program, "cli.args");
     emit_fs_runtime(&mut out, fs_usage, &options.fs_base);
+    let cli_env = program_uses_intrinsic(program, "cli.env");
+    if cli_args || cli_env {
+        if !fs_usage.any() {
+            // Reuse the UTF-8 validator without adding filesystem initialization.
+            out.push_str(concat!(include_str!("c_fs_common.c"), "\n"));
+        }
+        if cli_args {
+            out.push_str(include_str!("c_cli_args.c"));
+        }
+        if cli_env {
+            out.push_str(include_str!("c_cli_env.c"));
+        }
+    }
     if frames.is_some_and(|(tasks, _, _)| task::uses_blocking_io(tasks)) {
         out.push_str(
             if task_fs && matches!(options.fs_base, NativeFsBase::ExecutableRelative(_)) {
@@ -1057,12 +1151,51 @@ fn generate_c_source_with_frames_attempt(
     }
     emit_array_try_get_helpers(&mut out, program)?;
     emit_string_slice_helper(&mut out, program)?;
-    string_unicode::emit(
-        &mut out,
-        program_uses_intrinsic(program, "string.trim"),
-        program_uses_intrinsic(program, "string.lower")
-            || program_uses_intrinsic(program, "string.upper"),
-    )?;
+    if program_uses_intrinsic(program, "string.split")
+        || program_uses_intrinsic(program, "string.lines")
+    {
+        out.push_str(include_str!("c_string_parts.c"));
+    }
+    if program_has_intrinsic(program, |name, _| name.starts_with("math."))
+        || frames.is_some_and(|(tasks, _, _)| task::uses_math(tasks))
+    {
+        out.push_str("#define KU_FEATURE_MATH 1\n");
+    }
+    let uses_text = |name: &str| {
+        program_uses_intrinsic(program, name)
+            || frames.is_some_and(|(t, _, _)| t.text_ops().any(|op| op.intrinsic() == name))
+    };
+    if uses_text("string.parse_float") {
+        out.push_str(include_str!("c_string_parse_float.c"));
+    }
+    if uses_text("string.parse_int") {
+        out.push_str(include_str!("c_string_parse_int.c"));
+    }
+    if program_uses_intrinsic(program, "string.index_of") {
+        out.push_str(include_str!("c_string_index_of.c"));
+    }
+    if program_uses_intrinsic(program, "array.join") {
+        let tagged = program_has_intrinsic(program, crate::ir::is_tagged_array_join);
+        if !tagged
+            || program_has_intrinsic(program, |name, args| {
+                name == "array.join" && !crate::ir::is_tagged_array_join(name, args)
+            })
+        {
+            out.push_str(include_str!("c_array_join.c"));
+        }
+        if tagged {
+            out.push_str(include_str!("c_array_join_tagged.c"));
+        }
+    }
+    let trim = uses_text("string.trim");
+    let casing = uses_text("string.lower") || uses_text("string.upper");
+    if synchronous_allocation && (trim || casing) {
+        out.push_str(include_str!("c_task_unicode_alloc.c"));
+    }
+    string_unicode::emit(&mut out, trim, casing, synchronous_allocation)?;
+    if synchronous_allocation && (trim || casing) {
+        out.push_str("\n#undef ku_string_alloc\n#undef __ku_handler_timeout_poll\n");
+    }
     emit_object_result_helpers(&mut out, program, task_json)?;
     http_status::emit(&mut out, program)?;
     emit_closure_value_wrappers(&mut out, program)?;
@@ -1074,6 +1207,21 @@ fn generate_c_source_with_frames_attempt(
         emit_json_runtime(&mut out);
         emit_json_typed_stringify_helpers(&mut out, program)?;
     }
+    sum::emit(&mut out, program)?;
+    let task_real = frames.is_some_and(|(tasks, _, _)| {
+        tasks.functions.iter().any(|f| {
+            f.slots.iter().any(|s| {
+                let crate::ir::task::TaskSlotType::Value { ty, .. } = &s.ty else {
+                    return false;
+                };
+                *ty == IrType::Float
+                    || crate::ir::task::float_array(ty)
+                    || crate::ir::task_lower::sums::mask(ty)
+                        .is_some_and(|m| m & crate::ir::task_lower::sums::FLOAT != 0)
+            })
+        })
+    });
+    presentation::emit(&mut out, program, task_json, task_real)?;
     emit_cell_types(&mut out, program)?;
     emit_env_types(&mut out, program)?;
     emit_array_map_helpers(&mut out, program)?;
@@ -1182,6 +1330,7 @@ fn generate_c_source_with_frames_attempt(
             plan,
             &program.layouts,
             entry.is_some() || program_uses_http_server(program),
+            synchronous_allocation && (trim || casing),
         )?;
         if program_uses_http_server(program) {
             task_http::emit(&mut out, frames, program)?;
@@ -1190,7 +1339,7 @@ fn generate_c_source_with_frames_attempt(
     if let Some((frames, _, Some(entry))) = frames {
         task_root::emit(&mut out, frames, entry)?;
     } else {
-        emit_main_wrapper(&mut out, program, fs_usage, &options.fs_base)?;
+        emit_main_wrapper(&mut out, program, fs_usage, &options.fs_base, cli_args)?;
     }
     out.finish()
 }
@@ -1222,12 +1371,23 @@ fn closure_has_primitive_signature(ty: &IrType) -> bool {
         if is_primitive_closure_type(ret) && params.iter().all(is_primitive_closure_type))
 }
 
-fn supported_closure_field_signature(params: &[IrType], ret: &IrType) -> bool {
+fn supported_closure_field_signature(params: &[IrType], ret: &IrType, program: &IrProgram) -> bool {
     let result: &IrType = match ret {
         IrType::Result(inner) => inner,
         _ => ret,
     };
-    params.iter().all(is_primitive_closure_type) && is_primitive_closure_type(result)
+    // The closure stores only an invoke pointer and an environment pointer.
+    // Parameter types need a declaration here, not an embedded layout. Arrays
+    // and user struct tags are emitted before fields, even for forward uses.
+    let declared = |ty: &IrType| {
+        is_primitive_closure_type(ty)
+            || match ty {
+                IrType::Array(inner) => is_early_array_element(inner, program),
+                IrType::Named(name) => program.layouts.structs.iter().any(|s| &s.name == name),
+                _ => false,
+            }
+    };
+    params.iter().all(declared) && declared(result)
 }
 
 /// Declare every signature-specific closure tag before any array typedef. An
@@ -1904,10 +2064,10 @@ fn validate_layouts(program: &IrProgram) -> KuResult<()> {
                     param_modes,
                     ret,
                 } if params.len() == param_modes.len()
-                    && supported_closure_field_signature(params, ret) => {}
+                    && supported_closure_field_signature(params, ret, program) => {}
                 IrType::Closure { .. } => {
                     return Err(unsupported(format!(
-                        "native C struct '{}.{}' requires a synchronous callable field signature over int, float, bool, str or null, with an optional Result return",
+                        "native C struct '{}.{}' requires a synchronous callable field signature over scalars, arrays or declared structs, with an optional Result return",
                         layout.name, field.name
                     )));
                 }
@@ -2295,7 +2455,7 @@ fn emit_struct_forward_decls(out: &mut COutput, program: &IrProgram) {
 }
 
 fn is_runtime_object_name(name: &str) -> bool {
-    name == "__ku_value" || c_object_type_name(name)
+    crate::ir::union::tagged_name(name) || c_object_type_name(name)
 }
 
 /// An array element whose ABI is available before user aggregate layouts:
@@ -2427,6 +2587,20 @@ fn emit_late_array_typedefs(out: &mut COutput, program: &IrProgram) -> KuResult<
     Ok(())
 }
 
+// Pure Task units do not have the synchronous nullable clone or its
+// failure transport. This applies transitively to every owning wrapper:
+// even an unused push body would otherwise reference a missing function.
+fn has_clone_abi(ty: &IrType, synchronous_calls: bool) -> bool {
+    if synchronous_calls {
+        return true;
+    }
+    match ty {
+        IrType::Nullable(_) => false,
+        IrType::Array(inner) | IrType::Result(inner) => has_clone_abi(inner, false),
+        _ => true,
+    }
+}
+
 /// Emit all array ownership/access helper bodies after Result and closure types
 /// are complete. Collection order is inner-before-outer, so nested arrays also
 /// see the helper definitions they call.
@@ -2434,6 +2608,7 @@ fn emit_array_helper_bodies(
     out: &mut COutput,
     program: &IrProgram,
     extra: &[IrType],
+    synchronous_calls: bool,
 ) -> KuResult<()> {
     out.check()?;
     let mut element_types = Vec::new();
@@ -2444,7 +2619,7 @@ fn emit_array_helper_bodies(
         }
     }
     for element in &element_types {
-        emit_array_helpers_for(out, element)?;
+        emit_array_helpers_for(out, element, has_clone_abi(element, synchronous_calls))?;
     }
     Ok(())
 }
@@ -2452,16 +2627,20 @@ fn emit_array_helper_bodies(
 /// Emit the `KuArray_<suffix>` helper bodies (make/clone/move/drop/get/at/len/
 /// is_empty/push/push_reuse) for one element type. The typedef is emitted separately by
 /// `emit_array_typedefs`.
-fn emit_array_helpers_for(out: &mut COutput, element: &IrType) -> KuResult<()> {
+fn emit_array_helpers_for(out: &mut COutput, element: &IrType, emit_clones: bool) -> KuResult<()> {
     out.check()?;
     let array_type = c_array_type(element)?;
     let suffix = c_type_suffix(element)?;
     let element_type = c_type(element)?;
-    let clone_element = c_clone_value(element, "array.data[index]")?;
     let drop_element = c_drop_value(element, "array->data[index]")?;
-    let clone_pushed = c_clone_value(element, "value")?;
+    // For a pointer element the slot is read-only, not the pointee.
+    let input_type = if element_type.ends_with('*') {
+        format!("{element_type} const*")
+    } else {
+        format!("const {element_type}*")
+    };
     out.push_str(&format!(
-        "static {array_type} ku_array_make_{suffix}(size_t len, const {element_type}* values) {{\n\
+        "static {array_type} ku_array_make_{suffix}(size_t len, {input_type} values) {{\n\
              \x20 {array_type} result = {{ len, NULL, len }};\n\
              \x20 if (len == 0) return result;\n\
              \x20 if (len > SIZE_MAX / sizeof({element_type})) {{ fprintf(stderr, \"array allocation is too large\\n\"); exit(1); }}\n\
@@ -2469,13 +2648,23 @@ fn emit_array_helpers_for(out: &mut COutput, element: &IrType) -> KuResult<()> {
              \x20 if (!result.data) {{ fprintf(stderr, \"array allocation failed\\n\"); exit(1); }}\n\
              \x20 memcpy(result.data, values, len * sizeof({element_type}));\n\
              \x20 return result;\n\
-             }}\n\
-             static {array_type} ku_array_clone_{suffix}({array_type} array) {{\n\
+             }}\n"
+    ));
+    let clone_element = if emit_clones {
+        let clone_element = c_clone_value(element, "array.data[index]")?;
+        out.push_str(&format!(
+        "static {array_type} ku_array_clone_{suffix}({array_type} array) {{\n\
              \x20 {array_type} result = ku_array_make_{suffix}(array.len, array.data);\n\
              \x20 for (size_t index = 0; index < result.len; index++) result.data[index] = {clone_element};\n\
              \x20 return result;\n\
-             }}\n\
-             static {array_type} ku_array_move_{suffix}({array_type}* array) {{\n\
+             }}\n"
+    ));
+        Some(clone_element)
+    } else {
+        None
+    };
+    out.push_str(&format!(
+        "static {array_type} ku_array_move_{suffix}({array_type}* array) {{\n\
              \x20 {array_type} result = *array;\n\
              \x20 *array = ({array_type}){{0}};\n\
              \x20 return result;\n\
@@ -2497,8 +2686,15 @@ fn emit_array_helpers_for(out: &mut COutput, element: &IrType) -> KuResult<()> {
              \x20 return &array->data[index];\n\
              }}\n\
              static int64_t ku_array_len_{suffix}({array_type} array) {{ return (int64_t)array.len; }}\n\
-             static bool ku_array_is_empty_{suffix}({array_type} array) {{ return array.len == 0; }}\n\
-             static {array_type} ku_array_push_{suffix}({array_type} array, {element_type} value) {{\n\
+             static bool ku_array_is_empty_{suffix}({array_type} array) {{ return array.len == 0; }}\n"
+    ));
+    let Some(clone_element) = clone_element else {
+        out.push('\n');
+        return out.check();
+    };
+    let clone_pushed = c_clone_value(element, "value")?;
+    out.push_str(&format!(
+        "static {array_type} ku_array_push_{suffix}({array_type} array, {element_type} value) {{\n\
              \x20 if (array.len == SIZE_MAX) {{ fprintf(stderr, \"array allocation is too large\\n\"); exit(1); }}\n\
              \x20 size_t len = array.len + 1;\n\
              \x20 if (len > SIZE_MAX / sizeof({element_type})) {{ fprintf(stderr, \"array allocation is too large\\n\"); exit(1); }}\n\
@@ -2770,7 +2966,7 @@ fn entry_zero_drop_temps(function: &IrFunction) -> HashSet<usize> {
             pending.extend(expr_children(expr));
         }
         let zero_is_unobservable = matches!(ty, IrType::Str | IrType::Result(_))
-            || matches!(ty, IrType::Named(name) if name == "__ku_value" || name == "__ku_error_type");
+            || matches!(ty, IrType::Named(name) if crate::ir::union::tagged_name(name) || name == "__ku_error_type");
         let target = format!("t{}", id.0);
         let is_parameter = function
             .params
@@ -3323,7 +3519,7 @@ fn emit_print(out: &mut COutput, value: &IrExpr) -> KuResult<()> {
         }
         IrType::Float => {
             out.push_str(&format!(
-                "  ku_output_printf(\"%.17g\", (double){});\n  ku_output_flush();\n",
+                "  __ku_print_float((double)({}));\n  ku_output_flush();\n",
                 c_expr(value)?
             ));
         }
@@ -3343,7 +3539,7 @@ fn emit_print(out: &mut COutput, value: &IrExpr) -> KuResult<()> {
                 c_expr(value)?
             ));
         }
-        IrType::Named(ref name) if name == "__ku_value" => {
+        IrType::Named(ref name) if crate::ir::union::tagged_name(name) => {
             out.push_str(&format!(
                 "  ku_value_print({});\n  ku_output_flush();\n",
                 c_expr(value)?
@@ -3356,6 +3552,7 @@ fn emit_print(out: &mut COutput, value: &IrExpr) -> KuResult<()> {
                 c_expr(value)?
             ));
         }
+        IrType::Named(ref n) if enum_type_name(n).is_some() => presentation::print(out, value)?,
         _ => {
             return Err(unsupported(
                 "native C prototype print supports int/float/bool/str/KuValue",
@@ -3404,11 +3601,21 @@ fn emit_terminator(
             then_block,
             else_block,
         } => {
+            // A match discriminant is itself a parenthesized equality. Keep one
+            // set of parentheses around the C condition (-Wparentheses-equality).
+            let test = c_expr(condition)?;
+            let tag_test = matches!(&condition.kind, IrExprKind::Binary {
+                op: BinaryOp::Equal, left, ..
+            } if matches!(&left.kind, IrExprKind::Call { kind:IrCallKind::Intrinsic(n),.. }
+                if n=="__ku_enum_tag"));
+            let test = if tag_test && test.starts_with('(') && test.ends_with(')') {
+                &test[1..test.len() - 1]
+            } else {
+                &test
+            };
             out.push_str(&format!(
-                "  if ({}) goto block{}; else goto block{};\n",
-                c_expr(condition)?,
-                then_block.0,
-                else_block.0
+                "  if ({test}) goto block{}; else goto block{};\n",
+                then_block.0, else_block.0
             ));
             Ok(())
         }
@@ -3571,7 +3778,13 @@ fn emit_terminator(
             emit_owned_cleanup(out, owned_locals)?;
             out.push_str("  if (__ku_timeout_unwind) __ku_handler_timeout_leave();\n");
             out.push_str("  __ku_call_depth--;\n");
-            out.push_str("  return;\n");
+            // A bare return from a null-valued function (including a
+            // lifted procedure call) still owes its caller a uint8_t.
+            if *return_type == IrType::Null {
+                out.push_str("  return 0;\n");
+            } else {
+                out.push_str("  return;\n");
+            }
             Ok(())
         }
         IrTerminator::SyncGuard {
@@ -3594,6 +3807,11 @@ fn emit_terminator(
 }
 
 fn c_expr(expr: &IrExpr) -> KuResult<String> {
+    if crate::ir::guarded_float_division(expr).is_some() {
+        return Err(unsupported(
+            "native C float division was not normalized to a guarded Temp",
+        ));
+    }
     if sync::checked_helper(expr).is_some() {
         return Err(unsupported(
             "native C dangerous integer expression was not normalized to a guarded Temp",
@@ -3681,6 +3899,13 @@ fn c_expr(expr: &IrExpr) -> KuResult<String> {
             if matches!(op, BinaryOp::Equal | BinaryOp::NotEqual)
                 && (ir_type_is_ku_value(&left.ty) || ir_type_is_ku_value(&right.ty)) =>
         {
+            if crate::ir::union::name(&left.ty).is_some()
+                || crate::ir::union::name(&right.ty).is_some()
+            {
+                if let Some(test) = equality::expression(left, *op, right)? {
+                    return Ok(test);
+                }
+            }
             let equality = if ir_type_is_ku_value(&left.ty) && ir_type_is_ku_value(&right.ty) {
                 format!("ku_value_equal({}, {})", c_expr(left)?, c_expr(right)?)
             } else {
@@ -3725,26 +3950,11 @@ fn c_expr(expr: &IrExpr) -> KuResult<String> {
                 c_expr(right)?
             ))
         }
-        IrExprKind::Binary { left, op, .. }
-            if matches!(left.ty, IrType::Array(_))
-                && matches!(op, BinaryOp::Equal | BinaryOp::NotEqual) =>
-        {
-            Err(unsupported(
-                "native C prototype does not support array equality yet",
-            ))
-        }
-        IrExprKind::Binary { left, op, .. }
-            if matches!(
-                &left.ty,
-                IrType::Named(name) if enum_type_name(name).is_some()
-            ) && matches!(op, BinaryOp::Equal | BinaryOp::NotEqual) =>
-        {
-            Err(unsupported(
-                "native C prototype does not support enum equality yet",
-            ))
-        }
         IrExprKind::Binary { left, op, right } => {
             if let Some(expression) = array_optional::equality_expr(left, *op, right)? {
+                return Ok(expression);
+            }
+            if let Some(expression) = equality::expression(left, *op, right)? {
                 return Ok(expression);
             }
             Ok(format!(
@@ -3956,6 +4166,9 @@ fn c_move_place(expr: &IrExpr) -> KuResult<Option<String>> {
 }
 
 fn c_value_expr(expr: &IrExpr) -> KuResult<String> {
+    if crate::ir::union::copy_sum(&expr.ty) {
+        return c_expr(expr);
+    }
     if let IrExprKind::Call { kind, args, .. } = &expr.kind {
         if matches!(kind, IrCallKind::Intrinsic(name) if name.starts_with("__ku_enum_payload:")) {
             return c_move_value(&expr.ty, &c_expr(expr)?);
@@ -4088,6 +4301,33 @@ fn c_borrow_is_addressable(expr: &IrExpr) -> bool {
 
 fn c_arg_value_expr(expr: &IrExpr) -> KuResult<String> {
     if let IrExprKind::Borrow(value) = &expr.kind {
+        if crate::ir::union::repack(&value.ty, &expr.ty) {
+            return sum::widen_view(value, &expr.ty);
+        }
+        if let Some(tag) = crate::ir::union::tag(&expr.ty, &value.ty) {
+            let payload = if value.ty == IrType::Null {
+                String::new()
+            } else {
+                format!(", .payload.V{tag}.item = {}", c_expr(value)?)
+            };
+            return Ok(format!(
+                "&({}){{ .tag = {tag}{payload} }}",
+                c_type(&expr.ty)?
+            ));
+        }
+        if crate::ir::union::copy_sum(&expr.ty) {
+            return ku_value_wrap(&value.ty, &c_expr(value)?);
+        }
+        if ir_type_is_ku_value(&expr.ty) && crate::ir::union::copy_sum(&value.ty) {
+            return Ok(format!("&((KuValue[]){{ {} }})[0]", c_expr(value)?));
+        }
+        if ir_type_is_ku_value(&expr.ty) && !ir_type_is_ku_value(&value.ty) {
+            if !crate::ir::union::is_scalar(&value.ty) {
+                return Err(unsupported("invalid scalar union view"));
+            }
+            let tagged = ku_value_wrap(&value.ty, &c_expr(value)?)?;
+            return Ok(format!("&((KuValue[]){{ {tagged} }})[0]"));
+        }
         if !is_c_owned_type(&value.ty) {
             return c_expr(value);
         }
@@ -4107,7 +4347,11 @@ fn c_arg_value_expr(expr: &IrExpr) -> KuResult<String> {
 }
 
 fn c_clone_expr(expr: &IrExpr) -> KuResult<String> {
+    if crate::ir::union::copy_sum(&expr.ty) {
+        return c_expr(expr);
+    }
     match &expr.ty {
+        IrType::Int | IrType::Float | IrType::Bool => c_expr(expr),
         IrType::Array(element) => Ok(format!(
             "ku_array_clone_{}({})",
             c_type_suffix(element)?,
@@ -4345,7 +4589,7 @@ fn c_type(ty: &IrType) -> KuResult<String> {
         IrType::Nullable(inner) => array_optional::nullable_type(inner),
         IrType::Named(name) if name == "__ku_error_type" => Ok("KuError".to_string()),
         IrType::Named(name) if c_object_type_name(name) => Ok("KuObject*".to_string()),
-        IrType::Named(name) if name == "__ku_value" => Ok("KuValue".to_string()),
+        IrType::Named(name) if crate::ir::union::tagged_name(name) => Ok("KuValue".to_string()),
         IrType::Named(name) if c_time_scalar_name(name) => Ok("KuTime".to_string()),
         // Stage 8a: the native HTTP server is a heap pointer shared between route
         // registration and the accept loop (never copied by value).
@@ -4385,17 +4629,25 @@ fn emit_result_forward_decls(
     extra_types: &[IrType],
 ) -> KuResult<()> {
     out.check()?;
-    emit_result_abi_phase(out, program, true, extra_types, None)
+    emit_result_abi_phase(out, program, true, extra_types, false, None)
 }
 
 fn emit_result_abi(
     out: &mut COutput,
     program: &IrProgram,
     extra_types: &[IrType],
+    synchronous_calls: bool,
     nullable_emitted: &mut HashSet<String>,
 ) -> KuResult<()> {
     out.check()?;
-    emit_result_abi_phase(out, program, false, extra_types, Some(nullable_emitted))
+    emit_result_abi_phase(
+        out,
+        program,
+        false,
+        extra_types,
+        synchronous_calls,
+        Some(nullable_emitted),
+    )
 }
 
 /// Collect Result types once per phase through the same path so the early tag
@@ -4405,6 +4657,7 @@ fn emit_result_abi_phase(
     program: &IrProgram,
     forward_decls_only: bool,
     extra_types: &[IrType],
+    synchronous_calls: bool,
     nullable_emitted: Option<&mut HashSet<String>>,
 ) -> KuResult<()> {
     out.check()?;
@@ -4624,10 +4877,14 @@ fn emit_result_abi_phase(
             "static {value_type} ku_result_take_{suffix}({result_type}* result) {{ {value_type} value = result->value; result->value = {}; result->ok = false; return value; }}\n",
             c_zero_value(inner)?
         ));
-            out.push_str(&format!(
+            // Task-only units clone nullable values through the charged frame
+            // operations. They intentionally have no synchronous nullable clone.
+            if has_clone_abi(inner, synchronous_calls) {
+                out.push_str(&format!(
             "static {result_type} ku_result_clone_{suffix}({result_type} result) {{ if (result.ok) result.value = {}; else result.error = ku_error_clone(result.error); return result; }}\n",
             c_clone_value(inner, "result.value")?
         ));
+            }
             out.push_str(&format!(
             "static void ku_result_drop_{suffix}({result_type}* result) {{ if (!result) return; if (result->ok) {{ {} }} else {{ ku_error_drop(&result->error); }} *result = ({result_type}){{0}}; }}\n",
             c_drop_value(inner, "result->value")?
@@ -5565,6 +5822,11 @@ fn collect_kuvalue_array_elements_expr(expr: &IrExpr, output: &mut Vec<IrType>) 
                     collect_kuvalue_array_element_type(&value.ty, output);
                 }
             }
+            "__ku_object_pattern_box" => {
+                if let [field] = args.as_slice() {
+                    collect_kuvalue_array_element_type(&field.ty, output);
+                }
+            }
             "object.get_or" => {
                 if let Some(default) = args.get(2) {
                     collect_kuvalue_array_element_type(&default.ty, output);
@@ -5595,7 +5857,7 @@ fn collect_kuvalue_array_element_type(ty: &IrType, output: &mut Vec<IrType>) {
 fn kuvalue_array_element_supported(ty: &IrType) -> bool {
     match ty {
         IrType::Int | IrType::Float | IrType::Bool | IrType::Str | IrType::Null => true,
-        IrType::Named(name) => c_object_type_name(name) || name == "__ku_value",
+        IrType::Named(name) => c_object_type_name(name) || crate::ir::union::tagged_name(name),
         IrType::Array(inner) | IrType::Nullable(inner) => kuvalue_array_element_supported(inner),
         _ => false,
     }
@@ -5609,7 +5871,9 @@ fn emit_object_result_helpers(out: &mut COutput, program: &IrProgram, force: boo
     if !force && !program_uses_object(program) {
         return Ok(());
     }
-    if program_uses_intrinsic(program, "__ku_object_required_field") {
+    if program_uses_intrinsic(program, "__ku_object_required_field")
+        || program_uses_intrinsic(program, "__ku_object_path_read")
+    {
         out.push_str(
             r#"static KuValue __ku_object_required_field(KuObject* object, KuString key) {
   const KuValue* found = ku_object_get(object, key);
@@ -5627,6 +5891,7 @@ fn emit_object_result_helpers(out: &mut COutput, program: &IrProgram, force: boo
 "#,
         );
     }
+    object_path::emit(out, program)?;
     if [
         "__ku_object_optional_field",
         "__ku_object_optional_field_view",
@@ -5924,7 +6189,7 @@ fn json_typed_write_call(
         IrType::Named(name) if c_object_type_name(name) => Ok(format!(
             "ku_json_write_value({output}, ku_v_object({expression}), {depth}, {error})"
         )),
-        IrType::Named(name) if name == "__ku_value" => Ok(format!(
+        IrType::Named(name) if crate::ir::union::tagged_name(name) => Ok(format!(
             "ku_json_write_value({output}, {expression}, {depth}, {error})"
         )),
         IrType::Named(name)
@@ -7718,7 +7983,7 @@ fn ku_value_wrap(ty: &IrType, expr: &str) -> KuResult<String> {
         IrType::Bool => Ok(format!("ku_v_bool({expr})")),
         IrType::Null => Ok("ku_v_null()".to_string()),
         IrType::Named(name) if c_object_type_name(name) => Ok(format!("ku_v_object({expr})")),
-        IrType::Named(name) if name == "__ku_value" => Ok(expr.to_string()),
+        IrType::Named(name) if crate::ir::union::tagged_name(name) => Ok(expr.to_string()),
         IrType::Array(element) => Ok(format!(
             "ku_v_typed_array_{}({expr})",
             c_type_suffix(element)?
@@ -7741,7 +8006,7 @@ fn ku_value_wrap(ty: &IrType, expr: &str) -> KuResult<String> {
 }
 
 fn ir_type_is_ku_value(ty: &IrType) -> bool {
-    matches!(ty, IrType::Named(name) if name == "__ku_value")
+    matches!(ty, IrType::Named(name) if crate::ir::union::tagged_name(name))
 }
 
 /// Build a non-owning KuValue view for equality. Unlike `ku_value_wrap`, this
@@ -7762,7 +8027,7 @@ fn ku_value_borrow_wrap(ty: &IrType, expr: &str) -> KuResult<Option<String>> {
         IrType::Bool => format!("ku_v_bool({expr})"),
         IrType::Null => "ku_v_null()".to_string(),
         IrType::Named(name) if c_object_type_name(name) => format!("ku_v_object({expr})"),
-        IrType::Named(name) if name == "__ku_value" => expr.to_string(),
+        IrType::Named(name) if crate::ir::union::tagged_name(name) => expr.to_string(),
         IrType::Closure {
             params,
             param_modes,
@@ -7863,11 +8128,32 @@ struct FsUsage {
     try_write: bool,
     exists: bool,
     read_dir: bool,
+    cwd: bool,
+    mkdir: bool,
+    is_file: bool,
+    file_metadata: bool,
+    kind: bool,
+    temp: bool,
+    remove: bool,
+    copy: bool,
+    rename: bool,
+    publish: bool,
 }
 
 impl FsUsage {
     fn any(self) -> bool {
-        self.read || self.try_read || self.write || self.try_write || self.exists || self.read_dir
+        self.read
+            || self.try_read
+            || self.write
+            || self.try_write
+            || self.exists
+            || self.read_dir
+            || self.cwd
+            || self.mkdir
+            || self.is_file
+            || self.file_metadata
+            || self.kind
+            || self.publish
     }
 
     fn record(&mut self, name: &str) {
@@ -7878,6 +8164,29 @@ impl FsUsage {
             "fs.try_write" => self.try_write = true,
             "fs.exists" => self.exists = true,
             "fs.read_dir" => self.read_dir = true,
+            "fs.cwd" => self.cwd = true,
+            "fs.mkdir" => self.mkdir = true,
+            "fs.size" | "fs.modified_unix" => self.file_metadata = true,
+            "fs.is_file" => self.is_file = true,
+            "fs.is_dir" => self.kind = true,
+            "fs.temp_dir" | "fs.temp_file" => {
+                self.kind = true;
+                self.temp = true;
+            }
+            "fs.remove_file" | "fs.remove_empty_dir" => {
+                self.kind = true;
+                self.remove = true;
+            }
+            "fs.move_new" => {
+                self.kind = true;
+                self.rename = true;
+            }
+            "fs.copy_new" => {
+                self.kind = true;
+                self.publish = true;
+                self.copy = true;
+            }
+            "fs.write_new" | "fs.write_pair" => self.publish = true,
             _ => {}
         }
     }
@@ -8356,6 +8665,36 @@ static KuFsNativeChar* ku_fs_native_path_with_allocator(KuString path, KuError* 
 
 "#);
 
+    if usage.cwd {
+        out.push_str(include_str!("c_fs_cwd.c"));
+    }
+    if usage.file_metadata {
+        out.push_str(include_str!("c_fs_metadata.c"));
+    }
+    if usage.is_file {
+        out.push_str(include_str!("c_fs_is_file.c"));
+    }
+    if usage.mkdir {
+        out.push_str(include_str!("c_fs_mkdir.c"));
+    }
+    if usage.publish {
+        out.push_str(include_str!("c_fs_publish.c"));
+    }
+    if usage.kind {
+        out.push_str(include_str!("c_fs_kind.c"));
+    }
+    if usage.temp {
+        out.push_str(include_str!("c_fs_temp.c"));
+    }
+    if usage.remove {
+        out.push_str(include_str!("c_fs_remove.c"));
+    }
+    if usage.rename {
+        out.push_str(include_str!("c_fs_move.c"));
+    }
+    if usage.copy {
+        out.push_str(include_str!("c_fs_copy.c"));
+    }
     if usage.read || usage.try_read {
         out.push_str(concat!(include_str!("c_fs_read.c"), "\n"));
         if usage.read {
@@ -8765,7 +9104,7 @@ static KuResult_array_str ku_fs_read_dir(KuString path) {
 }
 
 fn program_uses_object(program: &IrProgram) -> bool {
-    if calendar::uses_runtime(program) {
+    if calendar::uses_runtime(program) || presentation::needs_record_buffer(program) {
         return true;
     }
     // Stage 8b: every HTTP program carries `KuObject`-typed request fields
@@ -8798,7 +9137,7 @@ fn program_uses_object(program: &IrProgram) -> bool {
 
 fn ir_type_uses_object(ty: &IrType) -> bool {
     match ty {
-        IrType::Named(name) => c_object_type_name(name) || name == "__ku_value",
+        IrType::Named(name) => c_object_type_name(name) || crate::ir::union::tagged_name(name),
         IrType::Array(inner) | IrType::Result(inner) | IrType::Nullable(inner) => {
             ir_type_uses_object(inner)
         }
@@ -16825,6 +17164,7 @@ fn emit_main_wrapper(
     program: &IrProgram,
     fs_usage: FsUsage,
     fs_base: &NativeFsBase,
+    cli_args: bool,
 ) -> KuResult<()> {
     out.check()?;
     let Some(function) = program
@@ -16854,7 +17194,11 @@ fn emit_main_wrapper(
             value.to_owned()
         }
     };
-    out.push_str("int main(void) {\n");
+    if cli_args {
+        out.push_str("#if defined(_WIN32)\nint main(void) {\n#else\nint main(int argc, char **argv) {\n  __ku_cli_argc = argc; __ku_cli_argv = argv;\n#endif\n");
+    } else {
+        out.push_str("int main(void) {\n");
+    }
     if service {
         out.push_str("  if (!ku_service_output_start()) { fputs(\"service output initialization failed\\n\", stderr); return 1; }\n");
     }
@@ -17364,6 +17708,22 @@ fn c_string_method_expr(method: &str, args: &[IrExpr]) -> KuResult<String> {
         // Byte offsets need no scan or allocation; KuString already stores them.
         "byte_len" => Ok(format!("(int64_t)({}).len", c_expr(recv)?)),
         "chars" => Ok(format!("ku_string_chars({})", c_expr(recv)?)),
+        "split" => Ok(format!(
+            "ku_string_parts({}, {}, false)",
+            c_expr(recv)?,
+            arg(1)?
+        )),
+        "lines" => Ok(format!(
+            "ku_string_parts({}, (KuString){{0}}, true)",
+            c_expr(recv)?
+        )),
+        "index_of" => Ok(format!(
+            "ku_string_index_of({}, {})",
+            c_expr(recv)?,
+            arg(1)?
+        )),
+        "parse_float" => Ok(format!("ku_string_parse_float({})", c_expr(recv)?)),
+        "parse_int" => Ok(format!("ku_string_parse_int({})", c_expr(recv)?)),
         "contains" => Ok(format!(
             "ku_string_contains({}, {})",
             c_expr(recv)?,
@@ -17398,7 +17758,30 @@ fn c_string_method_expr(method: &str, args: &[IrExpr]) -> KuResult<String> {
     }
 }
 
+fn math_expression(method: &str, values: &[String]) -> KuResult<String> {
+    if crate::stdlib::math::arity(method) != Some(values.len()) {
+        return Err(unsupported("invalid math intrinsic or argument count"));
+    }
+    // Only method names from the shared whitelist can reach this branch.
+    let function = match method {
+        "pi" => return Ok("3.141592653589793".into()),
+        "e" => return Ok("2.718281828459045".into()),
+        "abs" => "fabs",
+        "min" => "fmin",
+        "max" => "fmax",
+        "ln" => "log",
+        "is_finite" => "isfinite",
+        "is_nan" => "isnan",
+        other => other,
+    };
+    Ok(format!("{}({})", function, values.join(", ")))
+}
+
 fn c_intrinsic_expr(name: &str, args: &[IrExpr], ty: &IrType) -> KuResult<String> {
+    if let Some(method) = name.strip_prefix("math.") {
+        let values = args.iter().map(c_expr).collect::<KuResult<Vec<_>>>()?;
+        return math_expression(method, &values);
+    }
     if let Some(expr) = interop::expression(name, args, ty)? {
         return Ok(expr);
     }
@@ -17595,6 +17978,30 @@ fn c_intrinsic_expr(name: &str, args: &[IrExpr], ty: &IrType) -> KuResult<String
             format!("{name}({object}, {key})")
         });
     }
+    if matches!(
+        name,
+        "__ku_object_path_read" | "__ku_object_path_write" | "__ku_object_path_validate"
+    ) {
+        return object_path::call(name, args, ty);
+    }
+    if name == "__ku_union_math" {
+        return sum::math(args, ty);
+    }
+    if name == "__ku_widen_sum" {
+        let [value] = args else {
+            return Err(unsupported("union widening expects a single operand"));
+        };
+        return sum::widen(value, ty);
+    }
+    if name == "__ku_union_inject" {
+        let [value] = args else {
+            return Err(unsupported("union injection requires one payload"));
+        };
+        if !ir_type_is_ku_value(ty) || !crate::ir::union::is_scalar(&value.ty) {
+            return Err(unsupported("invalid scalar union payload"));
+        }
+        return ku_value_wrap(&value.ty, &c_value_expr(value)?);
+    }
     if name == "__ku_object_pattern_box" {
         let [value] = args else {
             return Err(unsupported("object pattern default requires one value"));
@@ -17658,6 +18065,21 @@ fn c_intrinsic_expr(name: &str, args: &[IrExpr], ty: &IrType) -> KuResult<String
             c_expr(object)?,
             c_expr(key)?
         ));
+    }
+    if name == "object.get_or" && ty == &IrType::Str {
+        if let [object, key, fallback] = args {
+            if fallback.ty == IrType::Str {
+                // Both the map values and fallback are strings. The existing
+                // get_or owns its result; transfer the contained string once.
+                return Ok(format!(
+                    "ku_map_string(ku_object_get_or({}, {}, ku_v_str({})))",
+                    c_expr(object)?,
+                    c_expr(key)?,
+                    c_value_expr(fallback)?
+                ));
+            }
+        }
+        return Err(unsupported("invalid string map fallback"));
     }
     if let Some(method) = name.strip_prefix("object.") {
         let object = args
@@ -17784,6 +18206,23 @@ fn c_intrinsic_expr(name: &str, args: &[IrExpr], ty: &IrType) -> KuResult<String
         // The receiver is borrowed (c_expr, never moved): len/is_empty only read
         // it, and push clones its elements internally, returning a new array.
         match method {
+            "join" if crate::ir::is_tagged_array_join(name, args) && *ty == IrType::Str => {
+                return Ok(format!(
+                    "ku_array_join_tagged({}, {})",
+                    c_expr(receiver)?,
+                    c_expr(&args[1])?
+                ));
+            }
+            "join" if **element == IrType::Str => {
+                let sep = args
+                    .get(1)
+                    .ok_or_else(|| unsupported("array.join needs a separator"))?;
+                return Ok(format!(
+                    "ku_array_join_str({}, {})",
+                    c_expr(receiver)?,
+                    c_expr(sep)?
+                ));
+            }
             "len" => return Ok(format!("ku_array_len_{}({})", suffix, c_expr(receiver)?)),
             "is_empty" => {
                 return Ok(format!(
@@ -17853,6 +18292,12 @@ fn c_intrinsic_expr(name: &str, args: &[IrExpr], ty: &IrType) -> KuResult<String
     if let Some(expression) = time::intrinsic_expr(name, args)? {
         return Ok(expression);
     }
+    if name == "cli.args" {
+        if !args.is_empty() {
+            return Err(unsupported("native C cli.args expects no arguments"));
+        }
+        return Ok("__ku_cli_args()".to_string());
+    }
     if name == "time.now" {
         if !args.is_empty() {
             return Err(unsupported("native C time.now expects no arguments"));
@@ -17916,6 +18361,70 @@ fn c_intrinsic_expr(name: &str, args: &[IrExpr], ty: &IrType) -> KuResult<String
             ));
         }
         return Ok("ku_time_steady_millis()".to_string());
+    }
+    match (name, args) {
+        ("__ku_string_at", [text, index]) => {
+            return Ok(format!(
+                "__ku_string_at({}, {})",
+                c_expr(text)?,
+                c_expr(index)?
+            ));
+        }
+        ("cli.env", [key]) => return Ok(format!("ku_cli_env({})", c_expr(key)?)),
+        ("fs.size" | "fs.modified_unix", [path]) => {
+            return Ok(format!(
+                "ku_fs_metadata({}, {})",
+                c_expr(path)?,
+                name == "fs.size"
+            ));
+        }
+        ("fs.is_file", [path]) => return Ok(format!("ku_fs_is_file({})", c_expr(path)?)),
+        ("fs.is_dir", [p]) => return Ok(format!("ku_fs_is_dir({})", c_expr(p)?)),
+        ("fs.temp_dir" | "fs.temp_file", [p]) => {
+            return Ok(format!(
+                "ku_fs_temp({}, {})",
+                c_expr(p)?,
+                name == "fs.temp_dir"
+            ))
+        }
+        ("fs.remove_file" | "fs.remove_empty_dir", [p]) => {
+            return Ok(format!(
+                "ku_fs_remove({}, {})",
+                c_expr(p)?,
+                name == "fs.remove_empty_dir"
+            ))
+        }
+        ("fs.move_new" | "fs.copy_new", [p, q]) => {
+            return Ok(format!(
+                "ku_fs_{}_new({}, {})",
+                if name == "fs.move_new" {
+                    "move"
+                } else {
+                    "copy"
+                },
+                c_expr(p)?,
+                c_expr(q)?
+            ))
+        }
+        ("fs.cwd", []) => return Ok("ku_fs_cwd()".to_owned()),
+        ("fs.mkdir", [path]) => return Ok(format!("ku_fs_mkdir({})", c_expr(path)?)),
+        ("fs.write_new", [p, a]) => {
+            return Ok(format!(
+                "ku_fs_publish({}, {}, (KuString){{0}}, (KuString){{0}}, 1)",
+                c_expr(p)?,
+                c_expr(a)?
+            ));
+        }
+        ("fs.write_pair", [p, a, q, b]) => {
+            return Ok(format!(
+                "ku_fs_publish({}, {}, {}, {}, 2)",
+                c_expr(p)?,
+                c_expr(a)?,
+                c_expr(q)?,
+                c_expr(b)?
+            ));
+        }
+        _ => {}
     }
     if name == "fs.read" {
         let path = args
@@ -18076,6 +18585,11 @@ fn c_intrinsic_expr(name: &str, args: &[IrExpr], ty: &IrType) -> KuResult<String
         // left intact — `str(x)` borrows x), null as the literal "null".
         return match &arg.ty {
             IrType::Int => Ok(format!("ku_string_from_int({})", c_expr(arg)?)),
+            IrType::Float => Ok(format!("__ku_display_float({})", c_expr(arg)?)),
+            IrType::Named(name) if crate::ir::union::tagged_name(name) => {
+                Ok(format!("__ku_display_value({})", c_expr(arg)?))
+            }
+            IrType::Named(name) if enum_type_name(name).is_some() => presentation::enum_text(arg),
             IrType::Bool => Ok(format!("ku_string_from_bool({})", c_expr(arg)?)),
             IrType::Str => Ok(format!("ku_string_clone({})", c_expr(arg)?)),
             IrType::Null => Ok("ku_string_static((const uint8_t*)\"null\", 4)".to_string()),
@@ -18127,7 +18641,7 @@ fn c_zero_value(ty: &IrType) -> KuResult<String> {
         IrType::Bool => Ok("false".to_string()),
         IrType::Str => Ok("(KuString){0}".to_string()),
         IrType::Named(name) if c_object_type_name(name) => Ok("NULL".to_string()),
-        IrType::Named(name) if name == "__ku_value" => Ok("ku_v_null()".to_string()),
+        IrType::Named(name) if crate::ir::union::tagged_name(name) => Ok("ku_v_null()".to_string()),
         IrType::Named(name) if c_time_scalar_name(name) => Ok("(KuTime){0}".to_string()),
         IrType::Named(name) if name == "__ku_http_server" => Ok("NULL".to_string()),
         IrType::Named(name) if pg_native_suffix(name).is_some() => Ok("NULL".to_string()),
@@ -18153,7 +18667,7 @@ fn c_zero_initializer(ty: &IrType) -> KuResult<String> {
         IrType::Bool => Ok("false".to_string()),
         IrType::Str => Ok("(KuString){0}".to_string()),
         IrType::Named(name) if c_object_type_name(name) => Ok("NULL".to_string()),
-        IrType::Named(name) if name == "__ku_value" => Ok("ku_v_null()".to_string()),
+        IrType::Named(name) if crate::ir::union::tagged_name(name) => Ok("ku_v_null()".to_string()),
         IrType::Named(name) if c_time_scalar_name(name) => Ok("(KuTime){0}".to_string()),
         IrType::Named(name) if name == "__ku_http_server" => Ok("NULL".to_string()),
         IrType::Named(name) if pg_native_suffix(name).is_some() => Ok("NULL".to_string()),
@@ -18189,6 +18703,9 @@ fn c_binary(op: BinaryOp) -> &'static str {
 /// source so it is not freed twice. Mirrors the per-kind move helpers used by
 /// `c_value_expr`; copy types return the place unchanged.
 fn c_move_value(ty: &IrType, place: &str) -> KuResult<String> {
+    if crate::ir::union::copy_sum(ty) {
+        return Ok(place.to_string());
+    }
     match ty {
         IrType::Nullable(inner) if is_c_owned_type(inner) => Ok(format!(
             "__ku_nullable_move_{}(&{place})",
@@ -18229,6 +18746,9 @@ fn c_move_value(ty: &IrType, place: &str) -> KuResult<String> {
 }
 
 fn c_clone_value(ty: &IrType, expression: &str) -> KuResult<String> {
+    if crate::ir::union::copy_sum(ty) {
+        return Ok(expression.to_string());
+    }
     match ty {
         IrType::Nullable(inner) => Ok(format!(
             "__ku_nullable_clone_{}({expression})",
@@ -18273,6 +18793,9 @@ fn c_clone_value(ty: &IrType, expression: &str) -> KuResult<String> {
 }
 
 fn c_drop_value(ty: &IrType, expression: &str) -> KuResult<String> {
+    if crate::ir::union::copy_sum(ty) {
+        return Ok(String::new());
+    }
     match ty {
         IrType::Nullable(inner) => Ok(format!("__ku_nullable_drop_{}(&{expression});", c_type_suffix(inner)?)),
         IrType::Named(name) if name == "__ku_pg_capture" => Ok(format!("ku_task_pg_capture_drop(&{expression});")),
@@ -18339,6 +18862,11 @@ fn c_ident(name: &str) -> String {
     // references. Escaping the prefix itself keeps the mapping one-to-one
     // for otherwise valid C identifiers.
     if output.starts_with(ESCAPE_PREFIX)
+        // The shared float formatter defines functions, a typedef and macros
+        // in the same translation unit, even without a JSON import.
+        || output.starts_with("ku_dtoa_")
+        || output.starts_with("KU_DTOA_")
+        || output == "KuDtoaBig"
         || matches!(
             output.as_str(),
             "auto" | "break" | "case" | "char" | "const" | "continue" | "default" | "do"
@@ -18350,8 +18878,12 @@ fn c_ident(name: &str) -> String {
                 | "_Static_assert" | "_Thread_local"
                 // Names supplied as macros by the runtime's standard headers.
                 | "bool" | "true" | "false" | "NULL" | "EOF" | "stdin" | "stdout" | "stderr"
+                | "errno" | "NAN" | "INFINITY" | "HUGE_VAL" | "SIZE_MAX" | "INT_MAX" | "INT_MIN"
+                | "INT64_MIN" | "INT64_MAX" | "UINT64_MAX" | "CLOCKS_PER_SEC" | "RAND_MAX"
                 // Standard functions used by emitted control flow and closures.
                 | "abort" | "exit" | "malloc" | "free" | "fprintf" | "fputc"
+                // GNU string.h and POSIX libgen.h declare these path functions.
+                | "basename" | "dirname"
         )
     {
         output.insert_str(0, ESCAPE_PREFIX);
@@ -18380,6 +18912,9 @@ fn c_array_type(element: &IrType) -> KuResult<String> {
 }
 
 fn c_type_suffix(ty: &IrType) -> KuResult<String> {
+    if crate::ir::union::copy_sum(ty) {
+        return Ok("copy_sum".into());
+    }
     match ty {
         IrType::Named(name) if name == "__ku_pg_capture" => Ok("pg_capture".into()),
         IrType::Int => Ok("int".to_string()),
@@ -18434,6 +18969,9 @@ fn unsupported(message: impl Into<String>) -> KuError {
 }
 
 fn is_c_owned_type(ty: &IrType) -> bool {
+    if crate::ir::union::copy_sum(ty) {
+        return false;
+    }
     match ty {
         IrType::Str | IrType::Array(_) | IrType::Result(_) | IrType::Closure { .. } => true,
         IrType::Nullable(inner) => is_c_owned_type(inner),
@@ -18594,7 +19132,7 @@ fn emit_drop_expr(out: &mut COutput, ty: &IrType, expression: &str) -> KuResult<
             out.push_str(&format!("  ku_value_drop(&{expression});\n"));
             Ok(())
         }
-        IrType::Named(name) if c_time_scalar_name(name) => Ok(()),
+        IrType::Named(name) if c_time_scalar_name(name) || crate::ir::union::copy_sum(ty) => Ok(()),
         // Stage 8a: the HTTP server outlives every local (freed by the accept loop,
         // or reclaimed at process exit), so a local scope drop is a no-op.
         IrType::Named(name) if name == "__ku_http_server" => Ok(()),
@@ -18640,6 +19178,9 @@ fn emit_drop_expr(out: &mut COutput, ty: &IrType, expression: &str) -> KuResult<
 /// A field whose type carries no ownership (a plain bitwise copy) needs no clone
 /// or drop.
 fn is_copy_ir_type(ty: &IrType) -> bool {
+    if crate::ir::union::copy_sum(ty) {
+        return true;
+    }
     matches!(ty, IrType::Nullable(inner) if is_copy_ir_type(inner))
         || matches!(
             ty,

@@ -1,0 +1,124 @@
+import { Op } from "./numeric.ku"
+import { PgParents, PgDefinition, PgFunction } from "./pg_tree.ku"
+import { PgServiceFacts } from "./pg_service.ku"
+import { PgBytes, PgStatic } from "./pg_operands.ku"
+import { BlockRoot, BlockType } from "./pg_slots.ku"
+import { FrontShape, FrontPlain, FrontLiteral, FrontBranch, FrontLayout, FrontUsed } from "./front_shape.ku"
+
+// Conditions operate on the scalar copies published by the outer await.
+// No evaluating user code in the bridge or moving strings to test truthiness.
+fn frontTerm(&ops:[Op],&up:[int],&s:FrontShape,node:int):str! {
+    i=node
+    sign=""
+    if (FrontPlain(ops[node],"Unary",1) && ops[node].text=="!") {
+        i=ops[node].args[0]
+        sign="!"
+    }
+    if (FrontPlain(ops[i],"Bool",0) && (ops[i].text=="true" || ops[i].text=="false"))
+        return ok(sign+ops[i].text.clone())
+    if (!FrontPlain(ops[i],"Variable",0)) fail "front expected boolean projection"
+    at=PgDefinition(ops,up,i)
+    for k in s.fields.len() {
+        slot=ops[s.proc].body[k+1]
+        if (at!=slot) continue
+        if (BlockType(ops,up,i)?!="bool") fail "front non-boolean projection"
+        return ok(sign+"s->s"+str(slot))
+    }
+    fail "front unresolved condition"
+}
+
+fn frontGuard(&ops:[Op],&up:[int],&s:FrontShape,node:int):str! {
+    if (ops[node].kind!="Binary") return frontTerm(ops,up,s,node)
+    if ((ops[node].text!="&&" && ops[node].text!="||") || ops[node].args.len()!=1 ||
+        ops[node].body.len()!=1 || ops[node].other.len()!=0) fail "front invalid condition"
+    left=frontTerm(ops,up,s,ops[node].args[0])?
+    right=frontTerm(ops,up,s,ops[node].body[0])?
+    return ok("("+left+ops[node].text.clone()+right+")")
+}
+
+fn frontBind(&ops:[Op],&up:[int],&s:FrontShape,i:int):str! {
+    value=FrontLiteral(ops,i)?
+    slot=BlockRoot(ops,up,i)?
+    if (slot==s.status && ops[value].kind=="Int")
+        return ok("    b->v"+str(slot)+"=INT64_C("+str(ops[value].value)+");\n")
+    if (slot!=s.message || ops[value].kind!="String") fail "front invalid response assignment"
+    data=PgBytes(value,ops[value].text)?
+    return ok(data+"    b->v"+str(slot)+"="+PgStatic(value)+";\n")
+}
+
+// Strings overwritten here are always static. Build dynamic state only
+// inside the selected business block, after the guard evaluated to true.
+fn frontSequence(&ops:[Op],&up:[int],&s:FrontShape):str! {
+    start=s.fields.len()+1
+    body=ops[s.proc].body.clone()
+    code=frontBind(ops,up,s,body[start])?
+    code+=frontBind(ops,up,s,body[start+1])?
+    for i in body.len() {
+        if (i<start+2) continue
+        branch=body[i]
+        FrontBranch(ops[branch])?
+        cond=frontGuard(ops,up,s,ops[branch].args[0])?
+        count=ops[branch].body.len()
+        if (branch==s.branch) {
+            count=count-1
+            code+="    *run="+cond.clone()+";\n    if (*run) {\n"
+        } else code+="    if ("+cond.clone()+") {\n"
+        for k in count {
+            code+=frontBind(ops,up,s,ops[branch].body[k])?
+            if (code.byte_len()>1048576) fail "front code too large"
+        }
+        if (branch==s.branch) return ok(code)
+        code+="    }\n"
+    }
+    fail "front missing query arm"
+}
+
+// No allocation and no credit changes. An invalid guard never touches a
+// DB operation. Its projections remain with the original await owner.
+fn frontEmit(&ops:[Op],&up:[int],&s:FrontShape):str! {
+    proc=str(s.proc)
+    code="static inline uint32_t ku_stage_pg_front_"+proc.clone()+"_take(KuStageOuter_"+str(s.node)+" *s,KuTaskAdapterHostV1 *h,KuStagePgBlock_"+proc.clone()+" *b,bool *run) {\n"
+    code+="    if (!s || !b || !run || !ku_task_host_net_valid(h) ||\n        ku_task_frame_ranges_overlap(s,sizeof(*s),b,sizeof(*b)) ||\n        ku_task_frame_ranges_overlap(s,sizeof(*s),run,sizeof(*run)) ||\n        ku_task_frame_ranges_overlap(b,sizeof(*b),run,sizeof(*run))) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n"
+    code+="    if (s->w.phase!=KU_AWAIT_SUCCESS || !ku_stage_await_owner(&s->w,h) ||\n        s->edge!=-2 || !s->retained.ok || s->exit_class!=KU_TASK_EXIT_USER_RESULT ||\n        s->w.child.tag || s->w.receipt.driver || h->wait->driver || h->blocking->pool || h->blocking->charged_bytes ||\n        b->pc || b->rows.owner.control || b->rows.wait.phase || !ku_stage_pg_blank(b->v"
+    code+=str(s.message)
+    code+=") || !ku_stage_pg_blank(b->error.domain) || !ku_stage_pg_blank(b->error.code) || !ku_stage_pg_blank(b->error.message)) return KU_TASK_DRIVER_INVALID_STATE;\n"
+    moves=""
+    for i in s.fields.len() {
+        slot=ops[s.proc].body[i+1]
+        field=s.fields[i]
+        ty=ops[ops[field].args[0]].text.clone()
+        used=FrontUsed(ops,up,s,slot,ty)?
+        if (!used) continue
+        dst="b->v"+str(slot)
+        src="s->s"+str(slot)
+        if (ty=="str") {
+            code+="    if (!ku_stage_pg_blank("+dst.clone()+")) return KU_TASK_DRIVER_INVALID_STATE;\n"
+            moves+="        "+dst.clone()+"=ku_string_move(&"+src.clone()+");\n"
+        } else if (ty=="bool" || ty=="int") moves+="        "+dst.clone()+"="+src.clone()+";\n"
+        else fail "front unsupported value"
+    }
+    code+="    if (ku_task_control_atomic_load(&h->control->phase)!=KU_TASK_CONTROL_LIVE) return KU_TASK_DRIVER_PENDING;\n"
+    code+=frontSequence(ops,up,s)?
+    code+=moves
+    code+="    } else b->pc=9002u;\n    s->w.phase=KU_AWAIT_DRAIN;\n    return KU_TASK_DRIVER_OK;\n}\n"
+    return ok(code)
+}
+
+fn PgFrontCode(&ops:[Op]):str! {
+    up=PgParents(ops)?
+    facts=PgServiceFacts(ops)?
+    code=""
+    for i in ops.len() {
+        if (ops[i].kind!="Await") continue
+        proc=PgFunction(ops,up,i)
+        active=false
+        for k in facts.len() {
+            if (facts[k].suspended && facts[k].procedure==proc) active=true
+        }
+        if (!active) continue
+        s=FrontLayout(ops,up,facts,i)?
+        code+=frontEmit(ops,up,s)?
+        if (code.byte_len()>1048576) fail "front code too large"
+    }
+    return ok(code)
+}

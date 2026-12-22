@@ -1,0 +1,161 @@
+// Suffix of an async response-producing handler. Require a lexical owner
+// with a concrete slot in the same PG try block, no implicit captures.
+import { Op } from "./numeric.ku"
+import { PgDefinition, PgDefines, PgFunction, PgOuter, UnderPgRegion } from "./pg_tree.ku"
+import { BlockRoot, BlockType } from "./pg_slots.ku"
+
+struct PgEndShape {
+    status:int
+    body:int
+    key:int
+    value:int
+}
+
+fn EndPlain(&node:Op,&kind:str,count:int):bool {
+    return node.kind==kind && node.args.len()==count && node.body.len()==0 && node.other.len()==0
+}
+
+fn endHttp(&ops:[Op],&up:[int],ns:int):null! {
+    if (!EndPlain(ops[ns],"Variable",0) || PgDefinition(ops,up,ns)>=0)
+        fail "end expected unshadowed HTTP namespace"
+    found=false
+    for d in ops[ops.len()-1].args.clone() {
+        if (ops[d].kind!="Import") {
+            if (ops[d].text=="ok" || ops[d].text=="HttpResponse" || ops[d].text=="HttpRequest" ||
+                ops[d].text==ops[ns].text) fail "end ambiguous declaration"
+            continue
+        }
+        for n in ops[d].args.clone() {
+            if (ops[n].text=="ok" || ops[n].text=="HttpResponse" || ops[n].text=="HttpRequest")
+                fail "end ambiguous import"
+            if (ops[n].text!=ops[ns].text) continue
+            direct=ops[d].text=="std.http" && EndPlain(ops[n],"ImportNamespace",0)
+            grouped=ops[d].text=="std" && ops[n].text=="http" && EndPlain(ops[n],"ImportName",0)
+            if (found || (!direct && !grouped)) fail "end ambiguous HTTP import"
+            found=true
+        }
+    }
+    if (!found) fail "end missing HTTP import"
+    return ok(null)
+}
+
+fn endResult(&ops:[Op],&up:[int],node:int,owner:int):null! {
+    if (!EndPlain(ops[node],"Return",1)) fail "end expected final return"
+    call=ops[node].args[0]
+    if (!EndPlain(ops[call],"Call",2)) fail "end expected result constructor"
+    callee=ops[call].args[0]
+    if (!EndPlain(ops[callee],"Variable",0) || ops[callee].text!="ok" || PgDefinition(ops,up,callee)>=0)
+        fail "end expected builtin ok"
+    result=ops[call].args[1]
+    if (!EndPlain(ops[result],"Variable",0) || PgDefinition(ops,up,result)!=owner)
+        fail "end wrong result owner"
+    return ok(null)
+}
+
+fn endHeader(&ops:[Op],&up:[int],node:int,owner:int):int! {
+    if (!EndPlain(ops[node],"AssignTarget",2)) fail "end expected one header assignment"
+    left=ops[node].args[0]
+    right=ops[node].args[1]
+    if (!EndPlain(ops[left],"Index",2) || !EndPlain(ops[right],"String",0))
+        fail "end expected indexed literal header"
+    field=ops[left].args[0]
+    key=ops[left].args[1]
+    if (!EndPlain(ops[key],"String",0) || !EndPlain(ops[field],"Field",1) || ops[field].text!="headers")
+        fail "end invalid header key or projection"
+    base=ops[field].args[0]
+    if (!EndPlain(ops[base],"Variable",0) || PgDefinition(ops,up,base)!=owner)
+        fail "end wrong header owner"
+    return ok(key)
+}
+
+// The preceding checked block and JSON emitter own the full validation of
+// these expressions. Check the kind of *every* path that can reach the tail.
+fn endWrite(&ops:[Op],&up:[int],rhs:int,body:bool):null! {
+    if (!body) {
+        if (EndPlain(ops[rhs],"Int",0)) return ok(null)
+        if (EndPlain(ops[rhs],"Variable",0)) {
+            kind=BlockType(ops,up,rhs)?
+            if (kind=="int") return ok(null)
+        }
+        fail "end non-integer status write"
+    }
+    if (EndPlain(ops[rhs],"String",0)) return ok(null)
+    if (!EndPlain(ops[rhs],"TryUnwrap",1)) fail "end expected owned text write"
+    call=ops[rhs].args[0]
+    if (!EndPlain(ops[call],"Call",2)) fail "end unchecked body call"
+    field=ops[call].args[0]
+    if (!EndPlain(ops[field],"Field",1) || ops[field].text!="encode" ||
+        ops[ops[call].args[1]].kind!="ObjectLiteral") fail "end unchecked body encoder"
+    ns=ops[field].args[0]
+    if (!EndPlain(ops[ns],"Variable",0) || ops[ns].text!="json" || PgDefinition(ops,up,ns)>=0)
+        fail "end shadowed body encoder"
+    return ok(null)
+}
+
+fn endSlot(&ops:[Op],&up:[int],at:int,proc:int,region:int,body:bool):int! {
+    if (!EndPlain(ops[at],"Variable",0)) fail "end expected local response operand"
+    root=BlockRoot(ops,up,at)?
+    want="int"
+    if (body) want="str"
+    initial=ops[root].args[0]
+    if (body && !EndPlain(ops[initial],"String",0)) fail "end wrong response operand"
+    if (!body && !EndPlain(ops[initial],"Int",0)) fail "end wrong response operand"
+    ty=BlockType(ops,up,at)?
+    if (up[root]!=proc+1 || PgDefinition(ops,up,at)!=root || ty!=want)
+        fail "end wrong response operand"
+    present=false
+    for i in proc {
+        if (i<=root || i==at || ops[i].text!=ops[at].text) continue
+        if (ops[i].kind=="Variable") fail "end additional use of response operand"
+        if (ops[i].kind=="CompoundAssign") fail "end partial response update"
+        if (!PgDefines(ops[i])) continue
+        if (i>=at || !EndPlain(ops[i],"Assign",1) || PgFunction(ops,up,i)!=proc)
+            fail "end shadowed response slot"
+        if (BlockRoot(ops,up,i)?!=root) fail "end distinct response binding"
+        rhs=ops[i].args[0]
+        endWrite(ops,up,rhs,body)?
+        if (UnderPgRegion(up,region+1,i)) present=true
+        else if (ops[rhs].kind!="String" && ops[rhs].kind!="Int") fail "end nonliteral prelude write"
+    }
+    if (!present) fail "end operand missing from PG frame"
+    return ok(root)
+}
+
+fn PgEndLayout(&ops:[Op],&up:[int],proc:int,handler:int):PgEndShape! {
+    n=ops[proc].body.len()
+    if (ops[proc].kind!="AsyncFunction" || ops[proc].args.len()!=2 || n<4 ||
+        ops[proc].other.len()!=0) fail "end invalid handler signature"
+    param=ops[proc].args[0]
+    res=ops[proc].args[1]
+    if (!EndPlain(ops[param],"Parameter",1) || ops[param].value!=0 ||
+        !EndPlain(ops[res],"TypeResult",1)) fail "end expected owned request and checked result"
+    req=ops[param].args[0]
+    ty=ops[res].args[0]
+    if (!EndPlain(ops[req],"TypeName",0) || ops[req].text!="HttpRequest" ||
+        !EndPlain(ops[ty],"TypeName",0) || ops[ty].text!="HttpResponse") fail "end wrong HTTP types"
+    branch=ops[proc].body[n-4]
+    block=PgOuter(up,handler)
+    if (block<0 || ops[block].kind!="Try" || ops[block].body.len()!=1 ||
+        ops[block].other.len()!=1 || ops[block].other[0]!=handler ||
+        ops[branch].kind!="If" || ops[branch].body.len()==0 || ops[branch].other.len()!=0 ||
+        ops[branch].body[ops[branch].body.len()-1]!=block) fail "end expected terminal guarded PG block"
+    region=ops[block].body[0]
+    if (ops[region].kind!="TryBody") fail "end invalid PG scope"
+    owner=ops[proc].body[n-3]
+    if (!EndPlain(ops[owner],"Assign",1) || ops[owner].text=="" || ops[owner].text=="ok" ||
+        PgDefinition(ops,up,owner)>=0) fail "end expected fresh response binding"
+    call=ops[owner].args[0]
+    if (!EndPlain(ops[call],"Call",3)) fail "end expected response call"
+    field=ops[call].args[0]
+    if (!EndPlain(ops[field],"Field",1) || ops[field].text!="text") fail "end expected HTTP text"
+    ns=ops[field].args[0]
+    endHttp(ops,up,ns)?
+    if (ops[ns].text==ops[owner].text) fail "end namespace collision"
+    // Check the projection before counting secondary reads of its operands.
+    write=ops[proc].body[n-2]
+    key=endHeader(ops,up,write,owner)?
+    status=endSlot(ops,up,ops[call].args[1],proc,region,false)?
+    body=endSlot(ops,up,ops[call].args[2],proc,region,true)?
+    endResult(ops,up,ops[proc].body[n-1],owner)?
+    return ok(PgEndShape{status:status,body:body,key:key,value:ops[write].args[1]})
+}

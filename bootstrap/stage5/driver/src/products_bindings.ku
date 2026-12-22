@@ -1,0 +1,395 @@
+import { bytes } from "std"
+import { Op, Immutable } from "./numeric.ku"
+import { TypeAt, Lookup, Element, Members, CopyType, SignatureAt, ParamIds, TypeVar } from "./products_types.ku"
+import { Lowering, Product, Find, Fresh, Put, Take, Bind, FieldPlace, RestoreFields, Key, IndexOfKey, ViewAs, Combine } from "./products_values.ku"
+
+// A formal parameter or typed local hides its outer namesake. Check at
+// closure creation, even for a callback later packed in an aggregate.
+fn freeInBlock(&ops:[Op],&items:[int],&name:str,depth:int):bool! {
+    for at in items.clone() {
+        if (freeInNode(ops,at,name,depth)?) return ok(true)
+        if ((ops[at].kind=="VarDecl" || ops[at].kind=="Function") && ops[at].text==name) return ok(false)
+    }
+    return ok(false)
+}
+
+fn freeInNode(&ops:[Op],i:int,&name:str,depth:int):bool! {
+    if (depth>64) fail "capture analysis nesting limit exceeded"
+    n=ops[i].clone()
+    if (n.kind=="Variable" || n.kind=="Assign") {
+        if (n.text==name) return ok(true)
+    }
+    if (n.kind=="FunctionExpr" || n.kind=="Function") {
+        for p in ParamIds(ops,i) {
+            if (ops[p].text==name) return ok(false)
+        }
+    }
+    for item in n.args {
+        if (freeInNode(ops,item,name,depth+1)?) return ok(true)
+    }
+    if (n.kind=="For" && n.text==name) return ok(false)
+    if (freeInBlock(ops,n.body,name,depth+1)?) return ok(true)
+    return freeInBlock(ops,n.other,name,depth+1)
+}
+
+fn ProductCallback(s:Lowering,&ops:[Op],i:int,local:bool):Lowering! {
+    t=TypeVar(ops,i)?
+    sig=SignatureAt(ops,i,t,t)?
+    v=Fresh(sig)
+    v.function=i
+    v.form="callback"
+    if (local) {
+        candidates=s.scope.captured.clone()
+        for cell in s.scope.locals.clone() { candidates=candidates.push(cell) }
+        for cell in candidates {
+            name=s.cells[cell].name.clone()
+            if (Find(s,name)!=cell) continue
+            free=freeInNode(ops,i,name,0)?
+            if (!free) continue
+            if (s.cells[cell].view) fail "cannot capture borrowed parameter '"+name+"'"
+            if (s.cells[cell].moved) fail "cannot capture moved value"
+            v.ids=v.ids.push(cell)
+        }
+    }
+    return Put(s,v,i)
+}
+
+fn ProductProjectIndex(&s:Lowering, base:int, key:int):int! {
+    if (s.pool[base].ty.ends_with("!")) fail "cannot index a result"
+    if (Members(s.pool[base].ty).len()!=1) fail "narrow the indexed value before access"
+    k=s.pool[key].clone()
+    if (!k.fixed) fail "index needs runtime bounds checking"
+    if (s.pool[base].form=="object") {
+        if (k.ty!="str") fail "expected field name"
+        position=IndexOfKey(s.pool[base],k.literal)
+        if (position<0) fail "missing object key: "+k.literal
+        return ok(position)
+    }
+    if (s.pool[base].form!="array" || k.ty!="int") fail "invalid array read"
+    parsed=json.decode(k.literal)?
+    pos=parsed.as_int()?
+    if (pos<0 || pos>=s.pool[base].ids.len()) fail "array index outside known shape"
+    return ok(pos)
+}
+
+// Only traverse identifier paths here. Calls and indexed projections must
+// run through expr exactly once, respecting side effects and array borrows.
+fn ProductStaticRead(s:Lowering,&ops:[Op],i:int,move:bool):Lowering! {
+    fields:[str]=[]
+    at=i
+    for edge in ops.len() {
+        if (ops[at].kind!="Field") break
+        if (fields.len()>=32 || edge+1==ops.len()) fail "field access exceeds nesting limit"
+        fields=fields.push(ops[at].text.clone())
+        at=ops[at].args[0]
+    }
+    if (ops[at].kind=="Variable") {
+        slot=Find(s,ops[at].text)
+        if (slot>=0) return FieldPlace(s,slot,fields,move)
+    }
+    s.last=-1
+    return ok(s)
+}
+
+fn ProductAccess(seed:Lowering,&ops:[Op],i:int,move:bool,&expr:fn(Lowering,&[Op],int,bool,str):Lowering!):Lowering! {
+    s=seed
+    n=ops[i].clone()
+    if (n.kind=="Field") {
+        s=ProductStaticRead(s,ops,i,move)?
+        if (s.last>=0) return ok(s)
+    }
+    s=expr(s,ops,n.args[0],false,"")?
+    base=s.last
+    which=0
+    if (n.kind=="Field") {
+        if (s.pool[base].form=="array" || s.pool[base].function>=0) fail "expected record"
+        which=Key(s.pool[base],n.text)?
+    } else {
+        s=expr(s,ops,n.args[1],false,"")?
+        if (s.pool[base].ty=="KuValue") fail "cannot index KuValue without a checked read"
+        which=ProductProjectIndex(s,base,s.last)?
+    }
+    s.last=s.pool[base].ids[which]
+    if (move && !CopyType(s.pool[s.last].ty)) fail "cannot move out of a projection without clone"
+    return ok(s)
+}
+
+// The IDs of a closure name captured cells; other products contain
+// value IDs. Follow both kinds of edge before publishing a new value.
+// A seen set bounds the walk even with shared aggregate children.
+fn checkCapturePath(&s:Lowering,slot:int,id:int):null! {
+    if (s.pool[id].ids.len()==0) return ok(null)
+    seen:[bool]=[]
+    count=s.pool.len()
+    for i in count { seen=seen.push(i==id) }
+    todo=[id]
+    // Mark each value before enqueueing it. Even with shared children
+    // and back edges, no more than count distinct values can be pending.
+    for cursor in count {
+        if (cursor>=todo.len()) break
+        at=todo[cursor]
+        for edge in s.pool[at].ids.clone() {
+            next=edge
+            if (s.pool[at].function>=0) {
+                if (edge==slot) fail "E0904 cannot create closure reference cycle involving '"+s.cells[slot].name.clone()+"'"
+                next=s.cells[edge].value
+            }
+            if (!seen[next]) {
+                seen[next]=true
+                todo=todo.push(next)
+            }
+        }
+    }
+    return ok(null)
+}
+
+// Match the native check for pure selectors. A call or another
+// effectful key needs its receiver validated before it can run.
+fn pureSelector(&ops:[Op],i:int,depth:int):bool! {
+    if (depth>64) fail "key nesting limit exceeded"
+    kind=ops[i].kind.clone()
+    if (kind=="Variable" || kind=="String" || kind=="Int" || kind=="Bool" || kind=="Float" || kind=="Null") return ok(true)
+    if (kind!="Field" && kind!="Unary" && kind!="Binary" && kind!="Index") return ok(false)
+    for child in ops[i].args.clone() {
+        pureChild=pureSelector(ops,child,depth+1)?
+        if (!pureChild) return ok(false)
+    }
+    return ok(true)
+}
+
+// Aggregate assignment creates a new compile-time path. Earlier reads and
+// explicit source clones keep their own field/element values.
+fn ProductUpdate(seed:Lowering,&ops:[Op],i:int,&expr:fn(Lowering,&[Op],int,bool,str):Lowering!):Lowering! {
+    s=seed
+    target=ops[i].args[0]
+    at=target
+    chain:[int]=[]
+    // After 32 selectors a valid destination must already be at
+    // its variable. A remaining Field or Index is still too deep.
+    for level in 32 {
+        if (ops[at].kind!="Index" && ops[at].kind!="Field") break
+        chain=chain.push(at)
+        at=ops[at].args[0]
+    }
+    if (ops[at].kind!="Variable" || chain.len()==0) fail "invalid destination"
+    slot=Find(s,ops[at].text)
+    if (slot<0 || !s.cells[slot].writable || s.cells[slot].moved || s.cells[slot].readers!=0) fail "invalid destination owner"
+    if (s.cells[slot].view) fail "cannot write through a borrowed parameter"
+    bases:[int]=[]
+    indices:[int]=[]
+    base=s.cells[slot].value
+    // For object writes Ku evaluates the RHS before computing any key.
+    // Keep its value ID while evaluating keys; a moved key is no longer live.
+    saved=-1
+    // A single constant string has no evaluation effects or borrow.
+    // Keep its original position in the IR and generated C.
+    literalKey=chain.len()==1 && ops[target].kind=="Index" && ops[ops[target].args[1]].kind=="String"
+    if (!literalKey && ops[target].kind=="Index" && s.pool[base].form=="object") {
+        s=expr(s,ops,ops[i].args[1],true,"")?
+        saved=s.last
+        if (s.cells[slot].moved || s.cells[slot].value!=base) fail "destination moved or changed during assignment"
+    }
+    added=""
+    missing=-1
+    for j in chain.len() {
+        k=chain[chain.len()-j-1]
+        p=0
+        if (missing>=0 && ops[k].kind!="Index") fail "missing intermediate object field"
+        if (ops[k].kind=="Field") p=Key(s.pool[base],ops[k].text)?
+        else {
+            pure=true
+            if (missing>=0 && k==target) pure=pureSelector(ops,ops[k].args[1],0)?
+            if (!pure) {
+                if (missing+1==j) s.code+="    ku_n_fail(\"object has no key\");\n"
+                else s.code+="    ku_n_fail(\"missing object field or invalid field receiver\");\n"
+            }
+            s=expr(s,ops,ops[k].args[1],false,"")?
+            if (missing>=0) {
+                if (s.pool[s.last].ty!="str") fail "expected field name"
+                continue
+            }
+            if (s.pool[base].ty=="KuValue" || s.pool[base].ty.ends_with("!")) fail "cannot index opaque destination"
+            if (s.pool[base].form=="object") {
+                item=s.pool[s.last].clone()
+                if (item.ty!="str" || !item.fixed) fail "expected a proven string key"
+                p=IndexOfKey(s.pool[base],item.literal)
+                if (p<0) {
+                    if (k==target) added=item.literal.clone()
+                    else missing=j
+                }
+            } else {
+                p=ProductProjectIndex(s,base,s.last)?
+            }
+        }
+        bases=bases.push(base)
+        indices=indices.push(p)
+        if (p>=0) base=s.pool[base].ids[p]
+    }
+    // No implicit parent creation. Type-check all selectors even when
+    // validation stops the generated program before the last selector.
+    if (missing>=0) {
+        if (saved<0 || s.task || s.cells[slot].moved || s.cells[slot].value!=bases[0]) fail "invalid object path"
+        s.code+="    ku_n_fail(\"missing object field or invalid field receiver\");\n"
+        return ok(s)
+    }
+    ty=s.pool[base].ty.clone()
+    parent=bases[bases.len()-1]
+    if (s.pool[parent].form=="object") {
+        if (ops[target].kind=="Index") ty=""
+        else ty=s.pool[s.pool[parent].declared[indices[indices.len()-1]]].ty.clone()
+    }
+    if (saved>=0) s.last=saved
+    else s=expr(s,ops,ops[i].args[1],true,ty.clone())?
+    if (s.cells[slot].moved || s.cells[slot].value!=bases[0]) fail "destination changed during assignment"
+    s=ViewAs(s,ty,i)?
+    checkCapturePath(s,slot,s.last)?
+    if (s.cells[slot].partial.len()!=0) {
+        path=""
+        for j in chain.len() {
+            k=chain[chain.len()-j-1]
+            if (ops[k].kind!="Field" || s.pool[bases[j]].form=="object") {
+                // A write inside a container cannot restore its parent.
+                path+="[]"
+                break
+            }
+            path+=ops[k].text.clone()+"."
+        }
+        s=RestoreFields(s,slot,path)?
+    }
+    for j in indices.len() {
+        k=indices.len()-1-j
+        original=s.pool[bases[k]].clone()
+        if (indices[k]<0) {
+            original=ProductAppendMember(original,added.clone(),s.last,-1)?
+        } else {
+            original.ids[indices[k]]=s.last
+        }
+        s=Put(s,original,i)?
+    }
+    s.cells[slot].value=s.last
+    return ok(s)
+}
+
+fn later(&left:str,&right:str):bool! {
+    a=bytes.from_str(left.clone())?
+    b=bytes.from_str(right.clone())?
+    for i in a.len() {
+        if (i>=b.len()) return ok(true)
+        x=a.get(i)?
+        y=b.get(i)?
+        if (x!=y) return ok(x>y)
+    }
+    return ok(false)
+}
+
+fn ProductAppendMember(v:Product,name:str,id:int,declared:int):Product! {
+    k=v.keys.len()
+    // Move each column out once. A failed comparison still owns all three
+    // locals, and the product keeps its non-column fields throughout.
+    keys=v.keys
+    keys=keys.push(name)
+    ids=v.ids
+    ids=ids.push(id)
+    origins=v.declared
+    origins=origins.push(declared)
+    while (k>0 && later(keys[k-1],keys[k])?) {
+        back=keys[k-1].clone()
+        prev=ids[k-1]
+        ty=origins[k-1]
+        origins[k-1]=origins[k]
+        origins[k]=ty
+        keys[k-1]=keys[k].clone()
+        ids[k-1]=ids[k]
+        keys[k]=back
+        ids[k]=prev
+        k-=1
+    }
+    v.keys=keys
+    v.ids=ids
+    v.declared=origins
+    return ok(v)
+}
+
+fn ProductAssemble(seed:Lowering,&ops:[Op],i:int,&hint:str,&expr:fn(Lowering,&[Op],int,bool,str):Lowering!):Lowering! {
+    s=seed
+    n=ops[i].clone()
+    if (n.kind=="Array") {
+        child=""
+        if (hint.starts_with("[")) {
+            alternatives=Members(hint)
+            if (alternatives.len()==1) child=Element(hint)?
+        }
+        arrayVal=Fresh("")
+        arrayVal.form="array"
+        for item in n.args {
+            s=expr(s,ops,item,true,child.clone())?
+            if (child=="") child=s.pool[s.last].ty.clone()
+            s=ViewAs(s,child.clone(),item)?
+            arrayVal.ids=arrayVal.ids.push(s.last)
+        }
+        if (child=="") child="never"
+        arrayVal.ty="["+child+"]"
+        return Put(s,arrayVal,i)
+    }
+    def=-1
+    typeName="object"
+    if (n.kind=="StructLiteral") {
+        def=Lookup(ops,n.text)
+        if (def<0 || ops[def].kind!="Struct") fail "unknown structure"
+        if (n.args.len()!=ops[def].args.len()) fail "missing or excess field"
+        typeName=n.text.clone()
+    }
+    v=Fresh(typeName)
+    for item in n.args {
+        name=ops[item].text.clone()
+        if (ops[item].args.len()!=1 || name=="") fail "invalid field"
+        for old in v.keys.clone() { if (old==name) fail "duplicate field "+name }
+        ty=""
+        if (def>=0) {
+            for k in ops[def].args.clone() {
+                if (ops[k].text==name) ty=TypeAt(ops,ops[k].args[0],"","")?
+            }
+            if (ty=="") fail "unknown field "+name
+        }
+        s=expr(s,ops,ops[item].args[0],true,ty.clone())?
+        s=ViewAs(s,ty,item)?
+        // Values are evaluated in source order, but Ku displays fields
+        // and compares like-shaped records in sorted key order.
+        v=ProductAppendMember(v,name,s.last,s.last)?
+    }
+    return Put(s,v,i)
+}
+
+fn ProductStore(seed:Lowering,&ops:[Op],i:int,&expr:fn(Lowering,&[Op],int,bool,str):Lowering!):Lowering! {
+    s=seed
+    n=ops[i].clone()
+    slot=Find(s,n.text)
+    if (n.kind=="VarDecl") slot=-1
+    hint=""
+    if (n.kind=="VarDecl") hint=TypeAt(ops,n.args[0],s.scope.symbol,s.scope.actual)?
+    if (slot>=0) {
+        if (!s.cells[slot].writable || s.cells[slot].readers>0) fail "write through immutable or borrowed binding"
+        hint=s.pool[s.cells[slot].value].ty.clone()
+    }
+    if (n.kind=="CompoundAssign") {
+        if (n.args.len()!=2 || ops[n.args[0]].kind!="Variable") fail "invalid compound assignment"
+        slot=Find(s,ops[n.args[0]].text)
+        if (slot<0 || !s.cells[slot].writable || s.cells[slot].readers!=0) fail "invalid update"
+        s=Take(s,slot,false)?
+        left=s.last
+        hint=s.pool[left].ty.clone()
+        s=expr(s,ops,n.args[1],hint=="str","")?
+        right=s.last
+        s=Combine(s,left,right,n.text.clone(),i)?
+    } else {
+        s=expr(s,ops,n.args[n.args.len()-1],true,hint.clone())?
+    }
+    s=ViewAs(s,hint,i)?
+    if (slot<0) return Bind(s,n.text,!Immutable(ops[i]),false)
+    checkCapturePath(s,slot,s.last)?
+    s.cells[slot].value=s.last
+    s.cells[slot].moved=false
+    cleared:[str]=[]
+    s.cells[slot].partial=cleared
+    return ok(s)
+}

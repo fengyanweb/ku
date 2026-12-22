@@ -15,6 +15,13 @@ fn error(span: Span, message: &str) -> KuError {
 }
 
 pub(super) fn specialize(program: &Program) -> KuResult<Option<Program>> {
+    specialize_with_fields(program, None)
+}
+
+pub(super) fn specialize_with_fields(
+    program: &Program,
+    fields: Option<&mut Rc<crate::checker::NativeFieldFacts>>,
+) -> KuResult<Option<Program>> {
     let mut templates = BTreeMap::new();
     for item in &program.items {
         if let Item::Function(function) = item {
@@ -67,6 +74,13 @@ pub(super) fn specialize(program: &Program) -> KuResult<Option<Program>> {
         }
         function.return_type = Some(instance.returns);
         result.items.push(Item::Function(function));
+    }
+    // Projection facts are tied to AST identity. Re-establish them on
+    // the cloned tree, resolving concrete structural type names there.
+    if let Some(fields) = fields {
+        if fields.has_projections() || !plan.objects.is_empty() {
+            *fields = Rc::new(plan.objects.recheck(&result)?);
+        }
     }
     Ok(Some(result))
 }

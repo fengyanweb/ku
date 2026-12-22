@@ -1,0 +1,174 @@
+--- a/bootstrap/semantics/scalar_int_calls.ku
++++ b/bootstrap/semantics/scalar_int_calls.ku
+@@ -237,15 +237,15 @@
+     if (!boundBinary(value, op)) { return false }
+     base = boundChild(nodes, edges, value, 0)
+     amount = boundChild(nodes, edges, value, 1)
+-    if (amount.kind != "Int" || amount.int_value <= 0) { return false }
++    if (amount.kind != "Int" || amount.int_value <= 0) return false
+     if (pivot != "") { return boundVariable(base, pivot) && amount.int_value == 1 }
+     return boundVariable(base, arm.text)
+ }
+
+ fn ContractingRange(&nodes: [Node], &edges: [int], &loop: Node, &low: str, &high: str): bool {
+-    if (loop.edge_count != 2 && loop.edge_count != 3) { return false }
++    if (loop.edge_count != 2 && loop.edge_count != 3) return false
+     branch = boundChild(nodes, edges, loop, loop.edge_count - 1)
+-    if (branch.kind != "If" || branch.int_value != 1 || branch.edge_count != 3) { return false }
++    if (branch.kind != "If" || branch.int_value != 1 || branch.edge_count != 3) return false
+     pivot = ""
+     if (loop.edge_count == 3) {
+         setup = boundChild(nodes, edges, loop, 1)
+@@ -253,7 +253,7 @@
+             return false
+         }
+         expr = boundChild(nodes, edges, setup, 0)
+-        if (!upperPivot(nodes, edges, expr, low, high)) { return false }
++        if (!upperPivot(nodes, edges, expr, low, high)) return false
+         pivot = setup.text.clone()
+     }
+     first = boundChild(nodes, edges, branch, 1)
+@@ -268,7 +268,7 @@
+ // exclusive path. For inclusive guards one checked direct step must
+ // dominate every continue. A statement ID follows its entire subtree.
+ fn AdvancingRange(&nodes: [Node], &edges: [int], &loop: Node, &low: str, &high: str, inclusive: bool): bool {
+-    if (loop.edge_count < 3) { return false }
++    if (loop.edge_count < 3) return false
+     last = boundChild(nodes, edges, loop, loop.edge_count - 1)
+     counted = last.kind == "Assign" && last.text == low
+     skips = false
+@@ -293,17 +293,17 @@
+             stepped = start + position + 1 > direct
+         }
+         if (n.kind == "Continue") {
+-            if (!stepped) { return false }
++            if (!stepped) return false
+             skips = true
+         }
+         stepped = false
+         if (n.kind == "CompoundAssign") {
+             dest = boundChild(nodes, edges, n, 0)
+-            if (dest.kind == "Variable" && (dest.text == low || dest.text == high)) { return false }
++            if (dest.kind == "Variable" && (dest.text == low || dest.text == high)) return false
+         }
+         if (n.text == low || n.text == high) {
+             if (n.kind == "Assign") {
+-                if (n.text == high || !narrowingArm(nodes, edges, n, low, high, "")) { return false }
++                if (n.text == high || !narrowingArm(nodes, edges, n, low, high, "")) return false
+                 stepped = true
+             } else if (n.kind == "VarDecl" || n.kind == "ObjectDestructureLocal" || n.kind == "For") {
+                 return false
+@@ -319,18 +319,18 @@
+ // only the live range can advance. Other writes to the four variables
+ // would invalidate this proof, even when hidden inside an inner arm.
+ fn pairGuard(&nodes: [Node], &edges: [int], &test: Node, &left: Node, &right: Node): bool {
+-    if (!boundBinary(test, "||")) { return false }
++    if (!boundBinary(test, "||")) return false
+     empty = boundChild(nodes, edges, test, 0)
+     tie = boundChild(nodes, edges, test, 1)
+-    if (!boundBinary(empty, ">=") || !boundBinary(tie, "&&")) { return false }
++    if (!boundBinary(empty, ">=") || !boundBinary(tie, "&&")) return false
+     live = boundChild(nodes, edges, tie, 0)
+-    if (!boundBinary(live, "<")) { return false }
++    if (!boundBinary(live, "<")) return false
+     for i in 2 {
+         a = boundChild(nodes, edges, left, i)
+         b = boundChild(nodes, edges, right, i)
+         exhausted = boundChild(nodes, edges, empty, i)
+         remaining = boundChild(nodes, edges, live, i)
+-        if (!boundVariable(exhausted, b.text) || !boundVariable(remaining, a.text)) { return false }
++        if (!boundVariable(exhausted, b.text) || !boundVariable(remaining, a.text)) return false
+     }
+     return true
+ }
+@@ -339,16 +339,16 @@
+ // in the body, so reads and checked failures see the decremented value.
+ // A loop containing only the decrement stays on its existing counted path.
+ fn decrementsFirst(&arena: Arena, &loop: Node, &guard: Node): bool {
+-    if (loop.edge_count < 3) { return false }
++    if (loop.edge_count < 3) return false
+     cursor = boundChild(arena.nodes, arena.edges, guard, 0)
+     zero = boundChild(arena.nodes, arena.edges, guard, 1)
+     if (cursor.kind != "Variable" || cursor.edge_count != 0 || zero.kind != "Int" ||
+-        zero.edge_count != 0 || zero.int_value != 0) { return false }
++        zero.edge_count != 0 || zero.int_value != 0) return false
+     step = boundChild(arena.nodes, arena.edges, loop, 1)
+-    if (step.text != cursor.text || !narrowingArm(arena.nodes, arena.edges, step, "", cursor.text, "")) { return false }
++    if (step.text != cursor.text || !narrowingArm(arena.nodes, arena.edges, step, "", cursor.text, "")) return false
+     change = boundChild(arena.nodes, arena.edges, step, 0)
+     one = boundChild(arena.nodes, arena.edges, change, 1)
+-    if (one.int_value != 1 || one.edge_count != 0) { return false }
++    if (one.int_value != 1 || one.edge_count != 0) return false
+     // Child ids are one-based. Start just after the first statement and
+     // include the final node, including writes in all nested branches.
+     start = arena.edges[loop.first_edge + 1]
+@@ -358,10 +358,10 @@
+         n = arena.nodes[pos].clone()
+         if (n.kind == "CompoundAssign") {
+             dest = boundChild(arena.nodes, arena.edges, n, 0)
+-            if (boundVariable(dest, cursor.text)) { return false }
++            if (boundVariable(dest, cursor.text)) return false
+         }
+         if (n.text == cursor.text && (n.kind == "Assign" || n.kind == "VarDecl"
+-            || n.kind == "ObjectDestructureLocal" || n.kind == "For")) { return false }
++            || n.kind == "ObjectDestructureLocal" || n.kind == "For")) return false
+         pos = pos + 1
+     }
+     return true
+@@ -369,7 +369,7 @@
+
+ fn CompoundRange(&arena: Arena, &loop: Node, &guard: Node, indirect: int): bool {
+     if (boundBinary(guard, ">")) { return indirect == 0 && decrementsFirst(arena, loop, guard) }
+-    if (boundBinary(guard, "&&")) { return true }
++    if (boundBinary(guard, "&&")) return true
+     // A sentinel-controlled loop refreshes its owner on each back edge.
+     // The loop lowering checks liveness, string types and exit ownership.
+     if (boundBinary(guard, "!=") || boundBinary(guard, "==")) {
+@@ -379,14 +379,20 @@
+         return step.kind == "Assign" && boundVariable(watched, step.text) && sentinel.kind == "String"
+     }
+     // Mutable captures can write the induction variables indirectly.
+-    if (indirect != 0 || !boundBinary(guard, "||")) { return false }
++    if (indirect != 0 || !boundBinary(guard, "||")) return false
+     first = boundChild(arena.nodes, arena.edges, guard, 0)
+     second = boundChild(arena.nodes, arena.edges, guard, 1)
+-    if (!boundBinary(first, "<") || !boundBinary(second, "<")) { return false }
++    if (first.edge_count != 2 || second.edge_count != 2) return false
+     a = boundChild(arena.nodes, arena.edges, first, 0)
+     b = boundChild(arena.nodes, arena.edges, second, 0)
+     x = boundChild(arena.nodes, arena.edges, first, 1)
+     y = boundChild(arena.nodes, arena.edges, second, 1)
++    // A disjunction of field tests is a predicate, not a pair of
++    // induction variables. Lower both reads inside the while and keep
++    // the second projection on its short-circuit edge.
++    if (boundBinary(first, "==") && boundBinary(second, "=="))
++        return a.kind == "Field" && b.kind == "Field" && x.kind == "String" && y.kind == "String"
++    if (!boundBinary(first, "<") || !boundBinary(second, "<")) return false
+     if (a.kind != "Variable" || b.kind != "Variable" || x.kind != "Variable" || y.kind != "Variable" ||
+         a.text == b.text || a.text == x.text || a.text == y.text || b.text == x.text || b.text == y.text) {
+         return false
+@@ -410,20 +416,20 @@
+             }
+         }
+     }
+-    if (found != 1) { return false }
++    if (found != 1) return false
+     start = arena.edges[loop.first_edge]
+     limit = arena.edges[loop.first_edge + count]
+     pos = start
+     while (pos < limit) {
+         n = arena.nodes[pos].clone()
+-        if (n.kind == "Continue") { return false }
++        if (n.kind == "Continue") return false
+         if (n.kind == "CompoundAssign") {
+             dest = boundChild(arena.nodes, arena.edges, n, 0)
+             if (dest.kind == "Variable" && (dest.text == a.text || dest.text == b.text ||
+-                dest.text == x.text || dest.text == y.text)) { return false }
++                dest.text == x.text || dest.text == y.text)) return false
+         }
+         if (pos + 1 != change_a && pos + 1 != change_b && n.kind != "Variable" &&
+-            (n.text == a.text || n.text == b.text || n.text == x.text || n.text == y.text)) { return false }
++            (n.text == a.text || n.text == b.text || n.text == x.text || n.text == y.text)) return false
+         pos = pos + 1
+     }
+     return true

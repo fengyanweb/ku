@@ -1,0 +1,234 @@
+import { math } from "std"
+
+// All inputs are borrowed. The result of every public operation is checked
+// before crossing the API boundary, including intermediate overflow.
+fn finite(x: float): float! {
+    if (!math.is_finite(x)) fail "expected a finite number"
+    return ok(x)
+}
+
+struct Acc {
+    total: float
+    residual: float
+}
+
+// Neumaier summation keeps low-order parts lost to either larger addend.
+fn accumulate(acc: Acc, x: float): Acc {
+    total = acc.total + x
+    lost = 0.0
+    if (math.abs(acc.total) >= math.abs(x)) {
+        lost = (acc.total - total) + x
+    } else {
+        lost = (x - total) + acc.total
+    }
+    return Acc { total: total, residual: acc.residual + lost }
+}
+
+fn Sum(&values: [float]): float! {
+    acc = Acc { total: 0.0, residual: 0.0 }
+    for i in values.len() acc = accumulate(acc, values[i])
+    return finite(acc.total + acc.residual)
+}
+
+fn Mean(&values: [float]): float! {
+    if (values.len() == 0) fail "empty mean"
+    return finite(Sum(values)? / values.len())
+}
+
+struct Bounds {
+    min: float
+    max: float
+}
+
+fn Extrema(&values: [float]): Bounds! {
+    if (values.len() == 0) fail "empty extrema"
+    low = values[0]
+    high = low
+    for i in values.len() {
+        x = finite(values[i])?
+        if (x < low) low = x
+        if (x > high) high = x
+    }
+    return ok(Bounds { min: low, max: high })
+}
+
+// A stable bottom-up merge of indices, useful for sorting associated labels.
+// Left wins ties in both directions.
+fn Order(&values: [float], descending: bool): [int]! {
+    order: [int] = []
+    n = values.len()
+    for i in n {
+        _valid = finite(values[i])?
+        order = order.push(i)
+    }
+    width = 1
+    while (width < n) {
+        next: [int] = []
+        start = 0
+        while (start < n) {
+            mid = start + width
+            if (mid > n) mid = n
+            end = mid + width
+            if (end > n) end = n
+            i = start
+            j = mid
+            while (i < mid || j < end) {
+                left = j == end
+                if (i < mid && j < end) {
+                    a = values[order[i]]
+                    b = values[order[j]]
+                    left = (!descending && a <= b) || (descending && a >= b)
+                }
+                if (left) {
+                    next = next.push(order[i])
+                    i += 1
+                } else {
+                    next = next.push(order[j])
+                    j += 1
+                }
+            }
+            start = end
+        }
+        order = next
+        width = width * 2
+    }
+    return ok(order)
+}
+
+// Type 7, linear interpolation at (n-1)*p/100. Find floor by bisection
+// without a lossy float-to-int conversion. Never form max-min across zero.
+fn quantile(&values: [float], &order: [int], p: float): float {
+    last = order.len() - 1
+    // Multiply first so integer ranks such as p29 of 101 stay integral.
+    rank = (p * last) / 100.0
+    lo = 0
+    hi = last
+    while (lo < hi) {
+        mid = lo + (hi - lo + 1) / 2
+        if (mid <= rank) {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    a = values[order[lo]]
+    if (lo == last) return a
+    b = values[order[lo + 1]]
+    fraction = rank - lo
+    if (a < 0.0 && b > 0.0) return a * (1.0 - fraction) + b * fraction
+    return a + (b - a) * fraction
+}
+
+fn Percentile(&values: [float], p: float): float! {
+    if (values.len() == 0) fail "empty percentile"
+    if (!(p >= 0.0 && p <= 100.0)) fail "expected percentile in [0,100]"
+    order = Order(values, false)?
+    return finite(quantile(values, order, p))
+}
+
+fn Median(&values: [float]): float! {
+    return Percentile(values, 50.0)
+}
+
+// Correct for a rounded mean, then scale residuals before squaring. This
+// recovers e.g. the variance of [1e16, 1e16+2] despite an unrepresentable mean.
+fn deviation(&values: [float], mean: float, sample: bool): float! {
+    n = values.len()
+    divisor = n
+    if (sample) divisor -= 1
+    if (divisor <= 0) fail "insufficient observations"
+    errors = Acc { total: 0.0, residual: 0.0 }
+    for i in n errors = accumulate(errors, values[i] - mean)
+    correction = finite((errors.total + errors.residual) / n)?
+    scale = 0.0
+    for i in n {
+        dx = math.abs((values[i] - mean) - correction)
+        if (dx > scale) scale = dx
+    }
+    if (scale == 0.0) return ok(0.0)
+    squares = Acc { total: 0.0, residual: 0.0 }
+    for i in n {
+        z = ((values[i] - mean) - correction) / scale
+        squares = accumulate(squares, z * z)
+    }
+    return finite(scale * math.sqrt((squares.total + squares.residual) / divisor))
+}
+
+fn StdDev(&values: [float], sample: bool): float! {
+    return deviation(values, Mean(values)?, sample)
+}
+
+fn Variance(&values: [float], sample: bool): float! {
+    sd = StdDev(values, sample)?
+    return finite(sd * sd)
+}
+
+struct Summary {
+    count: int
+    sum: float
+    mean: float
+    min: float
+    max: float
+    median: float
+    p95: float
+    variance: float
+    stddev: float
+}
+
+fn Describe(&values: [float], sample: bool): Summary! {
+    n = values.len()
+    if (n == 0) fail "empty summary"
+    sum = Sum(values)?
+    mean = sum / n
+    sd = deviation(values, mean, sample)?
+    variance = finite(sd * sd)?
+    order = Order(values, false)?
+    return ok(Summary {
+        count: n, sum: sum, mean: mean,
+        min: values[order[0]], max: values[order[n - 1]],
+        median: quantile(values, order, 50.0), p95: quantile(values, order, 95.0),
+        variance: variance, stddev: sd
+    })
+}
+
+fn Dot(&a: [float], &b: [float]): float! {
+    if (a.len() != b.len()) fail "vector length mismatch"
+    acc = Acc { total: 0.0, residual: 0.0 }
+    for i in a.len() acc = accumulate(acc, a[i] * b[i])
+    return finite(acc.total + acc.residual)
+}
+
+fn Add(&a: [float], &b: [float]): [float]! {
+    if (a.len() != b.len()) fail "vector length mismatch"
+    result: [float] = []
+    for i in a.len() {
+        x = finite(a[i] + b[i])?
+        result = result.push(x)
+    }
+    return ok(result)
+}
+
+fn Scale(&values: [float], factor: float): [float]! {
+    k = finite(factor)?
+    result: [float] = []
+    for i in values.len() {
+        x = finite(values[i] * k)?
+        result = result.push(x)
+    }
+    return ok(result)
+}
+
+fn Norm(&values: [float]): float! {
+    scale = 0.0
+    for i in values.len() {
+        x = math.abs(finite(values[i])?)
+        if (x > scale) scale = x
+    }
+    if (scale == 0.0) return ok(0.0)
+    acc = Acc { total: 0.0, residual: 0.0 }
+    for i in values.len() {
+        z = values[i] / scale
+        acc = accumulate(acc, z * z)
+    }
+    return finite(scale * math.sqrt(acc.total + acc.residual))
+}

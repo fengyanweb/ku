@@ -1,0 +1,21 @@
+--- a/bootstrap/semantics/project_manifest.ku
++++ b/bootstrap/semantics/project_manifest.ku
+@@ -154,6 +154,8 @@
+     // operation. Lookup retains nothing. Insertion copies the key before
+     // growth. A borrowed root never receives a member path.
+-    member = key && source.kind == "Field" && source.edge_count == 1 &&
+-        LinkedChildKindIs(project, source, 0, "Variable")
++    // Resolve the whole chain once, using normal field and depth checks.
++    // The resulting ownership path, rather than the syntax of the first
++    // receiver, establishes whether it belongs to an existing live owner.
++    member = key && source.kind == "Field" && source.edge_count == 1
+     if (key && source.kind == "Call" && source.edge_count == 1) {
+         method = LinkedNullNode(project, 1, LinkedNullChild(project, 1, source, 0))
+@@ -168,4 +170,7 @@
+     value = LowerLinkedNullRead(project, state, id, 0)?
+     if (member) {
++        if (value.value.slot == 0 || value.value.member_path == "") {
++            RejectLayout("linked_dictionary_path", "a key field requires a local record owner", DeclarationSpan(source))?
++        }
+         RequireLinkedMove(value.state, value.value)?
+     } else if (key && value.value.borrowed) {

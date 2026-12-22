@@ -1,0 +1,8 @@
+name = "subtool"
+version = "0.1.0"
+root = "src"
+main = "main.ku"
+cache = ".ku/cache"
+out = ".ku/build"
+dep.subtitles = "0.1.0"
+dep.subtitles.source = "path:core"

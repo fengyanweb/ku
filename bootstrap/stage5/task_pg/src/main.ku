@@ -1,0 +1,17 @@
+import { PgBlockCode } from "./pg_block.ku"
+import { ProductTree } from "./products_read.ku"
+import { PgServiceCode } from "./pg_emit.ku"
+import { PgWaitCode } from "./pg_wait.ku"
+import { PgRowCode } from "./pg_rows.ku"
+import { PgResponseCode } from "./response.ku"
+
+fn main():null! {
+    ops=ProductTree("declared.ir",true,true)?
+    effects=PgServiceCode(ops)?
+    waits=PgWaitCode(ops)?
+    rows=PgRowCode(ops)?
+    responses=PgResponseCode(ops)?
+    blocks=PgBlockCode(ops)?
+    print(effects+waits+rows+responses+blocks)
+    return ok(null)
+}

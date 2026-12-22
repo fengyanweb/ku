@@ -1,0 +1,183 @@
+// PostgreSQL effects in the declared service. This pass does not install
+// callbacks, evaluate connection strings or issue database operations.
+import { Op } from "./numeric.ku"
+import { PgParents, PgOuter, PgFunction, PgVisible, PgDefines, PgDefinition, PgMethod, PgChecked, PgAssignment, PgHandler } from "./pg_tree.ku"
+import { PgScalar, PgParameter, PgConfig } from "./pg_arguments.ku"
+
+struct PgFact {
+    node:int
+    binding:int
+    source:int
+    procedure:int
+    handler:int
+    action:str
+    result_type:str
+    suspended:bool
+}
+
+fn pgClient(&ops:[Op],&up:[int]):PgFact! {
+    imported=false
+    for i in ops[ops.len()-1].args.clone() {
+        if (ops[i].kind!="Import") continue
+        if (ops[i].text=="std.pg") {
+            if (imported || ops[i].args.len()>1) fail "pg duplicate import"
+            for name in ops[i].args.clone() {
+                if (ops[name].kind!="ImportNamespace" || ops[name].text!="pg" || ops[name].args.len()!=0)
+                    fail "pg expected namespace"
+            }
+            imported=true
+        } else {
+            for name in ops[i].args.clone() {
+                if (ops[name].text!="pg") continue
+                if (imported || ops[i].text!="std" || ops[name].kind!="ImportName" || ops[name].args.len()!=0)
+                    fail "pg expected standard import"
+                imported=true
+            }
+        }
+    }
+    if (!imported) fail "pg missing import"
+    call=-1
+    for i in ops.len() {
+        if (PgDefines(ops[i]) && (ops[i].text=="pg" || ops[i].text=="str"))
+            fail "pg shadowed namespace"
+        if (ops[i].kind!="Variable" || ops[i].text!="pg") continue
+        if (call>=0) fail "pg expected a single client"
+        call=PgMethod(ops,up,i)?
+        if (ops[ops[call].args[0]].text!="client" || ops[call].args.len()!=2) fail "pg expected client(config)"
+    }
+    if (call<0) fail "pg missing client constructor"
+    config=ops[call].args[1]
+    PgConfig(ops,up,config)?
+    binding=PgAssignment(ops,up,call)?
+    functionId=PgFunction(ops,up,binding)
+    if (functionId<0 || ops[functionId].kind!="Function" || PgOuter(up,binding)!=functionId)
+        fail "pg client needs an enclosing function"
+    handler=PgHandler(ops,up,call)?
+    return ok(PgFact{node:call,binding:binding,source:config,procedure:functionId,handler:handler,
+        action:"client",result_type:"__ku_pg_client!",suspended:false})
+}
+
+fn pgQuery(facts:[PgFact],&ops:[Op],&up:[int],receiver:int):[PgFact]! {
+    client=facts[0].binding
+    if (PgDefinition(ops,up,receiver)!=client) fail "pg unknown or shadowed receiver"
+    call=PgMethod(ops,up,receiver)?
+    owner=PgFunction(ops,up,receiver)
+    if (owner<0 || PgFunction(ops,up,owner)!=facts[0].procedure ||
+        (ops[owner].kind!="FunctionExpr" && ops[owner].kind!="AsyncFunction"))
+        fail "pg unsupported client capture"
+    if (ops[ops[call].args[0]].text!="query" || ops[call].args.len()!=3)
+        fail "pg expected query(sql, params)"
+    sql=ops[call].args[1]
+    params=ops[call].args[2]
+    if (ops[sql].kind!="String" || ops[params].kind!="Array") fail "pg expected literal SQL and parameter array"
+    assignment=PgAssignment(ops,up,call)?
+    handler=PgHandler(ops,up,call)?
+    action="query"
+    slot=assignment
+    prior=PgDefinition(ops,up,assignment)
+    if (prior>=0) {
+        slot=-1
+        for k in facts.len() {
+            if (facts[k].action=="query" && facts[k].procedure==owner &&
+                ops[facts[k].binding].text==ops[assignment].text && PgVisible(up,facts[k].binding,assignment))
+                slot=facts[k].binding
+        }
+        if (slot<0) fail "pg replacement requires a live result"
+        action="query.replace"
+    }
+    // The frame/stack owns the array until ready. The query borrows it.
+    // Only then can the success edge replace the old result owner.
+    next=facts
+    for arg in ops[params].args.clone() {
+        transfer=PgParameter(ops,up,arg)?
+        row=PgFact{node:arg,binding:slot,source:call,procedure:owner,handler:handler,
+            action:"param."+transfer,result_type:"str",suspended:false}
+        next=next.push(row)
+    }
+    suspends=ops[owner].kind=="AsyncFunction"
+    item=PgFact{node:call,binding:slot,source:client,procedure:owner,handler:handler,
+        action:action,result_type:"__ku_pg_result!",suspended:suspends}
+    next=next.push(item)
+    return ok(next)
+}
+
+fn pgRead(&ops:[Op],&up:[int],receiver:int,slot:int):PgFact! {
+    owner=PgFunction(ops,up,receiver)
+    if (owner!=PgFunction(ops,up,slot) || !PgVisible(up,slot,receiver)) fail "pg result escaped scope"
+    call=PgMethod(ops,up,receiver)?
+    method=ops[ops[call].args[0]].text.clone()
+    handler=-1
+    result="int"
+    if (method=="rows" || method=="cols") {
+        if (ops[call].args.len()!=1 || ops[PgOuter(up,call)].kind=="TryUnwrap")
+            fail "pg dimension requires zero indices and returns int"
+    } else {
+        if (method=="value") result="str!"
+        else if (method=="value_int") result="int!"
+        else if (method=="value_bool" || method=="is_null") result="bool!"
+        else fail "pg unsupported result method"
+        if (ops[call].args.len()!=3) fail "pg value needs row and column"
+        for n in 2 {
+            ty=PgScalar(ops,up,ops[call].args[n+1])?
+            if (ty!="int") fail "pg expected integer index"
+        }
+        PgChecked(ops,up,call)?
+        handler=PgHandler(ops,up,call)?
+    }
+    return ok(PgFact{node:call,binding:slot,source:receiver,procedure:owner,
+        handler:handler,action:method,result_type:result,suspended:false})
+}
+
+fn PgServiceFacts(&ops:[Op]):[PgFact]! {
+    up=PgParents(ops)?
+    client=pgClient(ops,up)?
+    declaration=client.binding
+    name=ops[declaration].text.clone()
+    facts:[PgFact]=[]
+    facts=facts.push(client)
+    names={}
+    for i in ops.len() {
+        if (ops[i].kind=="Field" && ops[i].text=="query") {
+            if (ops[i].args.len()!=1 || ops[ops[i].args[0]].kind!="Variable" ||
+                ops[ops[i].args[0]].text!=name) fail "pg unresolved query receiver"
+        }
+        if (ops[i].text!=name) continue
+        if (i!=declaration && PgDefines(ops[i])) fail "pg cannot replace shared client"
+        if (ops[i].kind!="Variable") continue
+        facts=pgQuery(facts,ops,up,i)?
+        key=ops[facts[facts.len()-1].binding].text.clone()
+        names[key]=1
+    }
+    if (facts.len()==1) fail "pg no query sites"
+    end=facts.len()
+    for i in ops.len() {
+        // The closed subset cannot silently lose a read after a typo in
+        // its receiver. Ambiguous user methods require general dispatch.
+        if (ops[i].kind=="Field" && (ops[i].text=="rows" || ops[i].text=="cols" ||
+            ops[i].text=="value" || ops[i].text=="value_int" || ops[i].text=="value_bool" ||
+            ops[i].text=="is_null")) {
+            call=PgOuter(up,i)
+            if (call>=0 && ops[call].kind=="Call" && ops[call].args.len()>0 &&
+                ops[call].args[0]==i && (ops[i].args.len()!=1 || ops[ops[i].args[0]].kind!="Variable" ||
+                names.get_or(ops[ops[i].args[0]].text.clone(),0)==0)) fail "pg unresolved result receiver"
+        }
+        if (ops[i].kind!="Variable" && !PgDefines(ops[i])) continue
+        if (names.get_or(ops[i].text.clone(),0)==0) continue
+        bound=false
+        slot=-1
+        for k in end {
+            if (facts[k].action!="query" && facts[k].action!="query.replace") continue
+            current=facts[k].binding
+            if (ops[current].text!=ops[i].text) continue
+            init=PgOuter(up,PgOuter(up,facts[k].node))
+            if (i==init) bound=true
+            if (PgVisible(up,current,i)) slot=current
+        }
+        if (ops[i].kind=="Variable") {
+            if (slot<0) fail "pg unavailable result"
+            read=pgRead(ops,up,i,slot)?
+            facts=facts.push(read)
+        } else if (!bound) fail "pg invalid result replacement"
+    }
+    return ok(facts)
+}

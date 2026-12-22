@@ -1,0 +1,59 @@
+// Parse the signed range by accumulating a negative value. This also admits
+// -2^63 without ever constructing +2^63, even as an intermediate.
+fn ParseInt(text: str): int! {
+    if (text == "" || text.byte_len() > 65536) fail "expected 1..65536 bytes of signed decimal text"
+    negative = text.starts_with("-")
+    i = 0
+    if (negative || text.starts_with("+")) i = 1
+    chars = text.chars()
+    if (i == chars.len()) fail "missing digits"
+    digits = "0123456789".chars()
+    acc = 0
+    while (i < chars.len()) {
+        d = 0
+        while (d < 10 && chars[i] != digits[d]) d += 1
+        if (d == 10) fail "invalid decimal digit at " + str(i + 1)
+        if (acc < -922337203685477580 || (acc == -922337203685477580 && (d > 8 || (!negative && d == 8)))) fail "int overflow"
+        acc = acc * 10 - d
+        i += 1
+    }
+    if (negative) return ok(acc)
+    return ok(-acc)
+}
+
+fn Min(a: int, b: int): int {
+    if (a < b) return a
+    return b
+}
+
+fn Max(a: int, b: int): int {
+    if (a > b) return a
+    return b
+}
+
+fn Abs(value: int): int! {
+    if (value < -9223372036854775807) fail "int overflow"
+    if (value < 0) return ok(-value)
+    return ok(value)
+}
+
+fn Clamp(value: int, low: int, high: int): int! {
+    if (low > high) fail "reversed bounds"
+    return ok(Min(high, Max(low, value)))
+}
+
+// Greatest integer whose square does not exceed n. Do not square a guess.
+fn Isqrt(n: int): int! {
+    if (n < 0) fail "square root of a negative integer"
+    left = 0
+    right = Min(n, 3037000499)
+    while (left < right) {
+        mid = left + (right - left + 1) / 2
+        if (mid <= n / mid) {
+            left = mid
+        } else {
+            right = mid - 1
+        }
+    }
+    return ok(left)
+}

@@ -1,0 +1,55 @@
+--- a/bootstrap/semantics/linked_null_read_c.ku
++++ b/bootstrap/semantics/linked_null_read_c.ku
+@@ -79,5 +79,7 @@
+         if (node.edge_count >= 2 && node.edge_count <= 9 && target.kind == "Variable" && target.edge_count == 0) {
+             if (IsLinkedBuiltinLenCall(project, state, node, target.text)) {
+-                return readLinkedLength(project, state, LinkedNullChild(project, 1, node, 1), node, id, depth, false)
++                argument = LinkedNullChild(project, 1, node, 1)
++                value = LowerLinkedNullRead(project, state, argument, depth + 1)?
++                return FinishLinkedLength(value, node, id, false)
+             }
+             callee = ResolveLinkedCall(project, state, node, target, false)?
+@@ -122,10 +124,4 @@
+     if (handoff != "") { output.state.code += handoff }
+     return ok(output)
+-}
+-
+-fn readLinkedLength(&project: LinkedNullProject, state: LinkedNullState, argument: int,
+-                    &call: Node, id: int, depth: int, method: bool): LinkedNullExpression! {
+-    value = LowerLinkedNullRead(project, state, argument, depth + 1)?
+-    return FinishLinkedLength(value, call, id, method)
+ }
+
+--- a/bootstrap/semantics/linked_char_iter_c.ku
++++ b/bootstrap/semantics/linked_char_iter_c.ku
+@@ -1,2 +1,3 @@
++import { LinkedCheckedOperand } from "./linked_queue.ku"
+ import { RejectLocalCapture } from "./call_contracts.ku"
+ import { CloneLinkedIntArray, LinkedCharacterSource, LinkedOwnedStringPredicate, MaterializeLinkedCharacters } from "./struct_string_calls.ku"
+@@ -61,5 +62,5 @@
+         text = "capture->" + field.clone()
+         initializer = outer.value.text.clone()
+-        if (copy || owned_array) { initializer = "&(" + initializer + ")" }
++        if (copy || owned_array) initializer = "&(" + initializer + ")"
+         typedef = LinkedNullCType(ty)?
+         if (copy) {
+@@ -164,5 +165,5 @@
+     if (equality) {
+         left_id = LinkedNullChild(project, 1, node, 0)
+-        fallible = LinkedChildKindIs(project, node, 1, "TryUnwrap")
++        fallible = LinkedCheckedOperand(project, node)
+         lhs = LinkedNullNode(project, 1, left_id)
+         called = lhs.kind == "Call"
+--- a/bootstrap/semantics/project_manifest.ku
++++ b/bootstrap/semantics/project_manifest.ku
+@@ -1,2 +1,3 @@
++import { LinkedCheckedOperand } from "./linked_queue.ku"
+ import { LinkedOutputBuiltin, EmitLinkedOutput, LowerLinkedStatementCall, LinkedWhileCondition } from "./linked_statement_c.ku"
+ import { EmitLinkedLogicalBranch } from "./guarded_string_parts.ku"
+@@ -335,5 +336,5 @@
+         if (depth == 0) { return LowerLinkedPredicate(project, state, id) }
+         if (!checked && left.kind != "Null" && !LinkedChildKindIs(project, node, 1, "Null")
+-            && !((left.kind == "Variable" || left.kind == "Call") && LinkedChildKindIs(project, node, 1, "TryUnwrap"))
++            && !((left.kind == "Variable" || left.kind == "Call") && LinkedCheckedOperand(project, node))
+             && !(left.kind == "Call" && LinkedChildKindIs(project, node, 1, "String"))) {
+             return LowerLinkedNullRead(project, state, id, depth)

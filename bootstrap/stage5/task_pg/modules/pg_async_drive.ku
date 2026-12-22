@@ -1,0 +1,41 @@
+// One bounded state per transition. No synchronous wait or PG resubmission.
+// The common suffix is state 2 (the query region) then 3 (HTTP response).
+fn getEntry(&p:str):str {
+    code="  case 0u:;\n    r=ku_stage_pg_get_"
+    code+=p.clone()
+    code+="_step(&frame->get,h,&frame->s_0);\n    if (r) goto interrupted;\n    if (frame->get.done) frame->header.state=1u;\n    break;\n  case 1u:;\n    r=ku_stage_pg_get_"
+    code+=p.clone()
+    code+="_take(&frame->get,h,&frame->block,&run);\n    if (r) goto interrupted;\n    frame->header.state=run?2u:3u;\n    break;\n"
+    return code
+}
+
+fn recordEntry(&p:str,&n:str,&task:str):str {
+    code="  case 0u:;\n    r=ku_stage_outer_"
+    code+=n.clone()
+    code+="_prepare(&frame->outer,h,frame->s_0.body);\n    if (r) {\n      if (frame->outer.edge==-3) goto propagate;\n      goto interrupted;\n    }\n    frame->header.state=1u;\n    break;\n  case 1u:;\n    if (frame->issued.tag || frame->outer.w.phase!=KU_AWAIT_ARGUMENT) goto finish;\n    r=ku_stage_object_"
+    code+=task.clone()
+    code+="_start_hosted(h,&frame->outer.w.argument,&frame->issued);\n    if (r) goto interrupted;\n    /* Adoption must complete even when cancellation raced child commit. */\n    if (ku_stage_outer_"
+    code+=n.clone()
+    code+="_adopt(&frame->outer,h,&frame->issued)) goto finish;\n    frame->header.state=4u;\n    break;\n  case 4u:;\n    r=ku_stage_outer_"
+    code+=n.clone()
+    code+="_poll(&frame->outer,h);\n    if (r) goto interrupted;\n    if (frame->outer.edge==-2) {\n      frame->header.state=5u;\n      break;\n    }\n  propagate:\n    if (frame->outer.w.phase!=KU_AWAIT_ERROR ||\n        (frame->outer.edge!=-1 && frame->outer.edge!=-3)) goto finish;\n    frame->result.error=ku_error_move(&frame->outer.error);\n    frame->header.exit_class=frame->outer.exit_class;\n    frame->header.has_exit_deadline=frame->outer.has_cleanup_deadline;\n    frame->header.exit_deadline=frame->outer.cleanup_deadline;\n    goto publish;\n  case 5u:;\n    r=ku_stage_pg_front_"
+    code+=p.clone()
+    code+="_take(&frame->outer,h,&frame->block,&run);\n    if (r) goto interrupted;\n    frame->header.state=run?2u:3u;\n    break;\n"
+    return code
+}
+
+fn PgAsyncDrive(&id:str,&p:str,node:int,child:int):str {
+    code="static uint32_t ku_task_frame_"
+    code+=id.clone()
+    code+="_drive(KuTaskFrame_"
+    code+=id.clone()
+    code+=" *frame,const KuTaskFrameClockV1 *clock,int cleanup) {\n  KuTaskAdapterHostV1 *h=(KuTaskAdapterHostV1*)clock->host;\n  uint32_t state=KU_TASK_FRAME_INVALID_STATE,r=0;\n  size_t used=0;\n  bool run=false;\n  if (cleanup || !ku_task_host_net_valid(h) || !h->wait || frame->header.result_initialized ||\n      frame->header.initialized!=UINT64_C(3)) goto finish;\n  while (used<64u) {\n    if (ku_task_control_atomic_load(&h->control->phase)!=KU_TASK_CONTROL_LIVE) goto pending;\n    ku_task_driver_compute_close_banks(h->ticket,h->control);\n    ++used;\n    switch (frame->header.state) {\n"
+    if (node<0) code+=getEntry(p)
+    else code+=recordEntry(p,str(node),str(child))
+    code+="  case 2u:;\n    r=ku_stage_pg_block_step_"
+    code+=p.clone()
+    code+="(&frame->block,h,frame->s_1);\n    if (r) goto interrupted;\n    if (frame->block.pc==9002u) frame->header.state=3u;\n    break;\n  case 3u:;\n    r=ku_stage_pg_end_"
+    code+=p.clone()
+    code+="(&frame->end,&frame->block,h);\n    if (r) goto interrupted;\n    goto response;\n  default: goto finish;\n    }\n  }\n  ku_task_driver_note_quantum_yield(h->ticket,h->control,0);\n  goto pending;\ninterrupted:\n  if (r==KU_TASK_CONTROL_PENDING) goto pending;\n  if (r!=KU_TASK_CONTROL_LIMIT && r!=KU_TASK_HOST_ALLOCATION_FAILED) goto finish;\n  if (!ku_stage_pg_end_blank(&frame->end) || !ku_stage_pg_attach(&frame->end.owner,h)) goto finish;\n  if (ku_stage_pg_end_finish(&frame->end,h,r)) goto finish;\nresponse:\n  if (frame->end.phase!=2u || !ku_stage_pg_belongs(&frame->end.owner,h)) goto finish;\n  frame->result=ku_result_move_struct___ku_http_response(&frame->end.payload);\n  frame->header.exit_class=frame->end.exit_class;\n  goto publish;\npublish:\n  frame->header.result_initialized=1u;\n  state=KU_TASK_FRAME_EXIT_STAGED;\n  goto finish;\npending:\n  state=KU_TASK_FRAME_PENDING;\nfinish:\n  if (state!=KU_TASK_FRAME_INVALID_STATE) frame->header.status=state;\n  frame->header.running=0;\n  if (used) ku_task_driver_compute_report_states(h->ticket,h->control,used);\n  return state;\n}\n"
+    return code
+}

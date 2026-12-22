@@ -1,0 +1,52 @@
+--- a/bootstrap/semantics/scalar_int_c.ku
++++ b/bootstrap/semantics/scalar_int_c.ku
+@@ -396,15 +396,24 @@
+         inclusive = increasing.text == "<="
+     }
+-    if (inclusive) {
++    // An exclusive scan may step over items of a fixed named array.
++    // Reuse the stability proof, retaining one-by-one terminal scans.
++    rhs = RangeChild(arena, step, 0)
++    strided = false
++    if (!named && guard.kind == "Binary" && guard.text == "<" &&
++        rhs.kind == "Binary" && rhs.edge_count == 2 && rhs.text == "+") {
++        stride = RangeChild(arena, rhs, 1)
++        strided = stride.kind == "Int" && stride.edge_count == 0 && stride.int_value > 1
++    }
++    if (inclusive || strided) {
+         if (!direct || bound.kind != "Call" || bound.edge_count != 1) {
+-            RejectLayout("unsupported_linked_loop", "inclusive scan requires a direct array length", DeclarationSpan(bound))?
++            RejectLayout("unsupported_linked_loop", "length scan requires a direct array length", DeclarationSpan(bound))?
+         }
+         method = RangeChild(arena, bound, 0)
+         if (method.kind != "Field" || method.text != "len" || method.edge_count != 1) {
+-            RejectLayout("unsupported_linked_loop", "inclusive scan requires an array length", DeclarationSpan(bound))?
++            RejectLayout("unsupported_linked_loop", "length scan requires an array length", DeclarationSpan(bound))?
+         }
+         source = RangeChild(arena, method, 0)
+         if (source.kind != "Variable" || source.edge_count != 0) {
+-            RejectLayout("unsupported_linked_loop", "inclusive scan requires a named array", DeclarationSpan(source))?
++            RejectLayout("unsupported_linked_loop", "length scan requires a named array", DeclarationSpan(source))?
+         }
+         // Keep the length fixed for every array, including owned [str].
+@@ -422,10 +431,9 @@
+             }
+             if (writes) {
+-                RejectLayout("linked_loop_bound_write", "an inclusive scan cannot rebind its array length source", DeclarationSpan(item))?
++                RejectLayout("linked_loop_bound_write", "a length scan cannot rebind its array length source", DeclarationSpan(item))?
+             }
+             index = index + 1
+         }
+     }
+-    rhs = RangeChild(arena, step, 0)
+     if (direct && named && rhs.kind == "Binary" && rhs.edge_count == 2 && rhs.text == "*") {
+         start = RangeChild(arena, initial, 0)
+@@ -444,6 +452,6 @@
+     amount = RangeChild(arena, rhs, 1)
+     if (!rangeVariable(cursor, left.text) ||
+-        amount.kind != "Int" || amount.edge_count != 0 || amount.int_value <= 0 || (!named && amount.int_value != 1)) {
+-        RejectLayout("unsupported_linked_loop", "counted while requires a positive constant step with a named int bound and a unit step otherwise", DeclarationSpan(step))?
++        amount.kind != "Int" || amount.edge_count != 0 || amount.int_value <= 0 || (!named && !strided && amount.int_value != 1)) {
++        RejectLayout("unsupported_linked_loop", "counted while requires a positive constant step for a stable exclusive bound or a unit step", DeclarationSpan(step))?
+     }
+     return ok("")

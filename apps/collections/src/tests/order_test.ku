@@ -1,0 +1,75 @@
+import { GroupBy, FilterIndices } from "array"
+import { SortIndices, SortSubset, Find, Enumerate } from "order"
+
+enum Priority {
+    Normal
+    Urgent
+}
+
+fn earlier(&a: Priority, &b: Priority): bool {
+    return a == Priority.Urgent && b == Priority.Normal
+}
+
+fn urgent(&x: Priority): bool { return x == Priority.Urgent }
+
+struct Product {
+    code: str
+    prices: [int]
+}
+
+fn cheaper(&a: Product, &b: Product): bool { return a.prices[0] < b.prices[0] }
+fn wanted(&p: Product): bool { return p.prices[0] == 5 }
+fn category(&p: Product): str { return str(p.prices[0]) }
+fn describe(index: int, &p: Product): str { return str(index) + "/" + p.code }
+fn smaller(&a: int, &b: int): bool { return a < b }
+fn zero(&x: int): bool { return x == 0 }
+fn none(&text: str): bool { return text == "" }
+fn never(&a: int, &b: int): bool {
+    panic("unexpected comparison")
+    return a < b
+}
+
+fn main(): null! {
+    a = Product { code: "甲", prices: [5, 7] }
+    b = Product { code: "乙", prices: [2] }
+    c = Product { code: "丙", prices: [5] }
+    d = Product { code: "丁", prices: [1] }
+    e = Product { code: "戊", prices: [2] }
+    products = [a, b, c, d, e]
+    sorted = SortIndices(products, cheaper)
+    if (json.encode(sorted)? != "[3,1,4,0,2]") fail "stable ascending"
+    inReverse = true
+    byPrice = (&x: Product, &y: Product): bool => inReverse && x.prices[0] > y.prices[0]
+    if (json.encode(SortIndices(products, byPrice))? != "[0,2,1,4,3]") fail "stable descending"
+    filtered = SortSubset(products, FilterIndices(products, wanted), cheaper)?
+    if (json.encode(filtered)? != "[0,2]") fail "filtered records"
+    groups = GroupBy(products, category)?
+    group = SortSubset(products, groups[1].indices.clone(), cheaper)?
+    if (json.encode(group)? != "[1,4]") fail "group members"
+    repeated = SortSubset(products, [2, 0, 3, 2], cheaper)?
+    if (json.encode(repeated)? != "[3,2,0,2]") fail "subset tie order"
+    labels = Enumerate(products, describe)
+    if (labels[sorted[0]] != "3/丁" || labels[sorted[4]] != "2/丙") fail "indexed projection"
+    matchValue = Find(products, wanted)
+    if (matchValue == null) fail "missing record"
+    if (matchValue.code != "甲" || matchValue.prices[1] != 7) fail "first record"
+    if (products[0].code != "甲" || products[1].prices[0] != 2) fail "source changed"
+
+    flags = [Priority.Normal, Priority.Urgent, Priority.Urgent, Priority.Normal]
+    if (json.encode(SortIndices(flags, earlier))? != "[1,2,0,3]") fail "enum order"
+    if (Find(flags, urgent) != Priority.Urgent) fail "enum match"
+
+    empty: [int] = []
+    if (Find(empty, zero) != null || Find([1, 2], zero) != null) fail "unexpected match"
+    if (Find([2, 0], zero) != 0 || Find(["x", ""], none) != "") fail "zero is a value"
+    if (json.encode(SortIndices(empty, never))? != "[]") fail "empty sort"
+    if (json.encode(SortIndices([5], never))? != "[0]") fail "one-element sort"
+    if (json.encode(SortIndices([4, 4, 4, 4], smaller))? != "[0,1,2,3]") fail "all ties"
+    if (json.encode(SortIndices([3, -5, 9, 0, -5], smaller))? != "[1,4,3,0,2]") fail "odd length"
+    errors = 0
+    try { _x = SortSubset([1, 2], [1, 0, -1], never)? } catch (_e) { errors += 1 }
+    try { _x = SortSubset([1, 2], [1, 0, 2], never)? } catch (_e) { errors += 1 }
+    if (errors != 2) fail "bad index"
+    println("collections order ok")
+    return ok(null)
+}

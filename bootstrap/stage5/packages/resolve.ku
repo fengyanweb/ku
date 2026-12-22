@@ -1,0 +1,60 @@
+import { fs, string } from "std"
+import { LocalPackage, PackagePath } from "./manifest.ku"
+import { NormalizePath } from "../../../apps/kit/src/path.ku"
+
+// Prefixes end in '/'. A dependency cannot import its consumer's private
+// modules, nor may a relative path step out of the current package.
+fn Scope(&packages: [LocalPackage], &path: str): str! {
+    if (packages.len() == 0) return ok("")
+    for i in packages.len() {
+        if (path.starts_with(packages[i].prefix)) return ok(packages[i].prefix.clone())
+    }
+    fail "file outside package source root"
+}
+
+fn CheckTraversal(&root: str, &scope: str, &parent: str, &request: str): null! {
+    if (!request.contains("../")) return ok(null)
+    cursor = parent.clone()
+    part = ""
+    for c in request.clone().chars() {
+        if (c != "/") { part += c }
+        else {
+            if (part == "..") {
+                if (cursor == scope || cursor == "") fail "imports must resolve to .ku files inside the project root and package"
+                moved = NormalizePath(cursor+"..",false)?
+                cursor = ""
+                if (moved != ".") cursor = moved+"/"
+            } else if (part != ".") {
+                next = cursor+part
+                if (!fs.is_dir(root.clone()+"/"+next.clone())) fail "unsafe directory before parent traversal"
+                cursor = next+"/"
+            }
+            part = ""
+        }
+    }
+    return ok(null)
+}
+
+fn AliasPath(&packages: [LocalPackage], &scope: str, request: str): str! {
+    if (packages.len() < 2 || packages[0].prefix != scope) fail "undeclared package dependency"
+    chars = request.chars()
+    index = 1
+    while (index < chars.len() && chars[index] != "/") { index += 1 }
+    if (index == chars.len()) fail "expected @name/module"
+    alias = string.slice(request.clone(),1,index)?
+    path = string.slice(request,index+1,chars.len())?
+    PackagePath(path.clone())?
+    for i in packages.len() {
+        if (i != 0 && packages[i].name == alias) return ok(packages[i].prefix.clone()+path)
+    }
+    fail "undeclared package dependency @" + alias
+}
+
+fn RelativeName(&parent: str, &target: str): str {
+    prefix = ""
+    for c in parent.clone().chars() {
+        if (c == "/") prefix += "../"
+    }
+    if (prefix == "") prefix = "./"
+    return prefix+target.clone()
+}

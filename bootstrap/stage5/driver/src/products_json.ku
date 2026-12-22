@@ -1,0 +1,257 @@
+// Only specialize closed, statically known JSON expressions. Use the
+// standard codec to validate the full document, including skipped fields.
+// A retained JSON subtree is opaque until indexed, converted or encoded.
+import { Op } from "./numeric.ku"
+import { Product, Lowering, Fresh, Constant, Text, Put } from "./products_values.ku"
+import { Primitive } from "./products_types.ku"
+
+// Standard prelude names remain available when a sibling module is
+// explicitly imported. Only closed, standard imports can reach this path.
+// ProductMethod and SleepStatement still check each lexical receiver.
+fn clockImports(&ops:[Op],codec:bool):bool {
+    found=false
+    clock=false
+    entry=false
+    for k in ops[ops.len()-1].args.clone() {
+        item=ops[k].clone()
+        if (item.kind!="Import") {
+            if (item.text=="time" || item.text=="json") return false
+            if (item.kind=="AsyncFunction" && item.text=="main") entry=true
+            continue
+        }
+        if (item.args.len()==0) {
+            if (item.text=="std.time" && !clock) clock=true
+            else if (item.text=="std.json" && !found) found=true
+            else return false
+            continue
+        }
+        for id in item.args {
+            sym=ops[id].clone()
+            if (sym.args.len()!=0) return false
+            if (!(item.text=="std" && sym.kind=="ImportName") &&
+                !(item.text=="std."+sym.text.clone() && sym.kind=="ImportNamespace")) return false
+            if (sym.text=="time" && !clock) clock=true
+            else if (sym.text=="json" && !found) found=true
+            else return false
+        }
+    }
+    if (!entry) return false
+    // Only the invoked namespace is implicit. An explicit import still
+    // has to be used, including each name of a grouped standard import.
+    usesTime=false
+    usesJson=false
+    for i in ops.len() {
+        if (ops[i].kind!="Call" || ops[i].args.len()!=2) continue
+        member=ops[ops[i].args[0]].clone()
+        if (member.kind!="Field" || member.args.len()!=1) continue
+        recv=ops[member.args[0]].clone()
+        if (recv.kind!="Variable") continue
+        if (recv.text=="time" && member.text=="sleep") usesTime=true
+        if (recv.text=="json" &&
+        (member.text=="decode" || member.text=="encode" || member.text=="stringify")) usesJson=true
+    }
+    if ((clock && !usesTime) || (found && !usesJson)) return false
+    if (codec) return usesJson
+    return usesTime
+}
+
+fn ClockSource(&ops:[Op]):bool {
+    return ops.len()>0 && clockImports(ops,false)
+}
+
+// The shape pass can reject a nested object before import resolution.
+// Keep ordinary single JSON imports unchanged.
+fn JsonAlias(&ops:[Op]):str {
+    if (clockImports(ops,true)) return "json"
+    alias=""
+    for k in ops[ops.len()-1].args.clone() {
+        item=ops[k].clone()
+        if (item.kind!="Import") continue
+        if (alias!="") return ""
+        if (item.text=="std.json" && item.args.len()==0) {
+            alias="json"
+            continue
+        }
+        if (item.args.len()!=1) return ""
+        sym=ops[item.args[0]].clone()
+        if (sym.text!="json" || sym.args.len()!=0) return ""
+        if ((item.text=="std" && sym.kind=="ImportName") ||
+        (item.text=="std.json" && sym.kind=="ImportNamespace")) alias=sym.text
+        else return ""
+    }
+    return alias
+}
+
+fn JsonSource(&ops:[Op]):bool {
+    if (ops.len()==0) return false
+    alias=JsonAlias(ops)
+    if (alias=="") return false
+    // Each root declaration spans one contiguous postorder interval.
+    // A helper's parameter named json cannot hide the module in main.
+    // Remain conservative about shadowing within the same declaration.
+    found=false
+    cursor=0
+    for end in ops[ops.len()-1].args.clone() {
+        if (end<cursor || end>=ops.len()-1 || ops[end].text==alias) return false
+        hidden=false
+        called=false
+        while (cursor<=end) {
+            node=ops[cursor].clone()
+            cursor+=1
+            if (node.text==alias && (node.kind=="Function" || node.kind=="AsyncFunction" ||
+            node.kind=="Struct" || node.kind=="Enum" || node.kind=="Assign" ||
+            node.kind=="Parameter" || node.kind=="VarDecl" || node.kind=="CatchBinding" ||
+            node.kind=="For" || node.kind=="ObjectDestructureLocal" ||
+            node.kind=="ObjectDestructureRest")) hidden=true
+            if (node.kind!="Call" || node.args.len()==0) continue
+            member=ops[node.args[0]].clone()
+            if (member.kind!="Field" || member.args.len()!=1 ||
+            (member.text!="decode" && member.text!="encode" && member.text!="stringify")) continue
+            receiver=ops[member.args[0]].clone()
+            if (receiver.kind=="Variable" && receiver.text==alias) called=true
+        }
+        if (hidden && called) return false
+        if (called) found=true
+    }
+    if (cursor!=ops.len()-1) return false
+    return found
+}
+
+// The codec can print a float like 1.0 as "1". Never infer its tag
+// from the serialized token, even when it came from a nested object.
+fn integerSpelling(data:KuValue,&encoded:str):str! {
+    if (encoded.starts_with("{") || encoded.starts_with("[")) return ok("")
+    try {
+        n=data.as_int()?
+        return ok(str(n))
+    } catch (problem) {
+        if (problem.domain!="value" || problem.code!="type_mismatch") fail problem.message
+        return ok("")
+    }
+}
+
+// Keep the original bounded document and immutable selector IDs in
+// the compiler only. Re-encoding a subtree is not a lossless store.
+fn jsonAtom(s:Lowering,data:KuValue,site:int,source:str,path:[int]):Lowering! {
+    encoded=json.encode(data)?
+    if (encoded.byte_len()>65536 || source.byte_len()>65536 || path.len()>32) fail "JSON specialization needs a bounded payload"
+    if (encoded.starts_with("\"")) {
+        text=data.as_str()?
+        return Text(s,text,site)
+    }
+    if (encoded=="null") return Constant(s,"null","ku_n_null()","null",site)
+    if (encoded=="true" || encoded=="false") return Constant(s,"bool","ku_n_b("+encoded.clone()+")",encoded,site)
+    number=integerSpelling(data,encoded)?
+    if (number!="") {
+        token="INT64_C("+number.clone()+")"
+        if (number=="-9223372036854775808") token="INT64_MIN"
+        return Constant(s,"int","ku_n_i("+token+")",number,site)
+    }
+    tree=Fresh("KuValue")
+    tree.form="json"
+    tree.fixed=true
+    tree.literal=source
+    tree.ids=path
+    return Put(s,tree,site)
+}
+
+fn JsonPayload(seed:Lowering,data:KuValue,site:int,wrapped:bool,source:str,path:[int]):Lowering! {
+    s=jsonAtom(seed,data,site,source,path)?
+    payload=s.pool[s.last].clone()
+    payload.ty="KuValue"
+    if (wrapped) payload.ty="KuValue!"
+    return Put(s,payload,site)
+}
+
+fn jsonIndex(decoded:KuValue,&selector:Product):KuValue! {
+    if (!selector.fixed) fail "expected a checked JSON projection"
+    if (selector.ty=="str") return ok(decoded[selector.literal.clone()]?)
+    if (selector.ty=="int") {
+        pos=json.decode(selector.literal.clone())?
+        return ok(decoded[pos.as_int()?]?)
+    }
+    fail "expected a checked JSON key"
+}
+
+fn jsonValue(&s:Lowering,&node:Product):KuValue! {
+    if (node.ty!="KuValue" || node.form!="json" || !node.fixed) fail "expected a checked JSON projection"
+    decoded=json.decode(node.literal.clone())?
+    for id in node.ids.clone() {
+        child=jsonIndex(decoded,s.pool[id])?
+        decoded=child
+    }
+    return ok(decoded)
+}
+
+fn JsonKind(&s:Lowering,&node:Product):str! {
+    value=jsonValue(s,node)?
+    text=json.encode(value)?
+    if (text.starts_with("[")) return ok("array")
+    if (text.starts_with("{")) return ok("object")
+    return ok("float")
+}
+
+fn JsonProject(&s:Lowering,owner:int,key:int,wrapped:bool):KuValue! {
+    decoded=jsonValue(s,s.pool[owner])?
+    if (wrapped) return decoded.take(s.pool[key].literal.clone())
+    return jsonIndex(decoded,s.pool[key])
+}
+
+// The product builder has already evaluated members in source order
+// and stored record fields in the codec's ascending key order.
+fn JsonKnown(&s:Lowering,id:int,depth:int):str! {
+    if (depth>32) fail "JSON nesting requires general lowering"
+    v=s.pool[id].clone()
+    if (v.function>=0 || v.form=="enum" || v.form=="display" || v.ty.ends_with("!")) fail "unsupported JSON value"
+    if (v.form=="json" && v.fixed) {
+        subtree=jsonValue(s,v)?
+        return json.encode(subtree)
+    }
+    if (Primitive(v.form)) {
+        if (!v.fixed) fail "JSON value needs runtime storage"
+        if (v.form=="str") {
+            literal=v.literal
+            return json.encode(literal)
+        }
+        if (v.form=="null") return ok("null")
+        scalar=json.decode(v.literal)?
+        return json.encode(scalar)
+    }
+    list=v.form=="array"
+    if (!list && v.keys.len()!=v.ids.len()) fail "invalid JSON record"
+    open="{"
+    close="}"
+    if (list) {
+        open="["
+        close="]"
+    }
+    text=open
+    for j in v.ids.len() {
+        if (j>0) text+=","
+        if (!list) {
+            key=v.keys[j].clone()
+            text+=json.encode(key)?+":"
+        }
+        text+=JsonKnown(s,v.ids[j],depth+1)?
+        if (text.byte_len()>65534) fail "JSON result requires general lowering"
+    }
+    return ok(text+close)
+}
+
+// Carry a proof of the exact token alongside the original checked add.
+// Unproven expressions keep the generated operation but cannot be folded.
+fn JsonAdd(s:Lowering,a:int,b:int):Lowering! {
+    left=s.pool[a].clone()
+    right=s.pool[b].clone()
+    if (!left.fixed || !right.fixed || left.ty!="int" || right.ty!="int") return ok(s)
+    x=json.decode(left.literal)?
+    y=json.decode(right.literal)?
+    l=x.as_int()?
+    r=y.as_int()?
+    limit=9223372036854775807
+    if ((r>0 && l>limit-r) || (r<0 && l<(-limit-1)-r)) return ok(s)
+    at=s.last
+    s.pool[at].fixed=true
+    s.pool[at].literal=str(l+r)
+    return ok(s)
+}

@@ -573,9 +573,37 @@ fn native_task_frame_ir_parameters_are_unique_owned_initialized_slots() {
 }
 
 #[test]
+fn task_float_copy_slot_and_result_require_exact_types() {
+    let mut frame = minimal();
+    frame.functions[0].slots.push(TaskSlot {
+        ty: TaskSlotType::Value {
+            ty: IrType::Float,
+            borrowed: false,
+        },
+    });
+    accepted(&frame);
+    frame.functions[0].states[0]
+        .operations
+        .insert(0, init(1, TaskConstant::Int(1)));
+    rejected(&frame, "float input cannot contain an integer");
+    frame.functions[0].states[0].operations[0] =
+        init(1, TaskConstant::FloatBits((-0.0_f64).to_bits()));
+    frame.functions[0].states[0].operations[1] = TaskOp::WrapOk {
+        dst: SlotId(0),
+        src: SlotId(1),
+    };
+    rejected(&frame, "float result cannot be delivered as null");
+    frame.functions[0].result = result(IrType::Float);
+    frame.functions[0].slots[0].ty = TaskSlotType::Value {
+        ty: result(IrType::Float),
+        borrowed: false,
+    };
+    accepted(&frame);
+}
+
+#[test]
 fn native_task_frame_ir_rejects_types_outside_the_r1_contract() {
     for unsupported in [
-        IrType::Float,
         IrType::Unknown,
         IrType::Void,
         IrType::Function,

@@ -1,0 +1,171 @@
+#!/usr/bin/env -S python3 -IB
+"""Build a local project using a Ku module scanner and a standalone Ku compiler."""
+
+from __future__ import annotations
+
+import argparse
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+BIN = Path(__file__).resolve().parent
+CORE = BIN.parent / 'bootstrap/stage5/core'
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(CORE / 'bootstrap/tools'))
+import build_program
+import link_c
+
+
+def invoke(command, cwd):
+    result = subprocess.run(command, cwd=cwd, capture_output=True, timeout=60)
+    if result.returncode:
+        message = result.stderr.decode('utf-8', 'replace').strip()
+        raise ValueError(message or f'{command[0].name} exited {result.returncode}')
+    return result.stdout
+
+
+def project(root, main, work):
+    # The graph determines the complete source closure. Snapshot the regular
+    # files, check imports again in that snapshot, then use ONLY the snapshot.
+    entry = link_c.module_path(main.relative_to(root).as_posix(), 'entry')
+    scan = [BIN / 'ku-graph', entry]
+    manifest = work / 'modules.txt'
+    manifest.write_bytes(invoke(scan, root))
+    paths = build_program.manifest_sources(manifest)
+    if paths[0] != entry:
+        raise ValueError('entry is not the first item in the module graph')
+    for name in paths:
+        source = root / name
+        if source.resolve(strict=True) != source:
+            raise ValueError(f'expected a regular local module, got {name}')
+        dest = work / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with dest.open('xb') as file:
+            file.write(build_program.bounded_file(source, 1000000))
+    if invoke(scan, work) != manifest.read_bytes():
+        raise ValueError('project imports changed during discovery')
+    compiler = BIN / 'ku-bootstrap'
+    invoke([compiler, 'check-project', manifest.name], work)
+    # Also check every provider reachable from main. The name binder alone
+    # cannot diagnose a source feature outside the linked emitter's subset.
+    try:
+        units, key, caller, headers = build_program.collect_units(compiler, work, paths)
+    except link_c.LinkError as error:
+        # emit_unit rotates the originating module to the front of the
+        # manifest. The emitter supplies a source span but not this path.
+        name = build_program.manifest_sources(manifest)[0]
+        raise ValueError(f'{name}: {error}') from error
+    return units, link_c.checked_aliases(units), key, caller, headers, paths
+
+
+def operations(work, paths):
+    result = {}
+    with tempfile.TemporaryDirectory(prefix='ku-stage5-inspect-') as tmp:
+        inspect = Path(tmp)
+        for path in paths:
+            source = (work / path).read_bytes()
+            (inspect / 'module.ku').write_bytes(source)
+            (inspect / 'mode').write_bytes(b'linked')
+            rows = [json.loads(line) for line in invoke([BIN / 'ku-flow'], inspect).splitlines()]
+            # The lowering preserves the parser's validated, post-order IDs.
+            # Every non-root result must have exactly one owner. Operands
+            # and deferred regions share this invariant.
+            owners = set()
+            for index, row in enumerate(rows, 1):
+                start, end = row['span']
+                if row['id'] != index or not 0 <= start <= end <= len(source):
+                    raise ValueError(f'{path}: malformed operation {index}')
+                for sequence in (row['args'], *row['regions']):
+                    for child in sequence:
+                        if not 0 < child < index or child in owners:
+                            raise ValueError(f'{path}: invalid operand {child} of {index}')
+                        owners.add(child)
+            if not rows or len(owners) != len(rows) - 1:
+                raise ValueError(f'{path}: disconnected structured IR')
+            result[path] = rows
+    return result
+
+
+def plan(units, key, lowered):
+    records = []
+    for unit in sorted(units, key=lambda u: u.export.key):
+        data = (json.loads(unit.plan.read_bytes()) if unit.plan != unit.source else
+                {'builtin': unit.export.key, 'symbol': unit.export.symbol})
+        if unit.plan != unit.source:
+            path, index = unit.export.key
+            if lowered[path][index - 1]['text'] != unit.export.source_name:
+                raise ValueError(f'{path}: function {index} disagrees with the linked provider')
+        records.append({'unit': data, 'c_sha256': sha256(unit.code).hexdigest()})
+    return json.dumps({'schema': 'ku.stage5.project-ir.v1', 'entry': key,
+                       'providers': records, 'operations': lowered},
+                      ensure_ascii=False, sort_keys=True, indent=2)
+
+
+def emit(directory, units, aliases, key, caller, headers, encoded):
+    # Same aliasing and ABI guards as link_c.link, embedded as source defines
+    # so the result can also be compiled without Python or a Ku installation.
+    directory.mkdir()
+    (directory / 'link-plan.json').write_text(encoded + '\n', encoding='utf-8')
+    include = directory / 'include'
+    include.mkdir()
+    for header, data in headers.items():
+        with (include / header.name).open('xb') as file:
+            file.write(data)
+    for i, unit in enumerate(sorted(units, key=lambda u: u.export.key)):
+        folder = directory / f'provider-{i:04d}'
+        folder.mkdir()
+        (folder / 'emitted.c').write_bytes(unit.code)
+        is_main = unit.export.key == key
+        if is_main:
+            (folder / 'caller.c').write_bytes(caller)
+        names = dict(aliases[unit.export.key])
+        for local, canonical in link_c.carrier_aliases(unit).items():
+            if names.setdefault(local, canonical) != canonical:
+                raise ValueError(f'conflicting C identifier {local}')
+        macros = ''.join(f'#define {a} {b}\n' for a, b in sorted(names.items()) if a != b)
+        (folder / 'unit.c').write_text(macros + link_c.wrapper(unit, is_main), encoding='ascii')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('check', 'ir', 'emit-c', 'build'))
+    parser.add_argument('entry', type=Path)
+    parser.add_argument('--root', type=Path, help='source root, defaults to the entry directory')
+    parser.add_argument('-o', '--output', type=Path, help='new C directory or executable')
+    parser.add_argument('--cc', default=os.environ.get('CC', 'cc'))
+    args = parser.parse_args()
+    if (args.action in ('emit-c', 'build')) != bool(args.output):
+        parser.error('only emit-c and build require -o')
+    entry = Path(os.path.abspath(args.entry))
+    root = (args.root or entry.parent).resolve(strict=True)
+    # Resolve directory aliases (e.g. macOS /tmp); do not dereference a
+    # symlink at the leaf and silently scan a different source file.
+    entry = entry.parent.resolve(strict=True) / entry.name
+    if args.output and os.path.lexists(args.output):
+        parser.error(f'output already exists: {args.output}')
+    with tempfile.TemporaryDirectory(prefix='ku-stage5-project-') as temporary:
+        work = Path(temporary).resolve()
+        units, aliases, key, caller, headers, paths = project(root, entry, work)
+        if args.action in ('ir', 'emit-c'):
+            encoded = plan(units, key, operations(work, paths))
+        if args.action == 'ir':
+            print(encoded)
+        elif args.action == 'emit-c':
+            emit(args.output, units, aliases, key, caller, headers, encoded)
+        elif args.action == 'build':
+            with tempfile.TemporaryDirectory(dir=args.output.absolute().parent) as staging:
+                executable = Path(staging) / 'program'
+                link_c.link(units, aliases, executable, key, caller, args.cc, [], [], 120, headers)
+                os.link(executable, args.output)  # never replace a pre-existing output or symlink
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as error:
+        sys.exit(f'ku-stage5: {error}')

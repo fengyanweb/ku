@@ -1,0 +1,95 @@
+// Declaration order is significant. ClientType admits only earlier records.
+import { Op } from "./numeric.ku"
+import { Identifier } from "./common.ku"
+import { ClientMember } from "./http_async_types.ku"
+import { FrameName, FrameBare, FrameSuffix } from "./frame_slots.ku"
+import { HostValueType } from "./frame_storage.ku"
+
+fn checkedName(&input:str):str! {
+    Identifier(input)?
+    names=" auto break case char const continue default do double else enum extern float for goto if "
+        +"inline int long register restrict return short signed sizeof static struct switch typedef union "
+        +"unsigned void volatile while _Alignas _Alignof _Atomic _Bool _Complex _Generic _Imaginary "
+        +"_Noreturn _Static_assert _Thread_local bool true false NULL "
+    if (names.contains(" "+input.clone()+" ")) fail "native record C keyword"
+    return FrameName(input)
+}
+
+fn PortOwned(&ty:str):bool {
+    return ty!="int" && ty!="bool" && ty!="null"
+}
+
+fn PortMove(&ops:[Op],&ty:str,expr:str):str! {
+    if (!PortOwned(ty)) return ok(expr)
+    if (ty=="str") return ok("ku_string_move(&("+expr+"))")
+    return ok("ku_move_"+FrameSuffix(ops,ty)?+"(&("+expr+"))")
+}
+
+fn PortDrop(&ops:[Op],&ty:str,expr:str):str! {
+    if (ty.contains("|")) {
+        inner=FrameBare(ty)?
+        if (!PortOwned(inner)) return ok("")
+        return ok("if (!("+expr.clone()+").is_null) { "+PortDrop(ops,inner,"("+expr+").value")?+" }")
+    }
+    if (!PortOwned(ty)) return ok("")
+    if (ty=="str") return ok("ku_string_drop(&("+expr+"));")
+    return ok("ku_drop_"+FrameSuffix(ops,ty)?+"(&("+expr+"));")
+}
+
+fn recordText(&c:str,&suffix:str,fields:str,drops:str):str {
+    result="KuResult_"+suffix.clone()
+    code="typedef struct "+c.clone()+" {\n"+fields+"} "+c.clone()+";\n"
+    code+="static "+c.clone()+" ku_move_"+suffix.clone()+"("+c.clone()+"* p) { "+c.clone()
+        +" v=*p; *p=("+c.clone()+"){0}; return v; }\n"
+    code+="static void ku_drop_"+suffix.clone()+"("+c.clone()+"* p) {\n  if (!p) return;\n"
+        +drops+"\n  *p=("+c.clone()+"){0};\n}\n"
+    code+="typedef struct "+result.clone()+" { bool ok; "+c.clone()+" value; KuError error; } "+result.clone()+";\n"
+    code+="static "+result.clone()+" ku_result_move_"+suffix.clone()+"("+result.clone()
+        +"* p) { "+result.clone()+" value=*p; *p=("+result.clone()+"){0}; return value; }\n"
+    code+="static void ku_result_drop_"+suffix.clone()+"("+result.clone()+"* p) {\n  if (!p) return;\n"
+        +"  if (p->ok) { ku_drop_"+suffix.clone()+"(&p->value); } else ku_error_drop(&p->error);\n"
+        +"  *p=("+result+"){0};\n}\n"
+    return code
+}
+
+fn PortRecords(&ops:[Op]):str! {
+    known=" int bool null str HttpResponse KuError "
+    includes=" "
+    code=""
+    for id in ops[ops.len()-1].args.clone() {
+        if (ops[id].kind!="Struct") continue
+        name=checkedName(ops[id].text)?
+        if (known.contains(" "+name.clone()+" ") || ops[id].args.len()<1 || ops[id].args.len()>64)
+            fail "invalid native record"
+        fields=""
+        drops=""
+        seen=" "
+        for node in ops[id].args.clone() {
+            key=checkedName(ops[node].text)?
+            if (seen.contains(" "+key.clone()+" ")) fail "duplicate native record field"
+            seen+=key.clone()+" "
+            ty=ClientMember(ops,name,key)?
+            bare=ty.clone()
+            if (ty.contains("|")) bare=FrameBare(ty)?
+            c=HostValueType(ops,bare)?
+            if (ty.contains("|")) {
+                nullable="__ku_nullable_type_"+FrameSuffix(ops,bare)?
+                if (!includes.contains(" "+bare.clone()+" ")) {
+                    includes+=bare.clone()+" "
+                    code+="typedef struct { bool is_null; "+c.clone()+" value; } "+nullable.clone()+";\n"
+                }
+                c=nullable
+            }
+            fields+="  "+c+" "+key.clone()+";\n"
+            release=PortDrop(ops,ty,"p->"+key)?
+            if (release!="") {
+                if (drops!="") release+="\n"
+                drops="  "+release+drops.clone()
+            }
+        }
+        code+=recordText(HostValueType(ops,name)?,FrameSuffix(ops,name)?,fields,drops)
+        known+=name+" "
+        if (code.byte_len()>16777216) fail "native record output limit"
+    }
+    return ok(code)
+}

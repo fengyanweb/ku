@@ -1,0 +1,148 @@
+// Every emitted case is one bounded action. A long contains retains its
+// cursor and yields back to the parent after one runtime slice.
+import { Op } from "./numeric.ku"
+import { PgStatic } from "./pg_operands.ku"
+import { PgHandler, PgVisible } from "./pg_tree.ku"
+import { ObjectShape, ObjectPlain, ObjectRead, ObjectSlot } from "./object_shape.ku"
+
+fn ObjectCase(node:int,code:str):str {
+    return "    case "+str(node+1)+"u: {\n"+code+"        break;\n    }\n"
+}
+
+fn ObjectNext(node:int):str { return "        f->pc="+str(node+1)+"u;\n" }
+
+fn receiver(&ops:[Op],i:int,&method:str,n:int):int! {
+    if (ops[i].kind!="Call" || !ObjectPlain(ops[i],n+1)) fail "object invalid call"
+    field=ops[i].args[0]
+    if (ops[field].kind!="Field" || ops[field].text!=method || !ObjectPlain(ops[field],1))
+        fail "object invalid method"
+    return ok(ops[field].args[0])
+}
+
+fn ObjectAtom(&ops:[Op],&s:ObjectShape,i:int,&ty:str):str! {
+    if (ops[i].kind=="Variable") return ok(ObjectSlot(ObjectRead(ops,s,i,ty)?))
+    if (ty=="int" && ops[i].kind=="Call") {
+        input=receiver(ops,i,"byte_len",0)?
+        return ok("(int64_t)"+ObjectSlot(ObjectRead(ops,s,input,"str")?)+".len")
+    }
+    if (!ObjectPlain(ops[i],0)) fail "object expected scalar"
+    if (ty=="str" && ops[i].kind=="String") return ok(PgStatic(i))
+    if (ty=="int" && ops[i].kind=="Int" && ops[i].value>=0) return ok("INT64_C("+str(ops[i].value)+")")
+    if (ty=="bool" && ops[i].kind=="Bool") {
+        // The declared tree stores both Bool literals in text. The numeric
+        // payload is zero in either case, unlike a literal Int.
+        if (ops[i].value==0 && ops[i].text=="true") return ok("true")
+        if (ops[i].value==0 && ops[i].text=="false") return ok("false")
+    }
+    fail "object scalar type mismatch"
+}
+
+fn ObjectPredicate(&ops:[Op],&s:ObjectShape,i:int,yes:int,no:int,depth:int):str! {
+    if (depth>32) fail "object predicate depth limit"
+    test=""
+    start=""
+    if (ops[i].kind=="Binary") {
+        op=ops[i].text.clone()
+        if (op=="&&" || op=="||") {
+            if (ops[i].args.len()!=1 || ops[i].body.len()!=1 || ops[i].other.len()!=0)
+                fail "object invalid short circuit"
+            left=ops[i].args[0]
+            right=ops[i].body[0]
+            hit=yes
+            miss=no
+            if (op=="&&") hit=right
+            else miss=right
+            a=ObjectPredicate(ops,s,left,hit,miss,depth+1)?
+            b=ObjectPredicate(ops,s,right,yes,no,depth+1)?
+            return ok(ObjectCase(i,ObjectNext(left))+a+b)
+        }
+        if (!ObjectPlain(ops[i],2) ||
+            (op!=">" && op!="<" && op!=">=" && op!="<=" && op!="==" && op!="!="))
+            fail "object unsupported comparison"
+        a=ObjectAtom(ops,s,ops[i].args[0],"int")?
+        b=ObjectAtom(ops,s,ops[i].args[1],"int")?
+        test="("+a+op+b+")"
+    } else if (ops[i].kind=="Unary") {
+        if (!ObjectPlain(ops[i],1) || ops[i].text!="!") fail "object unsupported unary"
+        arg=ops[i].args[0]
+        return ok(ObjectCase(i,ObjectNext(arg))+ObjectPredicate(ops,s,arg,no,yes,depth+1)?)
+    } else if (ops[i].kind=="Call") {
+        input=receiver(ops,i,"contains",1)?
+        hay=ObjectAtom(ops,s,input,"str")?
+        needle=ObjectAtom(ops,s,ops[i].args[1],"str")?
+        start="        int64_t match_result=ku_task_string_contains_step("+hay+","+needle+",&f->offset,&f->matched);\n"
+            +"        if (match_result==-2) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n"
+            +"        if (!match_result) break;\n"
+            +"        f->offset=0; f->matched=0;\n"
+        test="(match_result==1)"
+    } else test=ObjectAtom(ops,s,i,"bool")?
+    return ok(ObjectCase(i,start+"        f->pc="+test+"?"+str(yes+1)+"u:"+str(no+1)+"u;\n"))
+}
+
+// An index borrows the object. Extraction consumes its own result even on
+// failure. Do not overwrite a previous string until its replacement exists.
+fn checkedCase(&ops:[Op],&s:ObjectShape,node:int,force:int,edge:int,next:int,
+    &target:str,&ty:str,call:str):str! {
+    if (PgHandler(ops,s.up,force)?!=edge) fail "object catch edge mismatch"
+    failure="            ku_error_drop(&r.error);\n"+ObjectNext(edge)
+    if (edge<0) failure="            f->out.error=ku_error_move(&r.error);\n"+ObjectNext(-1)
+    result="KuResult_kuvalue"
+    commit=target.clone()+"=ku_value_move(&r.value);"
+    if (ty=="str") {
+        result="KuResult_str"
+        commit="ku_string_drop(&"+target.clone()+"); "+target.clone()+"=ku_string_move(&r.value);"
+    } else if (ty=="int") {
+        result="KuResult_int"
+        commit=target.clone()+"=r.value;"
+    } else if (ty!="KuValue") fail "object invalid effect result"
+    return ok(ObjectCase(node,"        "+result+" r="+call+";\n        if (!r.ok) {\n"
+        +failure+"        } else {\n            "+commit+"\n"+ObjectNext(next)+"        }\n"))
+}
+
+fn lookup(&ops:[Op],&s:ObjectShape,force:int):str! {
+    if (ops[force].kind!="TryUnwrap" || !ObjectPlain(ops[force],1)) fail "object unchecked lookup"
+    i=ops[force].args[0]
+    if (ops[i].kind!="Index" || !ObjectPlain(ops[i],2)) fail "object expected JSON index"
+    source=ObjectRead(ops,s,ops[i].args[0],"KuValue")?
+    key=ObjectAtom(ops,s,ops[i].args[1],"str")?
+    return ok("ku_task_host_json_get(h,"+ObjectSlot(source)+","+key+")")
+}
+
+fn ObjectEffect(&ops:[Op],&s:ObjectShape,stmt:int,edge:int,next:int):str! {
+    force=ops[stmt].args[0]
+    i=ops[force].args[0]
+    target=ObjectSlot(s.origins[stmt])
+    if (s.types[stmt]=="KuValue") {
+        call=""
+        if (ops[i].kind=="Index") call=lookup(ops,s,force)?
+        else {
+            space=receiver(ops,i,"decode",1)?
+            if (ops[space].kind!="Variable" || !ObjectPlain(ops[space],0) || ops[space].text!="json")
+                fail "object expected standard JSON decoder"
+            text=ObjectAtom(ops,s,ops[i].args[1],"str")?
+            call="ku_task_host_json_decode(h,"+text+")"
+        }
+        return checkedCase(ops,s,stmt,force,edge,next,target,"KuValue",call)
+    }
+    method="as_str"
+    if (s.types[stmt]=="int") method="as_int"
+    source=receiver(ops,i,method,0)?
+    first=""
+    owner=""
+    node=stmt
+    if (ops[source].kind=="TryUnwrap") {
+        first=checkedCase(ops,s,stmt,source,edge,force,"f->scratch","KuValue",lookup(ops,s,source)?)?
+        owner="f->scratch"
+        node=force
+    } else {
+        origin=ObjectRead(ops,s,source,"KuValue")?
+        limit=s.task
+        for j in limit {
+            if (j>source && ops[j].kind=="Variable" && ops[j].text==ops[origin].text &&
+                PgVisible(s.up,origin,j)) fail "object use after JSON move"
+        }
+        owner=ObjectSlot(origin)
+    }
+    call="ku_task_host_json_"+method+"(h,&"+owner+")"
+    return ok(first+checkedCase(ops,s,node,force,edge,next,target,s.types[stmt],call)?)
+}

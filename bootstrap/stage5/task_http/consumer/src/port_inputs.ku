@@ -1,0 +1,96 @@
+// Validate source, driver, allocation and overlapping leaf ranges before
+// transferring any owned argument. Revalidate as new host extents are known.
+import { Op } from "./numeric.ku"
+import { HostValueType } from "./frame_storage.ku"
+import { PortOwned, PortMove, PortDrop } from "./port_layout.ku"
+import { PortWalk } from "./port_walk.ku"
+
+struct PortInput {
+    decl:str
+    args:str
+    init:str
+    restore:str
+    rejected:str
+    guard:str
+}
+
+fn span(&place:str):str {
+    return "{"+place.clone()+",sizeof(*"+place.clone()+"),0}"
+}
+
+fn header(&a:str,&c:str):str {
+    code="  if (!ku_task_frame_storage_valid("+a.clone()+",sizeof(*"+a.clone()+"),sizeof(*"+a.clone()
+        +"),KU_TASK_FRAME_ALIGNOF("+c.clone()+")))\n    return KU_TASK_DRIVER_INVALID_ARGUMENT;\n"
+    code+="  if (driver && !ku_task_driver_external_storage(driver,"+a.clone()+",sizeof(*"+a.clone()
+        +"),KU_TASK_FRAME_ALIGNOF("+c.clone()+")))\n    return KU_TASK_DRIVER_INVALID_ARGUMENT;\n"
+    code+="  for(size_t j=0;j<count;j++) if (extra[j].bytes && ku_task_frame_ranges_overlap(\n      "
+        +a.clone()+",sizeof(*"+a.clone()+"),extra[j].pointer,extra[j].bytes)) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n"
+    return code
+}
+
+fn PortInputs(&ops:[Op],&id:str,&params:[str]):PortInput! {
+    input=PortInput{decl:"",args:"",init:"",restore:"",rejected:"",guard:""}
+    n=params.len()
+    if (n>64) fail "task parameter limit"
+    head=""
+    body=""
+    headers=""
+    leaves=0
+    for i in n {
+        ty=params[i].clone()
+        if (ty.contains("|")) fail "task host nullable argument"
+        c=HostValueType(ops,ty)?
+        a="arg_"+str(i)
+        if (i>0) headers+=", "
+        headers+=span(a)
+        head+=header(a,c)
+        for j in i {
+            if (PortOwned(ty) || PortOwned(params[j])) {
+                head+="  if (ku_task_frame_ranges_overlap("+a.clone()+",sizeof(*"+a.clone()
+                    +"),arg_"+str(j)+",sizeof(*arg_"+str(j)+"))) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n"
+            }
+        }
+        source="(*"+a.clone()+")"
+        visit=PortWalk(ops,ty,source.clone(),"input",n,0,64)?
+        leaves+=visit.strings
+        if (leaves>64) fail "input string leaf limit"
+        body+=visit.text
+        input.decl+=", "+c+"* "+a.clone()
+        input.args+=", "+a.clone()
+        input.init+="  frame->s_"+str(i)+"="+PortMove(ops,ty,source.clone())?
+            +"; frame->header.initialized |= UINT64_C(1)<<"+str(i)+";\n"
+        if (PortOwned(ty)) {
+            input.rejected+="  "+PortDrop(ops,ty,source)?+"\n"
+            input.restore+="  *"+a+"="+PortMove(ops,ty,"instance->frame.s_"+str(i))?+";\n"
+            input.restore+="  instance->frame.header.initialized &= ~(UINT64_C(1)<<"+str(i)+");\n"
+        }
+    }
+    width=n
+    if (n==0) {
+        width=1
+        headers="{0}"
+    }
+    input.guard="static uint32_t ku_stage_inputs_"+id.clone()+"(KuTaskDriverV1* driver,\n"
+        +"    const KuTaskAdapterBufferV1* extra,size_t count,size_t* charge"+input.decl.clone()+") {\n"
+        +"  KuTaskAdapterBufferV1 headers["+str(width)+"]={"+headers+"};\n"
+        +"  KuTaskAdapterBufferV1 ranges[64];\n  size_t used=0;\n  uint32_t checked=KU_TASK_DRIVER_OK;\n"
+        +"  (void)driver; (void)charge; (void)checked; (void)headers; (void)extra; (void)count;\n"
+        +head+body+"  return ku_task_adapter_ranges_disjoint(ranges,used);\n}\n"
+    return ok(input)
+}
+
+fn checkCall(&id:str,&args:str,driver:str,&extra:str,n:int):str {
+    return "  checked=ku_stage_inputs_"+id.clone()+"("+driver+",(KuTaskAdapterBufferV1[]){"
+        +extra.clone()+"},"+str(n)+"u,&charge"+args.clone()+");\n  if (checked!=KU_TASK_DRIVER_OK) return checked;\n"
+}
+
+fn PortChecks(template:str,&id:str,&input:PortInput):str {
+    plain="{output,sizeof(*output),0},{source,source ? sizeof(*source) : 0,0}"
+    hosted=span("host")+","+span("output")+",{&source,sizeof(source),0}"
+    ticket=hosted.clone()+","+span("parent")+","+span("host->control")
+    c=template.replace("@CHARGE@",checkCall(id,input.args,"driver",plain,2))
+    c=c.replace("@HOSTED_CHARGE@",checkCall(id,input.args,"NULL",hosted,3))
+    c=c.replace("@HOSTED_TICKET_ALIASES@","  charge=0;\n"+checkCall(id,input.args,"NULL",ticket,5))
+    c=c.replace("@HOSTED_RUNTIME_INPUTS@","  charge=0;\n"+checkCall(id,input.args,"driver",ticket,5))
+    return c
+}

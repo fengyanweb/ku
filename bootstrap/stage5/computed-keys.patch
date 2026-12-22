@@ -1,0 +1,117 @@
+--- a/bootstrap/semantics/linked_null_types_c.ku
++++ b/bootstrap/semantics/linked_null_types_c.ku
+@@ -9,7 +9,7 @@
+ import { ExplicitType, RejectLayout, StructLayout } from "./struct_layouts.ku"
+ import { CTypeName, ResolveProjectionDirectFunction, RequireProjectionBuiltin, ProjectionBuiltinLinkId, LinkedBufferResult, LinkedIntArrayCallbackNominal, LinkedIntAppendCallbackNominals } from "./struct_projection_c.ku"
+ import { OwningStructDropReference } from "./nested_struct_c.ku"
+-import { BoundLinkPlanType, BoundLinkPlanTypeWithKind, BuiltinLinkPlanType, IntArrayLinkPlanType, LinkedNullExpression, LinkedNullFunction, LinkedNullOwnedArray, LinkedNullIntArrayOwner, LinkedNullSlot, LinkedNullState, LinkedReadonlyExpression, LinkPlanType, LinkedViewPointee, NullLinkPlanResult, PreserveLinkedOwners, ReadLinkedNullBinding, RememberLinkedCall, StrArrayViewLinkPlanType } from "./link_plan_c.ku"
++import { BoundLinkPlanType, BoundLinkPlanTypeWithKind, BuiltinLinkPlanType, IntArrayLinkPlanType, LinkedNullExpression, LinkedNullFunction, LinkedNullOwnedArray, LinkedNullIntArrayOwner, LinkedNullSlot, LinkedNullState, LinkedReadonlyExpression, LinkPlanType, LinkedViewPointee, PreserveLinkedOwners, ReadLinkedNullBinding, RememberLinkedCall, StrArrayViewLinkPlanType } from "./link_plan_c.ku"
+
+ struct LinkedNullProject {
+     supplied: [SuppliedModule]
+@@ -380,7 +380,7 @@
+ }
+
+ fn LinkedCheckedResultPlan(&result: TypeNameBinding, unit: int): LinkPlanType! {
+-    if (!LinkedNullHasResultValue(result)) return ok(NullLinkPlanResult())
++    if (!LinkedNullHasResultValue(result)) return ok(BuiltinLinkPlanType("null", "KuBootstrapResultNull", false))
+     carrier = LinkedCheckedResultCType(result)?
+     if (result.declaration_kind == "LocalJson") return ok(BuiltinLinkPlanType("KuValue", carrier, false))
+     if (LinkedNullOwnedArray(result)) return ok(BoundLinkPlanTypeWithKind(result, unit, carrier, false, "StructArray"))
+--- a/bootstrap/semantics/linked_null_values_c.ku
++++ b/bootstrap/semantics/linked_null_values_c.ku
+@@ -5,7 +5,7 @@
+ import { LinkedCharacterSource, LowerLinkedStringReplace, MaterializeLinkedCharacters } from "./struct_string_calls.ku"
+ import { AppendLinkedArrayElement, EmitLinkedClone, PrepareLinkedScopedCallbackArgument } from "./linked_array_fields_c.ku"
+ import { CheckLinkedScopedCallback, EmitLinkedPlainInvocation, EmitLinkedScopedCallbackCall, IsLinkedBuiltinLenCall, LinkedScopedCallbackFunction, PublishLinkedCheckedValue, LinkedNullResultType } from "./link_plan_json_c.ku"
+-import { CheckedAppendFault, CheckedAppendFaultHandoff, CheckedAppendInvocation, CheckedLinkedCallbackExpression } from "./guarded_string_parts.ku"
++import { CheckedAppendFault, CheckedAppendInvocation, CheckedLinkedCallbackExpression } from "./guarded_string_parts.ku"
+ import { LinkedViewArgument, MatchesLinkedFieldValue, MoveLinkedNullSlot } from "./linked_member_ownership.ku"
+ import { Node } from "../stage2/ast.ku"
+ import { FindLinkedLocalRead } from "./call_contracts.ku"
+@@ -14,7 +14,7 @@
+ import { IsLinkedNegation, IsLinkedReaderParameter, TypeNameBinding } from "./type_names.ku"
+ import { DeclarationSpan } from "./names.ku"
+ import { FieldIndex, LayoutIndex, RejectLayout } from "./struct_layouts.ku"
+-import { ContainsIndex } from "./struct_projection_c.ku"
++import { ContainsIndex, LinkedAppendFaultRelayCode } from "./struct_projection_c.ku"
+ import { AppendLinkedCheckedInvocation, IsLinkedScopedCallback, LinkedCheckedCall, LinkedDirectCallExpression, LinkedScalarArrayLayout, LinkedNullArguments, LinkedLocalAppendIndex, RememberLinkedCall, LinkedNullBinding, LinkedNullExpression, LinkedNullFunction, LinkedNullOwnedArray, LinkedNullOwner, LinkedNullState, LinkedNullValue, LinkedReadonlyExpression } from "./link_plan_c.ku"
+ import { LinkedCheckedResultCType, LinkedIntResult, LinkedNullArrayElement, LinkedNullCType, LinkedNullChild, LinkedNullHasResultValue, LinkedNullLiteralType,
+          LinkedBuiltin, LinkedNullNode, LinkedNullProject, LinkedNullView, LowerLinkedContextualArgument, LowerLinkedNullLeaf, SameLinkedType } from "./linked_null_types_c.ku"
+@@ -202,7 +202,7 @@
+         if (slot != 0 && IsLinkedScopedCallback(state.slots[slot - 1].value.ty)) {
+             return LowerLinkedScopedCallbackCall(project, state, call, slot, id, depth, true)
+         }
+-        if (slot == 0) { local = LinkedLocalAppendIndex(state, target.text) }
++        if (slot == 0) local = LinkedLocalAppendIndex(state, target.text)
+     }
+     if (local > 0) {
+         callee = state.local_appends[local - 1].function.clone()
+@@ -213,7 +213,7 @@
+         arguments.state.code += CheckedAppendFault(id)
+         next = AppendLinkedCheckedInvocation(arguments.state, LinkedNullResultType(callee)?, result,
+             CheckedAppendInvocation(callee.symbol, arguments.args, environment, id),
+-            arguments.handoff + CheckedAppendFaultHandoff(id))
++            arguments.handoff + LinkedAppendFaultRelayCode("fault" + str(id)))
+         return ok(LinkedCheckedCall { state: next, result: callee.result, text: result, id: id })
+     }
+     callee = ResolveLinkedChecked(project, state, call, target, true)?
+--- a/bootstrap/semantics/project_manifest.ku
++++ b/bootstrap/semantics/project_manifest.ku
+@@ -10,7 +10,7 @@
+ import { LinkedBuiltin, LinkedIntResult, LinkedNullChild, LinkedNullNode, LinkedNullProject, LinkedStringResult } from "./linked_null_types_c.ku"
+ import { GuardLinkedStringPredicate } from "./guarded_struct_c.ku"
+ import { MoveLinkedNullSlot, DropLinkedNullScope, LinkedMemberUnavailable, RequireLinkedMove } from "./linked_member_ownership.ku"
+-import { AddLinkedNullSlot } from "./linked_parameters_c.ku"
++import { AddLinkedNullSlot, IsLinkedIntConversion } from "./linked_parameters_c.ku"
+ import { LowerLinkedPredicate, LowerLinkedCopyRebind } from "./linked_char_iter_c.ku"
+ import { LowerLinkedArrayAppend, LinkedForLoop, LowerLinkedLocal, OpenLinkedBooleanWhile, StoreLinkedCopyAssignment } from "./linked_owner_assignment_c.ku"
+ import { LowerLinkedTargetSet } from "./linked_function_c.ku"
+@@ -152,9 +152,9 @@
+ }
+
+ fn dictionarySlot(&state: LinkedNullState, &root: Node): int {
+-    if (root.kind != "Variable" || root.edge_count != 0) { return 0 }
++    if (root.kind != "Variable" || root.edge_count != 0) return 0
+     slot = LinkedNullBinding(state.slots, root.text)
+-    if (slot == 0 || state.slots[slot - 1].value.ty.declaration_kind != "LocalIntMap") { return 0 }
++    if (slot == 0 || state.slots[slot - 1].value.ty.declaration_kind != "LocalIntMap") return 0
+     return slot
+ }
+
+@@ -169,11 +169,13 @@
+     // The resulting ownership path, rather than the syntax of the first
+     // receiver, establishes whether it belongs to an existing live owner.
+     member = key && source.kind == "Field" && source.edge_count == 1
+-    if (key && source.kind == "Call" && source.edge_count == 1) {
++    if (key && source.kind == "Call" && source.edge_count > 0) {
+         method = LinkedNullNode(project, 1, LinkedNullChild(project, 1, source, 0))
+-        if (method.kind != "Field" || method.text != "clone" || method.edge_count != 1 ||
+-            !LinkedChildKindIs(project, method, 0, "Variable")) {
+-            RejectLayout("linked_dictionary_operand", "expected an explicit local key clone", DeclarationSpan(source))?
++        // Reuse the read expression's checked projection and binding rules.
++        // Neither a clone nor the built-in conversion transfers its receiver.
++        if (!(source.edge_count == 1 && method.kind == "Field" && method.text == "clone" && method.edge_count == 1)
++            && !IsLinkedIntConversion(project, state, method, source.edge_count - 1)) {
++            RejectLayout("linked_dictionary_operand", "expected an explicit key clone or scalar conversion", DeclarationSpan(source))?
+         }
+     } else if (!member && (source.edge_count != 0 ||
+         (source.kind != "Variable" && source.kind != "String" && source.kind != "Int"))) {
+@@ -251,7 +253,7 @@
+     field = LinkedNullNode(project, 1, LinkedNullChild(project, 1, call, 0))
+     if (field.kind != "Field" || field.text != "get_or" || field.edge_count != 1) { return 0 }
+     root = LinkedNullNode(project, 1, LinkedNullChild(project, 1, field, 0))
+-    if (dictionarySlot(state, root) == 0) { return 0 }
++    if (dictionarySlot(state, root) == 0) return 0
+     return lookup
+ }
+
+@@ -263,7 +265,7 @@
+     field = LinkedNullNode(project, 1, LinkedNullChild(project, 1, call, 0))
+     root = LinkedNullNode(project, 1, LinkedNullChild(project, 1, field, 0))
+     slot = dictionarySlot(state, root)
+-    if (slot == 0) { RejectLayout("linked_dictionary_slot", "expected a local dictionary", DeclarationSpan(root))? }
++    if (slot == 0) RejectLayout("linked_dictionary_slot", "expected a local dictionary", DeclarationSpan(root))?
+     owner = state.slots[slot - 1].value.clone()
+     if (LinkedMemberUnavailable(state, owner, true)) {
+         RejectLayout("linked_dictionary_moved", "cannot read moved dictionary", DeclarationSpan(root))?

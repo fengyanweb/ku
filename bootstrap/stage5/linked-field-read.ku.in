@@ -1,0 +1,401 @@
+import { PublishLinkedCheckedValue, EmitLinkedPlainInvocation } from "./link_plan_json_c.ku"
+import { ValidateLinkedPayload, RegisterLinkedNullType, RequireLinkedArrayValidation, AddLinkedNullSlot } from "./linked_parameters_c.ku"
+import { LinkedLocalReadCaptures, RequireLinkedMutableName, LinkedLocalReadBinding } from "./call_contracts.ku"
+import { MatchesLinkedFieldValue, LinkedMemberPath, LinkedMemberUnavailable, LinkedNullDropC, MoveLinkedNullSlot, CheckLinkedAddition, LinkedViewArgument } from "./linked_member_ownership.ku"
+import { Node } from "../stage2/ast.ku"
+import { DeclarationSpan } from "./names.ku"
+import { FieldIndex, ReadLinkedErrorMember, RejectLayout, HasBoundArrayMembers, LayoutIndex, StructFieldLayout } from "./struct_layouts.ku"
+import { LinkedNullOwnedArray, LinkedNullFunction, LinkedDirectCallExpression, RegisterLinkedCarrier, RememberLinkedCall, LinkedScalarArrayOwner, LinkedNullArguments, LinkedCheckedCall, LinkedNullValue, LinkedNullState, LinkedNullBinding, LinkedIntArrayLayout, LinkedErrorField, LinkedReadonlyExpression, LinkedRecordFields, LinkedNullExpression, LinkedNullOwner } from "./link_plan_c.ku"
+import { LinkedNullChild, LinkedBuiltin, LinkedNullCType, SameLinkedType, LinkedNullArrayElement, LinkedNullArrayPrefix, LinkedNullResultCleanupReference, LinkedNullProject, LinkedStringResult, LinkedIntResult, LinkedNullDependency, LinkedNullNode } from "./linked_null_types_c.ku"
+import { GuardOwnedDrops } from "./guarded_struct_c.ku"
+import { LinkedIntSnapshotCall, LinkedRecordCloneCall } from "./guarded_string_parts.ku"
+import { CanCloneManagedRecord } from "./nested_struct_c.ku"
+import { ContainsIndex, CTypeName } from "./struct_projection_c.ku"
+import { TypeNameBinding, LinkedCopyResult, RetagTypeNameBinding } from "./type_names.ku"
+import { RegisterLinkedElementClone, EmitLinkedOwnedArrayClone, OwnedRecordArrayCloneLayout } from "./struct_array_c.ku"
+import { Span } from "../stage2/span.ku"
+import { EmitCheckedScalarArithmetic, EmitScalarStringPair } from "./scalar_int_emit.ku"
+import { ReadArrayItem } from "./scalar_program_c.ku"
+
+fn FinishLinkedFieldRead(&project: LinkedNullProject, receiver: LinkedNullExpression, &node: Node,
+                         place: bool): LinkedNullExpression! {
+    ty = receiver.value.ty.clone()
+    if (ty.declaration_kind == "CaughtError") {
+        at = DeclarationSpan(node)
+        member = ReadLinkedErrorMember(receiver.value.text, node.text, receiver.state.moved_error_fields, at.clone())?
+        return LinkedErrorField(receiver, member, at)
+    }
+    if (ty.declaration_kind != "Struct") {
+        RejectLayout("linked_field_type", "expected a readonly struct field receiver", DeclarationSpan(node))?
+    }
+    fields = LinkedRecordFields(receiver.state.layouts, receiver.state.owning_layouts, ty)?
+    ordinal = FieldIndex(fields, node.text)
+    if (ordinal == 0) {
+        RejectLayout("linked_unknown_field", "unknown field '" + node.text.clone() + "'", DeclarationSpan(node))?
+    }
+    field_type = fields[ordinal - 1].resolved.clone()
+    member = receiver.value.text + ".f" + str(ordinal - 1)
+    field = LinkedReadonlyExpression(receiver.state, field_type, member)
+    field.value.slot = receiver.value.slot
+    field.value.member_path = LinkedMemberPath(receiver.value, ordinal)
+    // A target may replace a field that was moved. Resolving its receiver
+    // still requires every enclosing part on that path to be live.
+    if ((!place || field.value.member_path == "") && LinkedMemberUnavailable(field.state, field.value, false)) {
+        RejectLayout("linked_moved_member", "cannot read a field already moved from its parent", DeclarationSpan(node))?
+    }
+    if (field.value.ty.declaration_kind == "StructArray" || field.value.ty.declaration_kind == "BuiltinArray") {
+        ty = field.value.ty.clone()
+        next = RegisterLinkedNullType(project, field.state, ty)?
+        if (field.value.ty.declaration_kind == "StructArray") {
+            next = RequireLinkedArrayValidation(next, field.value.ty.clone())
+            element = LinkedNullArrayElement(field.value.ty.clone())
+            next.code += LinkedNullResultCleanupReference(next.owning_layouts, element)
+        }
+        address = "(&(" + field.value.text.clone() + "))"
+        next.code += "    if (!" + LinkedNullArrayPrefix(field.value.ty) + "_valid(" + address.clone()
+            + ") || (uintmax_t)" + address.clone() + "->len > (uintmax_t)INT64_MAX) { invalid_array = true; goto cleanup; }\n"
+        field.state = next
+        // A field of an owned record can transfer its array header. A
+        // field reached from a View exposes only its readonly address.
+        if (field.value.ty.declaration_kind == "StructArray" && field.value.member_path != "") {
+            field.value.ty.declaration_kind = "OwnedStructArray"
+        } else if (LinkedIntArrayLayout(field.value.ty) && field.value.member_path != "") {
+            field.value.ty.declaration_kind = "OwnedIntArray"
+        } else {
+            field.value.text = address
+            field.value.borrowed = true
+        }
+    } else {
+        field.value.borrowed = LinkedNullOwner(field.value.ty)
+    }
+    return ok(field)
+}
+
+fn CloneLinkedRecord(&project: LinkedNullProject, source: LinkedNullExpression, &at: Node,
+                     id: int): LinkedNullExpression! {
+    ty = source.value.ty.clone()
+    if (LinkedMemberUnavailable(source.state, source.value, true)) {
+        RejectLayout("linked_clone_moved", "cloning a whole struct requires all fields to be available", DeclarationSpan(at))?
+    }
+    layout = LayoutIndex(source.state.layouts, ty.module_index, ty.declaration_node)
+    arrays = HasBoundArrayMembers(source.state.layouts, layout)
+    text = source.value.text
+    output = AddLinkedNullSlot(project, source.state, "", "t" + str(id), ty, false)?
+    value = output.value
+    next = output.state
+    next.slots[value.slot - 1].live = true
+    direct = false
+    if (!arrays) {
+        drops = GuardOwnedDrops(next.layouts, layout, text)
+        direct = drops == ""
+    }
+    if (direct) {
+        next.code += "    " + value.text.clone() + " = " + text + ";\n"
+    } else if (arrays && !CanCloneManagedRecord(next.layouts, layout)) {
+        fields = LinkedRecordFields(next.layouts, next.owning_layouts, value.ty)?
+        // Layout validation has already bounded the graph. Unroll one
+        // level of record members in the producer, never the input length.
+        // Each owned destination starts empty, including every array row.
+        for index in fields.len() {
+            outer = fields[index].resolved.clone()
+            suffix = ".f" + str(index)
+            input = text.clone() + suffix.clone()
+            outputText = value.text.clone() + suffix
+            rows = outer.declaration_kind == "StructArray"
+            nested = outer.declaration_kind == "Struct"
+            children:[StructFieldLayout] = []
+            count = 1
+            if (rows || nested) {
+                child = LayoutIndex(next.layouts, outer.module_index, outer.declaration_node)
+                if (child == 0 || nested && !HasBoundArrayMembers(next.layouts, child))
+                    RejectLayout("linked_nested_array_clone", "expected a record array or a nested record with array fields", outer.span.clone())?
+                children = LinkedRecordFields(next.layouts, next.owning_layouts, outer)?
+                count = children.len()
+            }
+            if (rows) {
+                next = RegisterLinkedNullType(project, next, outer.clone())?
+                next = RequireLinkedArrayValidation(next, outer.clone())
+                prefix = LinkedNullArrayPrefix(outer)
+                element = CTypeName(outer.module_index, outer.declaration_node)
+                // Capacity zero has the existing legacy len interpretation.
+                // The validator also checks the allocation multiplication.
+                next.code += "    if (!" + prefix + "_valid(&" + input.clone() + ") || (uintmax_t)" + input.clone()
+                    + ".len > (uintmax_t)INT64_MAX) { invalid_array = true; goto cleanup; }\n"
+                    + "    if (" + input.clone() + ".len) {\n"
+                    + "        " + outputText.clone() + ".data = malloc(" + input.clone() + ".len * sizeof(*" + outputText.clone() + ".data));\n"
+                next.code += "        if (!" + outputText.clone() + ".data) { out_of_memory = true; goto cleanup; }\n"
+                    + "        " + outputText.clone() + ".capacity = " + input.clone() + ".len;\n"
+                    + "        while (" + outputText.clone() + ".len < " + input.clone() + ".len) {\n"
+                    + "            const size_t clone_index = " + outputText.clone() + ".len;\n"
+                    + "            " + outputText.clone() + ".data[clone_index] = (" + element + "){0};\n"
+                    + "            ++" + outputText.clone() + ".len;\n"
+                // The parent owns the zeroed row before any child allocation.
+                // A failing child can now use the ordinary reverse-order drop.
+                input += ".data[clone_index]"
+                outputText += ".data[clone_index]"
+            }
+            for member in count {
+                field = outer.clone()
+                origin = input.clone()
+                target = outputText.clone()
+                label = "t" + str(id) + "_" + str(index)
+                if (rows || nested) {
+                    field = children[member].resolved.clone()
+                    origin += ".f" + str(member)
+                    target += ".f" + str(member)
+                    label += "_" + str(member)
+                }
+                if (LinkedStringResult(field)) {
+                    next.uses_clone = true
+                    next.uses_struct_view = true
+                    next.code += "    { KuProjectionString part = " + origin + ";\n"
+                        + "        if ((part.len && !part.ptr) || part.storage > KU_PROJECTION_STRING_OWNED || (part.storage == KU_PROJECTION_STRING_OWNED && part.len > part.capacity)) { invalid_struct_view = true; goto cleanup; }\n"
+                        + "        if (!ku_linked_clone_string(part, &" + target + ")) { out_of_memory = true; goto cleanup; }\n    }\n"
+                } else {
+                    integer_array = LinkedIntArrayLayout(field)
+                    strings = field.declaration_kind == "BuiltinArray" && field.name == "str"
+                    if (!integer_array && !strings && !LinkedCopyResult(field))
+                        RejectLayout("linked_nested_array_clone", "record snapshot requires immediate [int], [bool], [str], str, int or bool fields", field.span.clone())?
+                    next = RegisterLinkedNullType(project, next, field)?
+                    if (integer_array) {
+                        next.uses_int_snapshot = true
+                        next.code += LinkedIntSnapshotCall(origin, target, label)
+                    } else if (strings) {
+                        // RegisterLinkedNullType emitted the header validator. Validate
+                        // element storage before a clone can read any owned payload.
+                        // The record drop follows the new array's initialized prefix.
+                        next.uses_clone = true
+                        next.uses_str_snapshot = true
+                        next.code += "    {\n        const KuGuardStringArray *items = &(" + origin + ");\n        if (!ku_linked_view_str_array_valid(items) || (uintmax_t)items->len > (uintmax_t)INT64_MAX) { invalid_array = true; goto cleanup; }\n"
+                            + "        for (size_t i = 0; i < items->len; ++i) {\n            KuProjectionString part = items->data[i];\n            if ((part.len && !part.ptr) || part.storage > KU_PROJECTION_STRING_OWNED || (part.storage == KU_PROJECTION_STRING_OWNED && part.len > part.capacity)) { invalid_array = true; goto cleanup; }\n        }\n        if (!ku_linked_str_array_clone_strings(items, &" + target + ", &invalid_array)) { out_of_memory = !invalid_array; goto cleanup; }\n    }\n"
+                    } else {
+                        next.code += "    " + target + " = " + origin + ";\n"
+                    }
+                }
+            }
+            if (rows) next.code += "        }\n    }\n"
+        }
+    } else {
+        next = RegisterLinkedElementClone(next, layout)
+        if (arrays) next.uses_struct_view = true
+        next.code += LinkedRecordCloneCall(layout, arrays, text, value.text)
+    }
+    return ok(LinkedNullExpression { state: next, value: value })
+}
+
+fn PutLinkedDestructuredField(&project: LinkedNullProject, state: LinkedNullState, &local: Node,
+                              id: int, &field: LinkedNullValue): LinkedNullState! {
+    target = LinkedNullBinding(state.slots, local.text)
+    next = state
+    if (target == 0) {
+        place = AddLinkedNullSlot(project, next, local.text.clone(), "d" + str(id), field.ty.clone(), false)?
+        target = place.value.slot
+        next = place.state
+    } else {
+        old = next.slots[target - 1].value.clone()
+        if (target == field.slot || next.slots[target - 1].parameter || old.borrowed || !SameLinkedType(old.ty, field.ty) ||
+            LinkedLocalReadCaptures(next.local_readers, target) || ContainsIndex(next.append_captures, target)) {
+            RejectLayout("linked_destructure_target", "replacement requires a distinct mutable local of the same type", DeclarationSpan(local))?
+        }
+        RequireLinkedMutableName(local.text, DeclarationSpan(local))?
+        next.code += LinkedNullDropC(next.layouts, next.owning_layouts, old.ty, old.text)
+    }
+    next.code += "    " + next.slots[target - 1].value.text.clone() + " = " + field.text.clone() + ";\n"
+    next.slots[target - 1].live = true
+    no_moved_members: [str] = []
+    next.slots[target - 1].moved_members = no_moved_members
+    return MoveLinkedNullSlot(next, field)
+}
+
+fn CloneLinkedRecordArray(&project: LinkedNullProject, source: LinkedNullExpression, id: int): LinkedNullExpression! {
+    layout = OwnedRecordArrayCloneLayout(source.state.layouts, source.value.ty)
+    // The direct array validator deliberately accepts only immediate
+    // numeric buffers. A deeper array can still be cloned by the recursive
+    // element emitter when every reachable field has a matching disposer.
+    if (layout == 0 && (source.value.ty.declaration_kind == "StructArray" || source.value.ty.declaration_kind == "OwnedStructArray")) {
+        candidate = LayoutIndex(source.state.layouts, source.value.ty.module_index, source.value.ty.declaration_node)
+        if (candidate != 0) {
+            seen = [candidate]
+            valid = true
+            rows = false
+            numeric = false
+            // Each layout enters the queue at most once. Its size can grow,
+            // but the layout table is fixed for this traversal.
+            limit = source.state.layouts.len()
+            for cursor in limit {
+                if (cursor < seen.len()) {
+                    parent = seen[cursor] - 1
+                    width = source.state.layouts[parent].fields.len()
+                    for j in width {
+                        member = source.state.layouts[parent].fields[j].resolved.clone()
+                        if (member.declaration_kind == "StructArray" || member.declaration_kind == "Struct") {
+                            if (member.declaration_kind == "StructArray") rows = true
+                            child = LayoutIndex(source.state.layouts, member.module_index, member.declaration_node)
+                            if (child == 0) valid = false
+                            else if (!ContainsIndex(seen, child)) seen = seen.push(child)
+                        } else if (member.declaration_kind == "BuiltinArray") {
+                            if (LinkedIntArrayLayout(member)) numeric = true
+                            else if (member.name != "str") valid = false
+                        } else if (!LinkedCopyResult(member) && !LinkedStringResult(member)) valid = false
+                    }
+                }
+            }
+            if (valid && rows && numeric) layout = candidate
+        }
+    }
+    value = source.value
+    if (value.borrowed && value.ty.declaration_kind != "StructArray" ||
+        LinkedMemberUnavailable(source.state, value, true) || layout == 0) {
+        RejectLayout("unsupported_linked_array_clone", "expected a live array of cloneable records with owned fields", value.ty.span.clone())?
+    }
+    output = AddLinkedNullSlot(project, source.state, "", "t" + str(id), RetagTypeNameBinding(value.ty.clone(), "OwnedStructArray"), false)?
+    next = RequireLinkedArrayValidation(output.state, value.ty)
+    // Cloning an array also needs the managed children of its element.
+    next = RegisterLinkedElementClone(next, layout)
+    next.code += EmitLinkedOwnedArrayClone(next.layouts, value.text, output.value.text, output.value.ty, layout, value.borrowed)
+    next.slots[output.value.slot - 1].live = true
+    output.state = next
+    return ok(output)
+}
+
+fn HoldLinkedArgument(&project: LinkedNullProject, state: LinkedNullState, value: LinkedNullValue,
+                      &parameter: TypeNameBinding, id: int, index: int): LinkedNullArguments! {
+    if (!SameLinkedType(parameter, value.ty)) {
+        RejectLayout("linked_argument_type", "argument type differs from the bound function parameter", value.ty.span.clone())?
+    }
+    // Pending argument slots own their values until the actual call. A
+    // later argument can fail while computing a nested call or a clone.
+    ty = value.ty.clone()
+    pending = AddLinkedNullSlot(project, state, "", "p" + str(id) + "_" + str(index), ty, false)?
+    pending.state.code += "    " + pending.value.text.clone() + " = " + value.text.clone() + ";\n"
+    next = MoveLinkedNullSlot(pending.state, value)?
+    handoff = ""
+    if (LinkedNullOwner(pending.value.ty)) {
+        handoff += "    " + pending.value.text.clone() + " = (" + LinkedNullCType(pending.value.ty)? + "){0};\n"
+    }
+    return ok(LinkedNullArguments { state: next, args: pending.value.text, handoff: handoff })
+}
+
+fn HoldLinkedPayload(&project: LinkedNullProject, call: LinkedCheckedCall): LinkedNullExpression! {
+    slot = AddLinkedNullSlot(project, call.state, "", "t" + str(call.id), call.result, false)?
+    payload = call.text + ".value"
+    ty = slot.value.ty.clone()
+    slot.state = ValidateLinkedPayload(slot.state, ty, payload)
+    return PublishLinkedCheckedValue(slot, payload)
+}
+
+// Read-only arguments have already been admitted. The only owning result
+// here is a fresh scalar array used immediately as the receiver of len().
+// Its declaration, checked read and release must all be inside the caller's
+// lazy arm; no value or loan can escape from this expression.
+fn EmitLinkedReadonlyCall(&project: LinkedNullProject, state: LinkedNullState, callee: LinkedNullFunction,
+                          id: int, &arguments: str, handoff: str): LinkedNullExpression! {
+    name = "predicate" + str(id)
+    next = state
+    // The call may be skipped, or revisited before this scope ends. Drop
+    // only the previous temporary on this path. The ordinary plain-call
+    // handoff keeps arguments valid until invocation and zeros moved owners.
+    if (LinkedStringResult(callee.result)) {
+        invoke = LinkedDirectCallExpression(callee, arguments)
+        result = callee.result.clone()
+        next.links = RememberLinkedCall(next.links, callee)
+        next.code += "    ku_projection_string_drop(&t" + str(id) + ");\n"
+        output = AddLinkedNullSlot(project, next, "", "t" + str(id), result, false)?
+        return ok(EmitLinkedPlainInvocation(output, invoke, handoff))
+    }
+    if (callee.result.declaration_kind == "UnitEnum") { next = RegisterLinkedCarrier(next, callee.result.clone()) }
+    carrier = LinkedNullCType(callee.result)?
+    next.code += "    " + carrier + " " + name.clone() + " = " + LinkedDirectCallExpression(callee, arguments) + ";\n"
+    if (handoff != "") next.code += handoff
+    ty = callee.result.clone()
+    next.links = RememberLinkedCall(next.links, callee)
+    if (LinkedScalarArrayOwner(ty)) {
+        prefix = LinkedNullArrayPrefix(ty)
+        drop = prefix.clone() + "_drop"
+        if (ty.declaration_kind == "OwnedStringArray") drop = "ku_managed_source_drop"
+        next = RegisterLinkedNullType(project, next, ty.clone())?
+        next = RequireLinkedArrayValidation(next, ty.clone())
+        result = "length" + str(id)
+        next.code += "    if (!" + prefix.clone() + "_valid(&" + name.clone() + ") || (uintmax_t)" + name.clone()
+            + ".len > (uintmax_t)INT64_MAX) {\n        " + drop.clone() + "(&" + name.clone()
+            + "); invalid_array = true; goto cleanup;\n    }\n    int64_t " + result.clone() + " = (int64_t)" + name.clone()
+            + ".len;\n    " + drop.clone() + "(&" + name + ");\n"
+        return ok(LinkedReadonlyExpression(next, LinkedBuiltin("int", ty.span), result))
+    }
+    return ok(LinkedReadonlyExpression(next, ty, name))
+}
+
+fn ClonedArrayElement(&array: LinkedNullValue): TypeNameBinding! {
+    if (array.slot == 0 || array.borrowed || array.member_path != "" ||
+        (!LinkedScalarArrayOwner(array.ty) && !LinkedNullOwnedArray(array.ty)))
+        RejectLayout("linked_clone_append", "expected an independent array snapshot", array.ty.span.clone())?
+    return ok(LinkedNullArrayElement(array.ty.clone()))
+}
+
+// Preserve the existing literal-field transfer and its move checks.
+fn StoreLinkedLiteralField(value: LinkedNullExpression, &expected: TypeNameBinding,
+                           &target: str, ordinal: int): LinkedNullState! {
+    string_array = expected.declaration_kind == "BuiltinArray" && expected.name == "str"
+        && value.value.ty.declaration_kind == "OwnedStringArray"
+    if (!string_array && !MatchesLinkedFieldValue(expected, value.value.ty))
+        RejectLayout("linked_literal_field_type", "field value differs from the bound struct field type", value.value.ty.span.clone())?
+    value.state.code += "    " + target.clone() + ".f" + str(ordinal - 1) + " = " + value.value.text.clone() + ";\n"
+    owner = value.value.clone()
+    return MoveLinkedNullSlot(value.state, owner)
+}
+fn ReadLinkedLocalArrayItem(&project: LinkedNullProject, &reader: LinkedLocalReadBinding, input: LinkedNullExpression,
+                           &at: Node, id: int): LinkedNullExpression! {
+    argument = input
+    array = argument.state.slots[reader.captured_slot - 1].value.clone()
+    if (LinkedMemberUnavailable(argument.state, array, true))
+        RejectLayout("linked_local_reader_capture", "the array captured by this declaration is no longer live", DeclarationSpan(at))?
+    if (!LinkedIntResult(argument.value.ty))
+        RejectLayout("linked_local_reader_argument", "a local reader requires an int index", DeclarationSpan(at))?
+    if (reader.index_shift != 0) {
+        shifted = "local_index" + str(reader.node) + "_" + str(id)
+        argument.state.uses_sub = true
+        argument.state.code += EmitCheckedScalarArithmetic("sub", argument.value.text,
+            "INT64_C(" + str(reader.index_shift) + ")", shifted)
+        argument.value.text = shifted
+    }
+    item = ReadArrayItem(array, argument, at, id)?
+    definition = LinkedNullNode(project, 1, reader.node)
+    exit = LinkedNullNode(project, 1, LinkedNullChild(project, 1, definition, 2))
+    call = LinkedNullNode(project, 1, LinkedNullChild(project, 1, exit, 0))
+    target = LinkedNullNode(project, 1, LinkedNullChild(project, 1, call, 0))
+    if (target.kind == "Field") return CloneLinkedRecord(project, item, at, id)
+    // Registration proves the mapper's original lexical target. Re-resolve
+    // that module declaration, independent of shadowing at the use site.
+    callee = LinkedNullDependency(project, 1, target, false)?
+    args = LinkedViewArgument(callee.parameters[0], item.value)?
+    output = AddLinkedNullSlot(project, item.state, "", "t" + str(id), callee.result.clone(), false)?
+    output.state.code += "    " + output.value.text.clone() + " = " + LinkedDirectCallExpression(callee, args) + ";\n"
+    output.state.links = RememberLinkedCall(output.state.links, callee)
+    output.state.slots[output.value.slot - 1].live = true
+    return ok(output)
+}
+
+fn EmitLinkedAddition(&project: LinkedNullProject, state: LinkedNullState, &left: LinkedNullValue,
+                      &right: LinkedNullValue, id: int, &at: Span): LinkedNullExpression! {
+    CheckLinkedAddition(state, left, right, at)?
+    // Shared checked integer emission for binary and compound assignments.
+    operation = LinkedNullNode(project, 1, id)
+    if (left.ty.name == "int") {
+        scalar = state
+        out = "t" + str(id)
+        if (operation.text == "-") {
+            scalar.uses_sub = true
+            scalar.code += EmitCheckedScalarArithmetic("sub", left.text, right.text, out)
+        } else {
+            scalar.uses_add = true
+            scalar.code += EmitCheckedScalarArithmetic("add", left.text, right.text, out)
+        }
+        return ok(LinkedReadonlyExpression(scalar, LinkedBuiltin("int", at.clone()), out))
+    }
+    if (operation.text == "-") RejectLayout("linked_binary_type", "subtraction requires int", at.clone())?
+    output = AddLinkedNullSlot(project, state, "", "t" + str(id), left.ty.clone(), false)?
+    output.state.uses_concat = true
+    output.state.code += EmitScalarStringPair(left.text, right.text, output.value.text)
+    output.state.slots[output.value.slot - 1].live = true
+    return ok(output)
+}

@@ -1,0 +1,340 @@
+import { fs } from "std"
+import { Split, Parent, Full, Count } from "./common.ku"
+import { Append, FileDigest, Run, StrictRun, Real, Sha256, Publish, PairAvailable, EmitPair } from "./host.ku"
+import { Project, Snapshot, BuiltinUnit, Order } from "./project.ku"
+import { WriteUnits, Compile, Folder } from "./link.ku"
+import { Unit, Declaration, BuiltinName, ParseUnit, Matches } from "./plan.ku"
+import { ManifestIndex, ManifestSources, CompilerIdentity } from "./compiler_manifest.ku"
+
+// The installed package contains the sources and exact provider digests
+// already verified by the independent generation oracle. A caller can use
+// either its bundled producer or a same-source successor.
+struct Core {
+    compiler: str
+    producer: str
+    digest: str
+    commit: str
+    target: str
+    count: int
+    hashes: [str]
+    paths: [str]
+}
+
+fn regular(&path: str): str! {
+    if (!fs.is_file(path.clone()) || Real(path)? != path) fail "expected a regular file: " + path.clone()
+    return FileDigest(path)
+}
+
+fn metadata(&p: Project, &producer: str, &compiler: str): Core! {
+    install = Parent(p.bin)?
+    sums = json.decode(fs.read(install.clone() + "/sha256.json")?)?
+    top = Parent(p.core)?
+    for name in ["bootstrap/stage5/chain.json", "bootstrap/stage5/provider-sha256.json", "bin/ku-graph", "bin/ku-bootstrap"] {
+        if (regular(install.clone() + "/" + name.clone())? != sums[name.clone()]?.as_str()?) fail "package hash mismatch: " + name
+    }
+    receipt = json.decode(fs.read(top.clone() + "/chain.json")?)?
+    commit = receipt["source_commit"]?.as_str()?
+    comparison = receipt["comparison"]?
+    if (receipt["status"]? != "passed" || receipt["provider_limit"]?.as_int()? != 900 ||
+    receipt["sanitizers"]? != "required" || comparison["c_and_plans_identical"]? != true ||
+    receipt["graph_sha256"]?.as_str()? != sums["bin/ku-graph"]?.as_str()?) {
+        fail "expected verified stage5 generation and scanner"
+    }
+    count = comparison["providers"]?.as_int()?
+    if (count < 1 || count > 900) fail "invalid number of frozen providers"
+    stage3 = receipt["stage3"]?
+    if (stage3["sha256"]?.as_str()? != sums["bin/ku-bootstrap"]?.as_str()?) fail "stage3 producer mismatch"
+    machine = p.work.clone() + "/target"
+    Run([compiler.clone(), "-dumpmachine"], fs.cwd()?, machine, 20)?
+    raw = fs.read(machine)?
+    target = raw.trim()
+    if (target == "" || target != receipt["c_target"]?.as_str()?) fail "C target differs from bootstrap chain"
+    supplied = p.bin.clone() + "/ku-bootstrap"
+    if (producer != "") supplied = Full(producer)?
+    digest = regular(supplied)?
+    if (supplied != p.bin.clone() + "/ku-bootstrap") {
+        identity = Parent(supplied)? + "/build-identity.json"
+        regular(identity)?
+        previous = json.decode(fs.read(identity)?)?
+        if (previous["commit"]?.as_str()? != commit || previous["sha256"]?.as_str()? != digest ||
+        previous["c_target"]?.as_str()? != target) fail "bootstrap producer identity mismatch"
+    }
+    for directory in ["bootstrap/tools/compiler_driver", "src/backend"] {
+        prefix = "bootstrap/stage5/core/" + directory + "/"
+        for path in fs.read_dir(install.clone() + "/" + prefix.clone())? {
+            if (!path.ends_with(".c") && !path.ends_with(".h")) continue
+            parts = Split(path, "/")
+            name = prefix.clone() + parts[parts.len() - 1].clone()
+            if (regular(path)? != sums[name.clone()]?.as_str()?) fail "frozen C source mismatch: " + name
+        }
+    }
+    paths = Snapshot(p, "tools/compiler_driver/driver.ku", true)?
+    if (paths.len() != receipt["modules"]?.as_int()?) fail "frozen compiler module count changed"
+    hashes: [str] = []
+    for i in paths.len() {
+        file = "bootstrap/stage5/core/bootstrap/" + paths[i].clone()
+        hash = sums[file.clone()]?.as_str()?
+        if (regular(p.source.clone() + "/" + paths[i].clone())? != hash) fail "frozen module mismatch: " + file
+        hashes = hashes.push(hash)
+    }
+    return ok(Core { compiler: compiler.clone(), producer: supplied, digest: digest, commit: commit, target: target,
+        count: count, hashes: hashes, paths: paths })
+}
+
+struct Manifest {
+    file: str
+    sources: str
+    hash: str
+}
+
+// Each provider starts with its own breadth-first import closure. Rotating
+// all 64 paths, as for a normal application, would change module ordinals.
+fn closure(&p: Project, &core: Core, &path: str, ordinal: int): Manifest! {
+    file = "manifest-" + str(ordinal) + ".txt"
+    absolute = p.source.clone() + "/" + file.clone()
+    Run([p.bin.clone() + "/ku-graph", path.clone()], p.source, absolute, 60)?
+    text = fs.read(absolute)?
+    if (text.byte_len() > 32768 || !text.starts_with(path.clone() + "\n")) fail "invalid provider module graph"
+    items = Split(text, "\n")
+    sources = ManifestSources(core.paths, core.hashes, items)?
+    entry = ManifestIndex(core.paths, path)?
+    return ok(Manifest { file: file, sources: sources, hash: core.hashes[entry].clone() })
+}
+
+fn verifyEntry(&entry: Unit): null! {
+    if (entry.decl.path != "tools/compiler_driver/driver.ku" || entry.decl.name != "BootstrapEntry" ||
+    !entry.decl.checked || entry.decl.refs.len() != 4 ||
+    entry.decl.refs[3].semantic != "Builtin/null/value/KuBootstrapResultNull") fail "invalid BootstrapEntry result"
+    for i in 3 {
+        if (entry.decl.refs[i].semantic != "Builtin/str/view/KuProjectionString") fail "invalid BootstrapEntry argument"
+    }
+    for i in entry.needs.len() {
+        if (entry.needs[i].path == "semantics/linked_unit.ku" && entry.needs[i].name == "EmitLinkedUnit") return ok(null)
+    }
+    fail "BootstrapEntry must provide emit-unit and emit-unit-plan"
+}
+
+fn emit(&p: Project, &core: Core, &manifest: Manifest, &name: str, &prefix: str, paired: bool): Unit! {
+    if (paired) {
+        EmitPair(core.producer, p.source, manifest.file, name, prefix.clone() + ".plan.json", prefix.clone() + ".c", 30)?
+    } else {
+        StrictRun([core.producer.clone(), "emit-unit-plan", manifest.file.clone(), name.clone()], p.source, prefix.clone() + ".plan.json", 30)?
+        StrictRun([core.producer.clone(), "emit-unit", manifest.file.clone(), name.clone()], p.source, prefix.clone() + ".c", 30)?
+    }
+    plan = fs.read(prefix.clone() + ".plan.json")?
+    checked = json.decode(plan)?
+    if (checked["schema"]? != "ku-bootstrap-link-plan-v1" || checked["mode"]? == "test-provider") fail "invalid compiler link plan"
+    return ParseUnit(plan, fs.read(prefix.clone() + ".c")?)
+}
+
+fn record(&p: Project, &core: Core, &manifest: Manifest, &unit: Unit, &folder: str, &number: str, &goldenC: str, &goldenPlan: str): null! {
+    c = Sha256(unit.code)?
+    plan = Sha256(unit.plan)?
+    if (c != goldenC || plan != goldenPlan) {
+        fail "provider differs from verified stage3 C or plan"
+    }
+    raw = folder.clone() + "/" + number.clone() + ".c"
+    object = p.work.clone() + "/provider.o"
+    output = p.work.clone() + "/provider.stdout"
+    StrictRun([core.compiler.clone(), "-std=c11", "-O2", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-I",
+    p.core.clone() + "/bootstrap/tools/compiler_driver", "-c", raw, "-o", object.clone()], fs.cwd()?, output, 30)?
+    fs.remove_file(output)?
+    digest = regular(object)?
+    fs.remove_file(object)?
+    before = ""
+    if (number != "001") before = ","
+    entry = before + "{\"key\":[" + json.encode(unit.decl.path.clone())? + "," + str(unit.decl.node)
+    + "],\"source_name\":" + json.encode(unit.decl.name.clone())? + ",\"source_sha256\":\"" + manifest.hash.clone()
+    + "\",\"manifest_sources\":" + manifest.sources.clone() + ",\"c\":\"" + number.clone() + ".c\",\"plan\":\""
+    + number.clone() + ".plan.json\",\"c_sha256\":\"" + c + "\",\"plan_sha256\":\"" + plan
+    + "\",\"object_sha256\":\"" + digest + "\"}\n"
+    return Append(folder.clone() + "/ledger.json", entry)
+}
+
+fn builtinLabels(&units: [Unit]): [str] {
+    names: [str] = []
+    for item in ["bytes.from_str", "bytes.get", "fs.read", "string.slice", "string.trim", "string.lower", "fs.is_file", "fs.is_dir", "fs.exists"] {
+        pair = Split(item, ".")
+        path = "std/" + pair[0].clone() + ".ku"
+        for i in units.len() {
+            if (units[i].builtin && units[i].decl.path == path && units[i].decl.name == pair[1]) {
+                names = names.push(item)
+                break
+            }
+        }
+    }
+    return names
+}
+
+fn stem(ordinal: int): str {
+    value = str(ordinal)
+    while (value.len() < 3) { value = "0" + value }
+    return value
+}
+
+// A failure never creates a published directory or a partial receipt.
+// --host-check stops after the exact first provider and syntax-only host.
+fn collect(&p: Project, &core: Core, &dest: str, probe: bool): [Unit]! {
+    index = json.decode(fs.read(Parent(p.core)? + "/provider-sha256.json")?)?
+    if (Count(index, "{")? != core.count) fail "unexpected provider digest count"
+    folder = dest.clone() + "/units"
+    fs.mkdir(folder)?
+    ledger = folder.clone() + "/ledger.json"
+    fs.write_new(ledger.clone(), "{\"mode\":\"exact-source\",\"providers\":[\n")?
+    paired = PairAvailable(core.producer)?
+    modules = {}
+    manifests: [Manifest] = []
+    known = {}
+    units: [Unit] = []
+    parent = 0
+    next = 0
+    count = 0
+    requests: [Declaration] = []
+    while (units.len() == 0 || parent < units.len()) {
+        if (units.len() != 0 && next == 0) requests = units[parent].needs.clone()
+        if (units.len() != 0 && next >= requests.len()) {
+            parent += 1
+            next = 0
+            continue
+        }
+        path = "tools/compiler_driver/driver.ku"
+        name = "BootstrapEntry"
+        if (units.len() != 0) {
+            request = requests[next].clone()
+            next += 1
+            key = request.key.clone()
+            slot = known.get_or(key, 0).as_int()?
+            method = BuiltinName(request)
+            if (slot > 0) {
+                if (units[slot-1].builtin != (method != "")) fail "builtin provider collision"
+                Matches(units[slot-1].decl, request)?
+                continue
+            }
+            if (method != "") {
+                provider = BuiltinUnit(p, method, request.clone())?
+                Matches(provider.decl, request)?
+                units = units.push(provider)
+                known[key] = units.len()
+                continue
+            }
+            path = request.path
+            name = request.name
+        }
+        if (count >= 900) fail "compiler exceeds the 900-provider build limit"
+        ordinal = modules.get_or(path, 0).as_int()?
+        if (ordinal == 0) {
+            ordinal = manifests.len() + 1
+            if (ordinal > 64) fail "compiler exceeds 64 frozen modules"
+            manifest = closure(p, core, path, ordinal)?
+            manifests = manifests.push(manifest)
+            modules[path] = ordinal
+        }
+        count += 1
+        number = stem(count)
+        try {
+            unit = emit(p, core, manifests[ordinal - 1], name, folder.clone() + "/" + number.clone(), paired)?
+            if (count == 1) { verifyEntry(unit)? }
+            else { Matches(unit.decl, requests[next - 1])? }
+            expected = index[path.clone() + "#" + str(unit.decl.node)]?
+            if (Count(expected, "[")? != 2) fail "provider differs from verified stage3 C or plan"
+            expectedC = expected[0]?.as_str()?
+            expectedPlan = expected[1]?.as_str()?
+            record(p, core, manifests[ordinal - 1], unit, folder, number, expectedC, expectedPlan)?
+            // Keep the entry plan for the successor check. All other
+            // plans have been checked and written to the unit ledger.
+            if (count > 1) unit.plan = ""
+            providerSlot = units.len() + 1
+            known[unit.decl.key] = providerSlot
+            units = units.push(unit)
+        } catch (issue) {
+            fail path.clone() + ":" + name.clone() + ": " + issue.message
+        }
+        if (probe) return ok(units)
+        if (count % 50 == 0) println("verified compiler providers: " + str(count))
+    }
+    if (count != core.count) fail "incomplete compiler provider closure"
+    Append(ledger, "],\"entry\":[\"tools/compiler_driver/driver.ku\"," + str(units[0].decl.node)
+    + "],\"source_commit\":" + json.encode(core.commit.clone())? + ",\"producer_source_commit\":" + json.encode(core.commit.clone())?
+    + ",\"producer_sha256\":\"" + core.digest.clone() + "\",\"limit\":900,\"attempted\":" + str(count)
+    + ",\"builtins\":" + json.encode(builtinLabels(units))? + ",\"unresolved\":[],\"linked\":false,\"c_compiler\":"
+    + json.encode(core.compiler.clone())? + ",\"c_target\":" + json.encode(core.target.clone())?
+    + ",\"c_flags\":[\"-std=c11\",\"-O2\",\"-pedantic-errors\",\"-Wall\",\"-Wextra\",\"-Werror\"]"
+    + ",\"scope\":\"Same frozen input source and producer used for each emitted unit.\"}\n")?
+    return ok(units)
+}
+
+// Preserve the frozen host's real path, argument, usage and invocation
+// code. Adapt only the runtime functions used by the old seed ABI.
+fn adapt(&p: Project, &entry: Declaration): str! {
+    lines = Split(fs.read(p.core.clone() + "/src/backend/c_fs_common.c")?, "\n")
+    source = ""
+    copying = false
+    for line in lines {
+        if (line.starts_with("static bool ku_fs_utf8_valid(")) copying = true
+        if (copying) {
+            source += line.clone() + "\n"
+            if (line == "}") break
+        }
+    }
+    if (!copying) fail "missing UTF-8 validator in bootstrap host"
+    source += "static KuProjectionString ku_string_static(const uint8_t *input, size_t size) {\n"
+    + "    return (KuProjectionString){(uint8_t*)input, size, 0, KU_PROJECTION_STRING_STATIC};\n}\n"
+    phase = 0
+    host = fs.read(p.core.clone() + "/bootstrap/tools/compiler_driver/host.c")?
+    for line in Split(host, "\n") {
+        if (phase == 0 && line == "#ifdef _WIN32") phase = 1
+        if (phase == 1 && line.starts_with("static int finish(")) {
+            phase = 2
+            source += "static int finish(KuBootstrapResultNull result) {\n"
+            + "    int status = result.ok ? 0 : 1;\n    if (status) {\n"
+            + "        if (result.error.message.len) fwrite(result.error.message.ptr, 1, result.error.message.len, stderr);\n"
+            + "        fputc('\\n', stderr);\n    }\n"
+            + "    ku_projection_string_drop(&result.error.domain);\n    ku_projection_string_drop(&result.error.code);\n"
+            + "    ku_projection_string_drop(&result.error.message);\n    return status;\n}\n"
+        }
+        if (phase == 2 && line.starts_with("static int usage(")) phase = 3
+        if ((phase == 1 || phase == 3) && line != "    __ku_sync_reset();") {
+            source += line.replace("KuString", "KuProjectionString").replace("KuResult_null", "KuBootstrapResultNull")
+            .replace("&BootstrapEntry,", "&" + entry.symbol.clone() + ",")
+            .replace("finish(BootstrapEntry(", "finish(" + entry.symbol.clone() + "(") + "\n"
+        }
+    }
+    if (phase != 3) fail "unrecognized compiler host"
+    return ok(source)
+}
+
+fn BuildCore(&p: Project, &compiler: str, &producer: str, &stage: str, &output: str, probe: bool): null! {
+    core = metadata(p, producer, compiler)?
+    dest = stage.clone() + "/out"
+    fs.mkdir(dest)?
+    units = collect(p, core, dest, probe)?
+    order = Order(units)?
+    wrappers = stage.clone() + "/wrapped"
+    fs.mkdir(wrappers)?
+    WriteUnits(wrappers, units, order, adapt(p, units[0].decl)?)?
+    if (probe) {
+        Run([compiler.clone(), "-std=c11", "-O2", "-pedantic-errors", "-Wall", "-Wextra", "-Werror",
+        "-I", p.core.clone() + "/bootstrap/tools/compiler_driver", "-fsyntax-only", Folder(wrappers, 0) + "/unit.c"],
+        fs.cwd()?, "", 20)?
+        println("Strict C11 host and exact BootstrapEntry signature passed")
+        return ok(null)
+    }
+    if (regular(core.producer)? != core.digest) fail "compiler producer changed during generation"
+    binary = dest.clone() + "/ku-bootstrap"
+    Compile(wrappers, units.len(), compiler, binary, true)?
+    // Exercise the linked executable itself as a producer before publication.
+    for mode in ["emit-unit", "emit-unit-plan"] {
+        out = p.work.clone() + "/self-" + mode.clone()
+        StrictRun([binary.clone(), mode.clone(), "modules.txt", "BootstrapEntry"], p.source, out, 60)?
+        actual = fs.read(out)?
+        if ((mode == "emit-unit" && actual != units[0].code) || (mode == "emit-unit-plan" && actual != units[0].plan)) {
+            fail "new compiler failed to reproduce its own BootstrapEntry"
+        }
+    }
+    binary_hash = regular(binary)?
+    ledger_hash = regular(dest.clone() + "/units/ledger.json")?
+    identity = CompilerIdentity(core.commit, binary_hash, core.digest, ledger_hash, compiler, core.target)?
+    fs.write_new(dest.clone() + "/build-identity.json", identity + "\n")?
+    Publish(dest, output)?
+    return ok(null)
+}

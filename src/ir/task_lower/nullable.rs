@@ -77,7 +77,7 @@ impl FunctionLowerer<'_> {
             borrowed: false,
         } = expected
         else {
-            return Ok(source);
+            return self.sum_coerce(source, expected);
         };
         let actual = &self.function.slots[source.0].ty;
         let operation = match actual {
@@ -175,6 +175,32 @@ impl FunctionLowerer<'_> {
                 .unwrap_or_else(|| self.expression(tested, depth + 1)),
             _ => self.expression(tested, depth + 1),
         }?;
+        if matches!(&self.function.slots[source.0].ty,TaskSlotType::Value{ty,..} if sums::mask(ty).is_some())
+        {
+            let tag = self.slot(value_slot(IrType::Int))?;
+            self.emit(TaskOp::RecordField {
+                dst: tag,
+                src: source,
+                path: vec![("tag".into(), false)],
+                take: false,
+            })?;
+            let null = self.constant(TaskConstant::Int(i64::from(sums::NIL)), IrType::Int)?;
+            let dst = self.slot(value_slot(IrType::Bool))?;
+            self.emit(TaskOp::Binary {
+                dst,
+                op: if op == BinaryOp::Equal {
+                    TaskBinaryOp::Equal
+                } else {
+                    TaskBinaryOp::NotEqual
+                },
+                left: tag,
+                right: null,
+            })?;
+            if !matches!(tested.kind, ExprKind::Variable(_)) && !self.stable_slots[source.0] {
+                self.emit(TaskOp::Drop { slot: source })?;
+            }
+            return Ok(Some(dst));
+        }
         // A dynamic JSON value can contain null without having a statically
         // nullable IR type. Inspect its tag at runtime, just like the wrapper's
         // null bit, rather than folding every Named value to non-null.
@@ -229,7 +255,7 @@ impl FunctionLowerer<'_> {
         span: Span,
         depth: usize,
     ) -> KuResult<Option<SlotId>> {
-        if !matches!(name, "concat" | "first" | "last" | "clone") {
+        if !matches!(name, "concat" | "push" | "first" | "last" | "clone") {
             return Ok(None);
         }
         let module = self.is_array_namespace(object);
@@ -241,7 +267,7 @@ impl FunctionLowerer<'_> {
         } else {
             (object, args)
         };
-        if (name == "concat" && extra.len() != 1) || (name != "concat" && !extra.is_empty()) {
+        if extra.len() != usize::from(matches!(name, "concat" | "push")) {
             return Err(unsupported("array collection argument count", span));
         }
         if name == "clone" && module {
@@ -288,6 +314,9 @@ impl FunctionLowerer<'_> {
             _ => return Err(unsupported("array collection receiver type", span)),
         };
         let (operation, result) = match (&ty, name) {
+            (IrType::Array(_), "push") if task::flat_array(&ty) => {
+                (TaskCollectionOperation::Push, ty.clone())
+            }
             (IrType::Array(_), "concat") if task::flat_array(&ty) => {
                 (TaskCollectionOperation::Concat, ty.clone())
             }
@@ -302,7 +331,12 @@ impl FunctionLowerer<'_> {
             (IrType::Nullable(_), "clone") => (TaskCollectionOperation::NullableClone, ty.clone()),
             _ => return Err(unsupported("array collection element type", span)),
         };
-        let other = if operation == TaskCollectionOperation::Concat {
+        let other = if matches!(
+            operation,
+            TaskCollectionOperation::Concat | TaskCollectionOperation::Push
+        ) {
+            // Evaluate the array before any effectful argument. A pure value
+            // can be read directly without a singleton or a receiver snapshot.
             let snapshot = if matches!(input.kind, ExprKind::Variable(_))
                 && !crate::ast::is_pure_append_argument(&extra[0], "")
             {
@@ -316,7 +350,17 @@ impl FunctionLowerer<'_> {
                 source
             };
             let right = self.expression(&extra[0], depth + 1)?;
-            if self.function.slots[right.0].ty != value_slot(ty.clone()) {
+            if operation == TaskCollectionOperation::Push {
+                let IrType::Array(element) = &ty else {
+                    return Err(unsupported("push receiver type", span));
+                };
+                if !self.nullable_argument_matches(right, &value_slot(*element.clone())) {
+                    return Err(unsupported(
+                        "push with different array element type",
+                        extra[0].span,
+                    ));
+                }
+            } else if self.function.slots[right.0].ty != value_slot(ty.clone()) {
                 return Err(unsupported("concat with different array types", span));
             }
             Some((snapshot, right))
@@ -338,7 +382,13 @@ impl FunctionLowerer<'_> {
             self.emit(TaskOp::Drop { slot: source })?;
         }
         if let Some((_, right)) = other {
-            if !matches!(extra[0].kind, ExprKind::Variable(_)) {
+            if operation == TaskCollectionOperation::Push {
+                self.end_nullable_view(right)?;
+            }
+            if !matches!(extra[0].kind, ExprKind::Variable(_))
+                && (operation != TaskCollectionOperation::Push
+                    || owned_value(&self.function.slots[right.0].ty))
+            {
                 self.emit(TaskOp::Drop { slot: right })?;
             }
         }

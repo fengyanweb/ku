@@ -1,0 +1,124 @@
+// Between a published record and the protected business region. Every
+// slot comes from an original definition, not a spelling or a row number.
+import { Op } from "./numeric.ku"
+import { OuterLayout } from "./outer_shape.ku"
+import { PgFunction, PgOuter, PgDefinition, PgDefines, UnderPgRegion } from "./pg_tree.ku"
+import { BlockRoot, BlockType } from "./pg_slots.ku"
+import { PgFact } from "./pg_service.ku"
+
+struct FrontShape {
+    node:int
+    proc:int
+    fields:[int]
+    status:int
+    message:int
+    branch:int
+    body:int
+}
+
+fn FrontPlain(&op:Op,&kind:str,n:int):bool {
+    return op.kind==kind && op.args.len()==n && op.body.len()==0 && op.other.len()==0
+}
+
+fn FrontLiteral(&ops:[Op],i:int):int! {
+    if (!FrontPlain(ops[i],"Assign",1) || ops[i].text=="") fail "front expected assignment"
+    a=ops[i].args[0]
+    if (FrontPlain(ops[a],"Int",0) && ops[a].value>=0) return ok(a)
+    if (FrontPlain(ops[a],"String",0)) return ok(a)
+    fail "front expected literal initializer"
+}
+
+fn frontProtected(&ops:[Op],&up:[int],&facts:[PgFact],proc:int):int! {
+    caught=-1
+    for i in facts.len() {
+        if (!facts[i].suspended || facts[i].procedure!=proc) continue
+        if (facts[i].handler<0 || (caught>=0 && facts[i].handler!=caught)) fail "front unrelated query handler"
+        caught=facts[i].handler
+    }
+    root=PgOuter(up,caught)
+    if (root<0 || ops[root].kind!="Try" || ops[root].args.len()!=0 || ops[root].body.len()!=1 ||
+        ops[root].other.len()!=1 || ops[root].other[0]!=caught || ops[caught].kind!="Catch" ||
+        ops[caught].body.len()!=1 || ops[caught].other.len()!=0 ||
+        !FrontPlain(ops[ops[caught].body[0]],"CatchBody",0)) fail "front expected empty catch"
+    body=ops[root].body[0]
+    if (ops[body].kind!="TryBody" || ops[body].args.len()!=0 || ops[body].body.len()==0 ||
+        ops[body].other.len()!=0 || PgFunction(ops,up,body)!=proc)
+        fail "front expected protected statements"
+    return ok(root)
+}
+
+fn FrontBranch(&op:Op):null! {
+    if (op.kind!="If" || op.args.len()!=1 || op.body.len()==0 || op.other.len()!=0)
+        fail "front unexpected pre-query statement"
+    return ok(null)
+}
+
+// Mirror BlockLayout's demand for scalar slots. The result pair is
+// exported by the protected block; no field may be spelled into C unless
+// this same declaration is actually bound in that block.
+fn frontOutput(&ops:[Op],&up:[int],body:int,slot:int,&kind:str):null! {
+    root=BlockRoot(ops,up,slot)?
+    ty=BlockType(ops,up,slot)?
+    if (root!=slot || ty!=kind)
+        fail "front expected fresh response slot"
+    for i in body {
+        if (ops[i].kind!="Assign" || ops[i].text!=ops[slot].text || !UnderPgRegion(up,body+1,i)) continue
+        if (BlockRoot(ops,up,i)?==slot) return ok(null)
+    }
+    fail "front response not exported by block"
+}
+
+fn FrontLayout(&ops:[Op],&up:[int],&facts:[PgFact],node:int):FrontShape! {
+    outer=OuterLayout(ops,node)?
+    proc=outer.parent
+    if (outer.handler>=0) fail "front unsupported await handler"
+    first=outer.fields.len()+1
+    if (ops[proc].body.len()<first+3) fail "front incomplete response initialization"
+    a=ops[proc].body[first]
+    b=ops[proc].body[first+1]
+    left=FrontLiteral(ops,a)?
+    right=FrontLiteral(ops,b)?
+    status=a
+    message=b
+    if (ops[left].kind==ops[right].kind) fail "front response requires integer and text"
+    if (ops[left].kind!="Int") {
+        status=b
+        message=a
+    }
+    region=frontProtected(ops,up,facts,proc)?
+    branch=PgOuter(up,region)
+    if (branch<0 || PgOuter(up,branch)!=proc || up[branch]!=proc+1)
+        fail "front expected direct query branch"
+    FrontBranch(ops[branch])?
+    if (ops[branch].body[ops[branch].body.len()-1]!=region) fail "front unhandled query branch suffix"
+    body=ops[region].body[0]
+    frontOutput(ops,up,body,status,"int")?
+    frontOutput(ops,up,body,message,"str")?
+    fields=outer.fields.clone()
+    return ok(FrontShape{node:node,proc:proc,fields:fields,status:status,message:message,branch:branch,body:body})
+}
+
+// Reject rebinding, hidden captures, and a later use of a value whose
+// address changes at handoff. The PG effect pass checks moves within SQL.
+fn FrontUsed(&ops:[Op],&up:[int],&s:FrontShape,slot:int,&kind:str):bool! {
+    live=false
+    count=s.proc
+    for i in count {
+        if (i<=slot || ops[i].text!=ops[slot].text) continue
+        if (!PgDefines(ops[i]) && ops[i].kind!="Variable") continue
+        if (PgDefinition(ops,up,i)!=slot) continue
+        if (ops[i].kind!="Variable" || PgFunction(ops,up,i)!=s.proc)
+            fail "front projection rebound or captured"
+        if (i>s.branch) fail "front projection used after handoff"
+        if (!UnderPgRegion(up,s.body+1,i)) continue
+        p=PgOuter(up,i)
+        if ((ops[p].kind=="Field" && ops[p].text!="clone") ||
+            (ops[p].kind=="Call" && ops[p].args[0]==i)) fail "front unsupported projection role"
+        root=BlockRoot(ops,up,i)?
+        ty=BlockType(ops,up,i)?
+        if (root!=slot || ty!=kind)
+            fail "front projection type mismatch"
+        live=true
+    }
+    return ok(live)
+}

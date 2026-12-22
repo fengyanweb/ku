@@ -1,0 +1,60 @@
+--- a/bootstrap/semantics/scalar_project_c.ku
++++ b/bootstrap/semantics/scalar_project_c.ku
+@@ -259,6 +259,6 @@
+     }
+     for parameter in callee.parameters.clone() {
+-        if (!LinkedCopyResult(parameter) && !LinkedNullView(parameter)) {
+-            RejectLayout("linked_readonly_call", "readonly direct call requires View or scalar Copy arguments", at.clone())?
++        if (!LinkedCopyResult(parameter) && !LinkedNullView(parameter) && !LinkedStringResult(parameter)) {
++            RejectLayout("linked_readonly_call", "readonly direct call requires View, scalar Copy or temporary string arguments", at.clone())?
+         }
+     }
+--- a/bootstrap/semantics/linked_null_read_c.ku
++++ b/bootstrap/semantics/linked_null_read_c.ku
+@@ -11,6 +11,6 @@
+ import { IsLinkedNegation, ValidLinkedNegation } from "./type_names.ku"
+ import { DeclarationSpan } from "./names.ku"
+-import { FieldIndex, LayoutIndex, ReadLinkedErrorMember, RejectLayout } from "./struct_layouts.ku"
+-import { EmitLinkedReadonlyCall, LinkedDirectCallExpression, LinkedErrorField, LinkedNullFunction, ReadLinkedNullBinding, LinkedNullBinding, LinkedReadonlyExpression, LinkedRecordFields, LinkedNullExpression, LinkedNullIntArrayOwner, LinkedNullOwner, LinkedNullState, LinkedNullValue, RememberLinkedCall } from "./link_plan_c.ku"
++import { FieldIndex, ReadLinkedErrorMember, RejectLayout } from "./struct_layouts.ku"
++import { EmitLinkedReadonlyCall, LinkedDirectCallExpression, LinkedErrorField, LinkedNullFunction, LinkedReadonlyExpression, LinkedRecordFields, LinkedNullExpression, LinkedNullOwner, LinkedNullState, LinkedNullValue, RememberLinkedCall } from "./link_plan_c.ku"
+ import { EmitCheckedScalarArithmetic, EmitScalarStringPair } from "./scalar_int_emit.ku"
+ import { ContainsIndex } from "./struct_projection_c.ku"
+@@ -30,5 +30,5 @@
+         child = LinkedNullChild(project, 1, literal, index)
+         value = LowerLinkedNullRead(project, next, child, 0)?
+-        if (value.value.ty.declaration_kind != "Builtin" || value.value.ty.name != "int") {
++        if (!LinkedIntResult(value.value.ty)) {
+             RejectLayout("linked_int_array_literal", "integer array elements must be readonly int expressions", value.value.ty.span.clone())?
+         }
+@@ -97,16 +97,27 @@
+     next = state
+     args = ""
++    handoff = ""
+     index = 0
+     while (index < callee.parameters.len()) {
++        before = next.slots.len()
+         input = LowerLinkedNullRead(project, next, LinkedNullChild(project, 1, call, index + 1), depth + 1)?
+-        if (LinkedMemberUnavailable(input.state, input.value, true)) {
+-            RejectLayout("linked_view_move", "readonly call requires an intact View source", input.value.ty.span.clone())?
++        // A short-circuit or loop predicate cannot consume an outer
++        // owner. Only a fresh, private string temporary may be passed by value.
++        take = LinkedStringResult(callee.parameters[index])
++        if (LinkedMemberUnavailable(input.state, input.value, true)
++            || take && (input.value.borrowed || input.value.slot <= before)) {
++            RejectLayout("linked_view_move", "expected an intact View or a fresh string temporary", DeclarationSpan(call))?
+         }
+         if (index > 0) { args += ", " }
+         args += LinkedViewArgument(callee.parameters[index], input.value)?
++        // Keep each owner live if a later argument fails. The callee
++        // consumes it only on the path that executes the direct call.
++        if (take) { handoff += "    " + input.value.text.clone() + " = (KuProjectionString){0};\n" }
+         next = input.state
+         index = index + 1
+     }
+     carrier = LinkedNullCType(callee.result)?
+-    return ok(EmitLinkedReadonlyCall(next, callee, id, args, carrier))
++    output = EmitLinkedReadonlyCall(next, callee, id, args, carrier)
++    if (handoff != "") { output.state.code += handoff }
++    return ok(output)
+ }

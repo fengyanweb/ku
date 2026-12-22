@@ -1,0 +1,232 @@
+--- a/bootstrap/semantics/struct_array_c.ku
++++ b/bootstrap/semantics/struct_array_c.ku
+@@ -2,9 +2,9 @@
+ import { ManagedSourceCharactersRuntime, ManagedStringArrayDrop } from "./guarded_string_parts.ku"
+ import { LinkedNullIntArrayOwner, LinkedNullState } from "./link_plan_c.ku"
+-import { EmitCheckedRecordArrayClone, EmitOwnedStringArrayClone, EmitProjectionCloneString, EmitProjectionStringJoinHelpers, ScalarStringPrefixSuffixC } from "./scalar_int_emit.ku"
++import { EmitArrayAppend, EmitCheckedRecordArrayClone, EmitOwnedStringArrayClone, EmitProjectionCloneString, EmitProjectionStringJoinHelpers, ScalarStringPrefixSuffixC } from "./scalar_int_emit.ku"
+ import { Node } from "../stage2/ast.ku"
+ import { Span } from "../stage2/span.ku"
+ import { DeclarationSpan, NamedModule } from "./names.ku"
+-import { CanCloneManagedRecord, CollectOwnedMemberPaths, EmitCombinedCLayouts, EmitLinkedManagedElementClone, EmitNestedCLayouts, OrderCStructLayouts, OwningLayoutDropName } from "./nested_struct_c.ku"
++import { CollectOwnedRecordArrays, OwnedRecordArrayMember, CanCloneManagedRecord, CollectOwnedMemberPaths, EmitCombinedCLayouts, EmitLinkedManagedElementClone, EmitNestedCLayouts, OrderCStructLayouts, OwningLayoutDropName } from "./nested_struct_c.ku"
+ import { ContainsIndex, ContainsType, CTypeName, ProjectionArrayHeader, ProjectionIsStringArray } from "./struct_projection_c.ku"
+ import { ExplicitType, HasBoundArrayMembers, LayoutIndex, RejectLayout, StructLayout } from "./struct_layouts.ku"
+@@ -126,23 +126,6 @@
+ }
+
+-fn emitArrayAppend(&element: str, &array: str, &prefix: str, private_append: bool): str {
+-    text = ""
+-    if (private_append) { text = "static " }
+-    text += "int " + prefix.clone() + "_append_move(" + array.clone() + " *array, " + element.clone() + " *value) {\n"
+-    text += "    if (!value || !" + prefix.clone() + "_valid(array) || " + prefix.clone() + "_contains(array, value)) return KU_STRUCT_ARRAY_INVALID;\n"
+-    // One allocated C object must fit in the pointer-difference range.
+-    text += "    size_t limit = (size_t)PTRDIFF_MAX / sizeof(" + element.clone() + ");\n"
+-    text += "    size_t capacity = " + prefix.clone() + "_capacity(array);\n"
+-    text += "    if (capacity > limit || array->len == limit) return KU_STRUCT_ARRAY_CAPACITY;\n"
+-    text += "    if (array->len == capacity) {\n"
+-    text += "        size_t next = capacity ? (capacity > limit / 2 ? limit : capacity * 2) : (limit < 8 ? limit : 8);\n"
+-    text += "        " + element.clone() + " *data = realloc(array->data, next * sizeof(" + element.clone() + "));\n"
+-    text += "        if (!data) return KU_STRUCT_ARRAY_OOM;\n        array->data = data;\n        capacity = next;\n    }\n"
+-    text += "    array->data[array->len++] = *value;\n    array->capacity = capacity;\n    *value = (" + element.clone() + "){0};\n    return KU_STRUCT_ARRAY_OK;\n}\n\n"
+-    return text
+-}
+-
+ fn EmitOwnedStructArrayAppend(&element: str, &array: str, &prefix: str): str {
+-    return emitArrayContains(element, array, prefix) + emitArrayAppend(element, array, prefix, true)
++    return emitArrayContains(element, array, prefix) + EmitArrayAppend(element, array, prefix, true)
+ }
+
+@@ -155,5 +138,5 @@
+     text += "    " + array.clone() + " moved = *array;\n    *array = (" + array.clone() + "){0};\n    return moved;\n}\n\n"
+     text += EmitStructArrayDropUsing(array, prefix, prefix.clone() + "_element_drop", false)
+-    text += emitArrayAppend(element, array, prefix, false)
++    text += EmitArrayAppend(element, array, prefix, false)
+     text += "int " + prefix.clone() + "_append_clone(" + array.clone() + " *array, const " + element.clone() + " *value) {\n"
+     text += "    if (!value || !" + prefix.clone() + "_valid(array)) return KU_STRUCT_ARRAY_INVALID;\n"
+@@ -322,5 +305,18 @@
+ fn RegisterLinkedElementClone(state: LinkedNullState, layout: int): LinkedNullState {
+     next = state
+-    if (!ContainsIndex(next.element_clones, layout)) { next.element_clones = next.element_clones.push(layout) }
++    if (ContainsIndex(next.element_clones, layout)) { return next }
++    // The owning layout order already excludes recursive and over-deep records.
++    // Emit shared children once, before any parent calls their checked clone.
++    if (HasBoundArrayMembers(next.layouts, layout)) {
++        empty: [OwnedRecordArrayMember] = []
++        fields = CollectOwnedRecordArrays(next.layouts, layout, "", empty)
++        for i in fields.len() {
++            child = fields[i].layout
++            if (HasBoundArrayMembers(next.layouts, child)) {
++                next = RegisterLinkedElementClone(next, child)
++            }
++        }
++    }
++    next.element_clones = next.element_clones.push(layout)
+     return next
+ }
+--- a/bootstrap/semantics/scalar_int_emit.ku
++++ b/bootstrap/semantics/scalar_int_emit.ku
+@@ -473,6 +473,23 @@
+ }
+
++fn EmitArrayAppend(&element: str, &array: str, &prefix: str, private_append: bool): str {
++    text = ""
++    if (private_append) { text = "static " }
++    text += "int " + prefix.clone() + "_append_move(" + array.clone() + " *array, " + element.clone() + " *value) {\n"
++    text += "    if (!value || !" + prefix.clone() + "_valid(array) || " + prefix.clone() + "_contains(array, value)) return KU_STRUCT_ARRAY_INVALID;\n"
++    // One allocated C object must fit in the pointer-difference range.
++    text += "    size_t limit = (size_t)PTRDIFF_MAX / sizeof(" + element.clone() + ");\n"
++    text += "    size_t capacity = " + prefix.clone() + "_capacity(array);\n"
++    text += "    if (capacity > limit || array->len == limit) return KU_STRUCT_ARRAY_CAPACITY;\n"
++    text += "    if (array->len == capacity) {\n"
++    text += "        size_t next = capacity ? (capacity > limit / 2 ? limit : capacity * 2) : (limit < 8 ? limit : 8);\n"
++    text += "        " + element.clone() + " *data = realloc(array->data, next * sizeof(" + element.clone() + "));\n"
++    text += "        if (!data) return KU_STRUCT_ARRAY_OOM;\n        array->data = data;\n        capacity = next;\n    }\n"
++    text += "    array->data[array->len++] = *value;\n    array->capacity = capacity;\n    *value = (" + element.clone() + "){0};\n    return KU_STRUCT_ARRAY_OK;\n}\n\n"
++    return text
++}
++
+ fn EmitLinkedFlatRecordArrayClone(&symbol: str, &array_type: str, &element_type: str, &drop: str,
+-                                  &clone_string: str, &fields: [str]): str {
++                                  &clone_string: str, &fields: [str], nested: int): str {
+     text = "static bool " + symbol.clone() + "(const " + array_type.clone() + " *source, " + array_type.clone() + " *out, bool *invalid) {\n"
+         + "    if (!source) { *invalid = true; return false; }\n"
+@@ -484,4 +501,11 @@
+         + "    out->capacity = source->len;\n"
+         + "    while (out->len < source->len) {\n"
++    if (nested > 0) {
++        // On failure the child cleans its uncommitted element. Only the
++        // initialized prefix of the array is visible to the parent drop.
++        return text + "        if (!ku_linked_element_" + str(nested)
++            + "_clone_element(&source->data[out->len], &out->data[out->len], invalid)) return false;\n"
++            + "        ++out->len;\n    }\n    return true;\n}\n\n"
++    }
+     text += "        const " + element_type.clone() + " *item = &source->data[out->len];\n"
+         + "        " + element_type.clone() + " copy = *item;\n"
+--- a/bootstrap/semantics/nested_struct_c.ku
++++ b/bootstrap/semantics/nested_struct_c.ku
+@@ -284,18 +284,20 @@
+ fn CanCloneManagedRecord(&layouts: [StructLayout], index: int): bool {
+     if (index == 0) { return false }
+-    field_count = layouts[index - 1].fields.len()
+-    field_index = 0
+-    while (field_index < field_count) {
+-        field = layouts[index - 1].fields[field_index].resolved.clone()
+-        if (field.declaration_kind == "BuiltinArray" && field.name != "str") { return false }
+-        if (field.declaration_kind == "StructArray") {
+-            child = LayoutIndex(layouts, field.module_index, field.declaration_node)
+-            if (child == 0 || HasBoundArrayMembers(layouts, child)) { return false }
+-        }
+-        if (field.declaration_kind == "Struct"
+-            && !CanCloneManagedRecord(layouts, LayoutIndex(layouts, field.module_index, field.declaration_node))) {
+-            return false
+-        }
+-        field_index = field_index + 1
++    seen = [index]
++    i = 0
++    pending = i < seen.len()
++    while (pending) {
++        root = seen[i] - 1
++        for j in layouts[root].fields.len() {
++            field = layouts[root].fields[j].resolved.clone()
++            if (field.declaration_kind == "BuiltinArray" && field.name != "str") { return false }
++            if (isLayoutDependency(field, true)) {
++                child = LayoutIndex(layouts, field.module_index, field.declaration_node)
++                if (child == 0) { return false }
++                if (!ContainsIndex(seen, child)) { seen = seen.push(child) }
++            }
++        }
++        i = i + 1
++        pending = i < seen.len()
+     }
+     return true
+@@ -327,5 +329,5 @@
+ }
+
+-fn collectOwnedRecordArrays(&layouts: [StructLayout], index: int, &prefix: str,
++fn CollectOwnedRecordArrays(&layouts: [StructLayout], index: int, &prefix: str,
+                             collected: [OwnedRecordArrayMember]): [OwnedRecordArrayMember] {
+     members = collected
+@@ -341,5 +343,5 @@
+                 members = members.push(OwnedRecordArrayMember { path: path, layout: child, array_type: header })
+             } else {
+-                members = collectOwnedRecordArrays(layouts, child, path, members)
++                members = CollectOwnedRecordArrays(layouts, child, path, members)
+             }
+         }
+@@ -353,5 +355,5 @@
+     arrays = CollectOwnedMemberPaths(layouts, index, "", [], true)
+     empty: [OwnedRecordArrayMember] = []
+-    records = collectOwnedRecordArrays(layouts, index, "", empty)
++    records = CollectOwnedRecordArrays(layouts, index, "", empty)
+     element = CTypeName(layouts[index - 1].module_index, layouts[index - 1].node)
+     drop = OwningLayoutDropName(layouts[index - 1].module_index, layouts[index - 1].node)
+@@ -360,14 +362,14 @@
+     record_helpers = ""
+     count = records.len()
+-    field = 0
+-    while (field < count) {
++    for field in count {
+         child = records[field].layout
+         child_type = CTypeName(layouts[child - 1].module_index, layouts[child - 1].node)
+         child_drop = OwningLayoutDropName(layouts[child - 1].module_index, layouts[child - 1].node)
+         leaves = CollectOwnedMemberPaths(layouts, child, "", [], false)
+-        needs_string = needs_string || leaves.len() > 0
++        nested = 0
++        if (HasBoundArrayMembers(layouts, child)) { nested = child }
++        else { needs_string = needs_string || leaves.len() > 0 }
+         helper = prefix.clone() + "_clone_records_" + str(field)
+-        record_helpers += EmitLinkedFlatRecordArrayClone(helper, records[field].array_type, child_type, child_drop, clone_string, leaves)
+-        field = field + 1
++        record_helpers += EmitLinkedFlatRecordArrayClone(helper, records[field].array_type, child_type, child_drop, clone_string, leaves, nested)
+     }
+     text = ""
+@@ -378,37 +380,25 @@
+         + " *source, " + element.clone() + " *out, bool *invalid) {\n    " + element + " copy = *source;\n"
+     // No shallow owners may remain when cleanup becomes reachable.
+-    field = 0
+-    while (field < strings.len()) {
++    for field in strings.len() {
+         text += "    copy" + strings[field].clone() + " = (KuProjectionString){0};\n"
+-        field = field + 1
+-    }
+-    field = 0
+-    while (field < arrays.len()) {
++    }
++    for field in arrays.len() {
+         text += "    copy" + arrays[field].clone() + " = (KuGuardStringArray){0};\n"
+-        field = field + 1
+-    }
+-    field = 0
+-    while (field < count) {
++    }
++    for field in count {
+         text += "    copy" + records[field].path.clone() + " = (" + records[field].array_type.clone() + "){0};\n"
+-        field = field + 1
+-    }
+-    field = 0
+-    while (field < strings.len()) {
++    }
++    for field in strings.len() {
+         path = strings[field].clone()
+         text += "    if (!" + prefix.clone() + "_clone_string((*source)" + path.clone() + ", &copy" + path + ")) goto discard;\n"
+-        field = field + 1
+-    }
+-    field = 0
+-    while (field < arrays.len()) {
++    }
++    for field in arrays.len() {
+         path = arrays[field].clone()
+         text += "    if (!" + prefix.clone() + "_clone_strings(&(*source)" + path.clone() + ", &copy" + path + ", invalid)) goto discard;\n"
+-        field = field + 1
+-    }
+-    field = 0
+-    while (field < count) {
++    }
++    for field in count {
+         path = records[field].path.clone()
+         text += "    if (!" + prefix.clone() + "_clone_records_" + str(field) + "(&(*source)"
+             + path.clone() + ", &copy" + path + ", invalid)) goto discard;\n"
+-        field = field + 1
+     }
+     return text + "    *out = copy;\n    return true;\ndiscard:\n    " + drop + "(&copy);\n    return false;\n}\n\n"

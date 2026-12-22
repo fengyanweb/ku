@@ -1,0 +1,294 @@
+import { string, bytes } from "std"
+import { Canonical, Count, Fields, Identifier } from "./common.ku"
+import { Sha256 } from "./host.ku"
+
+struct Nominal {
+    local: str
+    stable: str
+    field: int
+}
+
+struct Ref {
+    kind: str
+    carrier: str
+    base: str
+    semantic: str
+    nominals: [Nominal]
+}
+
+struct Declaration {
+    path: str
+    node: int
+    key: str
+    name: str
+    symbol: str
+    refs: [Ref]
+    checked: bool
+}
+
+struct Unit {
+    decl: Declaration
+    needs: [Declaration]
+    code: str
+    plan: str
+    headers: [str]
+    builtin: bool
+}
+
+fn After(text: str, prefix: str): str! {
+    if (!text.starts_with(prefix)) fail "expected carrier prefix " + prefix
+    return string.slice(text, prefix.len(), text.len())
+}
+
+fn CallbackPrefix(&kind: str): str {
+    if (kind == "IntPairResultCallback") return "KuBootstrapIntPairCallback_"
+    if (kind == "IntArrayResultCallback") return "KuBootstrapIntArrayCallback_"
+    if (kind == "IntResultAppendCallback") return "KuBootstrapIntAppendCallback_"
+    if (kind == "RecordViewVisitor") return "KuBootstrapRecordVisitor_"
+    if (kind == "IntResultArenaCallback") return "KuBootstrapIntArenaCallback_"
+    if (kind == "IntRecordReaderCallback") return "KuBootstrapIntReaderCallback_"
+    if (kind == "NullableRecordViewReader") return "KuBootstrapNullableRecordViewReader_"
+    return ""
+}
+
+fn nominal(local: str, prefix: str, node: int, key: str, field: int): Nominal! {
+    suffix = "_" + str(node)
+    rest = After(local.clone(), prefix.clone() + "m")?
+    if (!rest.ends_with(suffix) || rest.len() <= suffix.len() || rest.starts_with("0")) {
+        fail "invalid nominal C carrier " + local
+    }
+    number = string.slice(rest, 0, rest.len() - suffix.len())?
+    for ch in number.chars() {
+        if (!"0123456789".contains(ch)) fail "invalid nominal module number"
+    }
+    return ok(Nominal { local: local, stable: prefix + key, field: field })
+}
+
+fn builtin(kind: str, name: str, raw: str, passing: str, checked: bool): str! {
+    base = raw
+    if (kind == "NullableInt") {
+        if (name != "int" || checked || passing != "value" || base != "KuBootstrapOptionalInt") fail "invalid nullable int"
+    } else if (kind == "BuiltinArray") {
+        valid = false
+        if (name == "int" || name == "bool") {
+            valid = (!checked && base == "KuArrayInt") || (checked && base == "KuBootstrapResult_KuArrayInt")
+        }
+        if (name == "str") {
+            valid = (!checked && base == "KuGuardStringArray") || (checked && base == "KuBootstrapResultStringArray")
+        }
+        if (!valid) fail "invalid builtin array"
+    } else {
+        if (name == "bool" && checked && base != "KuBootstrapResult_bool") fail "invalid checked bool"
+        if (name == "null") {
+            if (passing != "value" || (checked && base != "KuBootstrapResultNull") || (!checked && base != "uint8_t")) {
+                fail "invalid null result"
+            }
+        }
+        if (name == "bool" && base == "_Bool") base = "bool"
+        if (name == "str" && (base == "KuBootstrapString" || base == "KuScalarString")) base = "KuProjectionString"
+    }
+    return ok(kind + "/" + name + "/" + passing + "/" + base)
+}
+
+fn readRef(value: KuValue, checked: bool, result: bool): Ref! {
+    kind = value["kind"]?.as_str()?
+    node = value["node"]?.as_int()?
+    name = value["source_name"]?.as_str()?
+    passing = value["passing"]?.as_str()?
+    carrier = value["c_type"]?.as_str()?
+    if (name == "" || (result && passing != "value")) fail "expected a named type and by-value result"
+    base = carrier.clone()
+    if (passing == "view") {
+        if (!carrier.starts_with("const ") || !carrier.ends_with("*") || carrier.len() < 8) fail "invalid view"
+        base = string.slice(carrier.clone(), 6, carrier.len() - 1)?
+        if (base.ends_with(" ")) base = string.slice(base, 0, base.len() - 1)?
+    } else if (passing != "value") fail "unknown passing mode"
+    Identifier(base)?
+    // Only KuValue! returns a JSON owner. A view or a by-value parameter
+    // uses the unwrapped carrier, never the checked result container.
+    if (base == "KuLJValue" || base == "KuLJResult_kuvalue" || (kind == "Builtin" && name == "KuValue")) {
+        if (kind != "Builtin" || name != "KuValue" || checked != result ||
+            (result && base != "KuLJResult_kuvalue") || (!result && base != "KuLJValue")) {
+            fail "expected a KuValue parameter or checked KuValue result"
+        }
+    }
+    pair = kind == "RecordViewVisitor" || kind == "IntResultAppendCallback" || kind == "IntResultArenaCallback"
+    fields = Count(value, "{")?
+    extra = pair || (kind == "Struct" && fields == 7)
+    if ((extra && fields != 7) || (!extra && fields != 6)) fail "unexpected type fields"
+
+    refs: [Nominal] = []
+    identity = ""
+    if (kind == "Builtin" || kind == "NullableInt" || kind == "BuiltinArray") {
+        if (node != 0 || value["source_path"]? != null) fail "unexpected builtin identity"
+        identity = builtin(kind.clone(), name, base.clone(), passing, checked)?
+    } else {
+        path = value["source_path"]?.as_str()?
+        key = Canonical(path, node)?
+        identity = kind.clone() + "/" + passing.clone() + "/" + key.clone()
+        if (checked) base = After(base, "KuBootstrapResult_")?
+        if (kind == "Struct" || kind == "StructArray") {
+            if (base.starts_with("KuArray_")) base = After(base, "KuArray_")?
+            if (base.starts_with("KuStruct_m") || extra) {
+                refs = refs.push(nominal(base.clone(), "KuStruct_", node, key, -1)?)
+            }
+        } else if (kind == "UnitEnum") {
+            if (passing != "value") fail "unit enum by view"
+            refs = refs.push(nominal(base.clone(), "KuEnum_", node, key, -1)?)
+        } else {
+            prefix = CallbackPrefix(kind)
+            if (prefix == "" || checked || passing != "value" || (result && kind != "NullableRecordViewReader")) {
+                fail "unsupported link-plan type " + kind
+            }
+            if (pair) {
+                nominal(base.clone(), prefix, node, key, -1)?
+                identity = kind.clone()
+            } else {
+                base = After(base, prefix)?
+                refs = refs.push(nominal(base.clone(), "KuStruct_", node, key, -1)?)
+            }
+        }
+        if (extra) {
+            members = value["nominals"]?
+            n = Count(members, "[")?
+            if (n == 0 || (pair && n != 2)) fail "invalid nominal list"
+            last = -1
+            for i in n {
+                item = members[i]?
+                target = item["node"]?.as_int()?
+                stable = Canonical(item["source_path"]?.as_str()?, target)?
+                local = item["c_type"]?.as_str()?
+                if (pair) {
+                    Fields(item, 3)?
+                    refs = refs.push(nominal(local, "KuStruct_", target, stable.clone(), -1)?)
+                } else {
+                    Fields(item, 4)?
+                    field = item["field"]?.as_int()?
+                    if (field <= last || field > 63) fail "invalid enum field order"
+                    last = field
+                    refs = refs.push(nominal(local, "KuEnum_", target, stable.clone(), field)?)
+                    identity += "/" + str(field)
+                }
+                identity += "/" + stable
+            }
+        }
+    }
+    return ok(Ref { kind: kind, carrier: carrier, base: base, semantic: identity, nominals: refs })
+}
+
+fn declaration(value: KuValue): Declaration! {
+    Fields(value, 5)?
+    path = value["source_path"]?.as_str()?
+    node = value["node"]?.as_int()?
+    key = Canonical(path, node)?
+    name = value["source_name"]?.as_str()?
+    symbol = value["symbol"]?.as_str()?
+    if (name == "") fail "missing source name"
+    Identifier(symbol)?
+    sig = value["signature"]?
+    Fields(sig, 3)?
+    mode = sig["returns_result"]?
+    if (mode != true && mode != false) fail "invalid returns_result"
+    checked = mode == true
+    params = sig["parameters"]?
+    refs: [Ref] = []
+    for i in Count(params, "[")? {
+        refs = refs.push(readRef(params[i]?, false, false)?)
+    }
+    refs = refs.push(readRef(sig["result"]?, checked, true)?)
+    return ok(Declaration {
+        path: path, node: node, key: key, name: name, symbol: symbol, refs: refs, checked: checked
+    })
+}
+
+// json.decode keeps the last value for repeated keys. Counting separators
+// outside strings before and after decoding detects dropped fields at any
+// nesting depth, including keys with different escape spellings.
+fn keyCount(&text: str): int {
+    n = 0
+    quoted = false
+    escaped = false
+    for ch in text.clone().chars() {
+        if (escaped) { escaped = false }
+        else if (quoted && ch == "\\") { escaped = true }
+        else if (ch == "\"") { quoted = !quoted }
+        else if (!quoted && ch == ":") { n += 1 }
+    }
+    return n
+}
+
+fn ParseUnit(plan: str, code: str): Unit! {
+    value = json.decode(plan)?
+    if (keyCount(plan) != keyCount(json.encode(value)?)) fail "duplicate JSON field in link plan"
+    schema = value["schema"]?.as_str()?
+    if (schema == "ku-bootstrap-link-plan-v1") {
+        Fields(value, 4)?
+    } else if (schema == "ku-bootstrap-link-receipt-v1") {
+        Fields(value, 5)?
+        if (value["c_sha256"]?.as_str()? != Sha256(code)?) fail "receipt C SHA256 mismatch"
+    } else fail "unexpected link plan schema"
+    if (value["mode"]?.as_str()? == "") fail "missing link mode"
+    decl = declaration(value["export"]?)?
+    deps = value["dependencies"]?
+    needs: [Declaration] = []
+    for i in Count(deps, "[")? {
+        needs = needs.push(declaration(deps[i]?)?)
+    }
+    headers: [str] = []
+    return ok(Unit { decl: decl, needs: needs, code: code, plan: plan, headers: headers, builtin: false })
+}
+
+fn Matches(&actual: Declaration, &expected: Declaration): null! {
+    if (actual.key != expected.key || actual.name != expected.name) fail "provider identity mismatch"
+    if (actual.checked != expected.checked || actual.refs.len() != expected.refs.len()) fail "provider signature mismatch"
+    for i in actual.refs.len() {
+        if (actual.refs[i].semantic != expected.refs[i].semantic) fail "provider signature mismatch"
+    }
+    return ok(null)
+}
+
+fn BuiltinName(&d: Declaration): str {
+    if (d.path == "std/json.ku" && d.node == 20 && d.name == "encode" && d.symbol == "ku_linked_dep_json_encode_str") return "json_encode_str"
+    if (d.path == "std/json.ku" && d.node == 18 && d.name == "encode" && d.symbol == "ku_linked_dep_json_encode") return "json_encode"
+    if (d.path == "std/fs.ku" && d.node == 16 && d.name == "is_file" && d.symbol == "ku_linked_dep_fs_is_file") return "fs_is_file"
+    if (d.path == "std/fs.ku" && d.node == 17 && d.name == "is_dir" && d.symbol == "ku_linked_dep_fs_is_dir") return "fs_is_dir"
+    if (d.path == "std/fs.ku" && d.node == 19 && d.name == "exists" && d.symbol == "ku_linked_dep_fs_exists") return "fs_exists"
+    if (d.path == "std/fs.ku" && d.node == 21 && d.name == "temp_dir" && d.symbol == "ku_linked_dep_fs_temp_dir") return "fs_temp_dir"
+    if (d.path == "std/fs.ku" && d.node == 22 && d.name == "temp_file" && d.symbol == "ku_linked_dep_fs_temp_file") return "fs_temp_file"
+    if (d.path == "std/fs.ku" && d.node == 23 && d.name == "remove_file" && d.symbol == "ku_linked_dep_fs_remove_file") return "fs_remove_file"
+    if (d.path == "std/fs.ku" && d.node == 24 && d.name == "remove_empty_dir" && d.symbol == "ku_linked_dep_fs_remove_empty_dir") return "fs_remove_empty_dir"
+    if (d.path == "std/fs.ku" && d.node == 26 && d.name == "copy_new" && d.symbol == "ku_linked_dep_fs_copy_new") return "fs_copy_new"
+    if (d.path == "std/fs.ku" && d.node == 27 && d.name == "move_new" && d.symbol == "ku_linked_dep_fs_move_new") return "fs_move_new"
+    if (d.path == "std/fs.ku" && d.node == 14 && d.name == "read_dir" && d.symbol == "ku_linked_dep_fs_read_dir") return "fs_read_dir"
+    if (d.path == "std/fs.ku" && d.node == 12 && d.name == "write_new" && d.symbol == "ku_linked_dep_fs_write_new") return "fs_write_new"
+    if (d.path == "std/fs.ku" && d.node == 13 && d.name == "write_pair" && d.symbol == "ku_linked_dep_fs_write_pair") return "fs_write_pair"
+    if (d.path == "std/fs.ku" && d.node == 10 && d.name == "write" && d.symbol == "ku_linked_dep_fs_write") return "fs_write"
+    if (d.path == "std/fs.ku" && d.node == 11 && d.name == "mkdir" && d.symbol == "ku_linked_dep_fs_mkdir") return "fs_mkdir"
+    if (d.path == "std/fs.ku" && d.node == 9 && d.name == "cwd" && d.symbol == "ku_linked_dep_fs_cwd") return "fs_cwd"
+    if (d.path == "std/cli.ku" && d.node == 25 && d.name == "env" && d.symbol == "ku_linked_dep_cli_env") return "cli_env"
+    if (d.path == "std/cli.ku" && d.node == 8 && d.name == "args" && d.symbol == "ku_linked_dep_cli_args") return "cli_args"
+    if (d.path == "std/input.ku" && d.name == "input") {
+        if (d.node == 6 && d.symbol == "ku_linked_dep_prompt") return "input_prompt"
+        if (d.node == 7 && d.symbol == "ku_linked_dep_line") return "input_line"
+    }
+    if (d.path == "std/fs.ku" && d.node == 1 && d.symbol == "ku_linked_dep_fs_read") return "fs_read"
+    if (d.path == "std/string.ku" && d.node == 2 && d.symbol == "ku_linked_dep_string_slice") return "string_slice"
+    if (d.path == "std/string.ku" && d.node == 15 && d.name == "lower" && d.symbol == "ku_linked_dep_string_lower") return "string_lower"
+    if (d.path == "std/string.ku" && d.node == 5 && d.symbol == "ku_linked_dep_string_trim") return "string_trim"
+    if (d.path == "std/bytes.ku" && d.node == 3 && d.symbol == "ku_linked_dep_bytes_from_str") return "bytes_from_str"
+    if (d.path == "std/bytes.ku" && d.node == 4 && d.symbol == "ku_linked_dep_bytes_get") return "bytes_get"
+    return ""
+}
+
+fn Before(&a: Declaration, &b: Declaration): bool! {
+    if (a.path == b.path) return ok(a.node < b.node)
+    left = bytes.from_str(a.path.clone())?
+    right = bytes.from_str(b.path.clone())?
+    for i in left.len() {
+        if (i >= right.len()) return ok(false)
+        x = left.get(i)?
+        y = right.get(i)?
+        if (x != y) return ok(x < y)
+    }
+    return ok(true)
+}

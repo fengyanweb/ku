@@ -1,0 +1,122 @@
+// Only direct scalar literals encoded by std.json within a PG Task.
+// Work on the unmerged declaration tree. Never accept a spelling alone.
+import { bytes } from "std"
+import { Op } from "./numeric.ku"
+import { PgDefines, PgDefinition, PgFunction, PgVisible, PgExclusive } from "./pg_tree.ku"
+import { PgScalar, PgConsumed } from "./pg_arguments.ku"
+import { PgFact } from "./pg_service.ku"
+
+fn ResponseImport(&ops:[Op]):null! {
+    found=false
+    for d in ops[ops.len()-1].args.clone() {
+        if (ops[d].kind!="Import") continue
+        for n in ops[d].args.clone() {
+            if (ops[n].text!="json") continue
+            direct=ops[d].text=="std.json" && ops[n].kind=="ImportNamespace"
+            grouped=ops[d].text=="std" && ops[n].kind=="ImportName"
+            if (found || (!direct && !grouped) || ops[n].args.len()!=0) fail "response ambiguous JSON import"
+            found=true
+        }
+    }
+    if (!found) fail "response missing JSON import"
+    return ok(null)
+}
+
+fn earlier(&a:str,&b:str):bool! {
+    if (a==b) fail "response duplicate key"
+    left=bytes.from_str(a.clone())?
+    right=bytes.from_str(b.clone())?
+    for i in left.len() {
+        if (i>=right.len()) return ok(false)
+        first=left.get(i)?
+        second=right.get(i)?
+        if (first!=second) return ok(first<second)
+    }
+    return ok(true)
+}
+
+// Keep source order for effects and temporary ownership. Only the final
+// two borrowed arrays passed to ku_task_host_json_object are permuted.
+fn ResponseOrder(&ops:[Op],object:int):[int]! {
+    if (ops[object].kind!="ObjectLiteral" || ops[object].args.len()>64) fail "response expected up to 64 scalar fields"
+    fields=ops[object].args.clone()
+    order:[int]=[]
+    size=0
+    for i in fields.len() {
+        n=fields[i]
+        if (ops[n].kind!="ObjectLiteralField" || ops[n].args.len()!=1 || ops[n].body.len()!=0 ||
+            ops[n].other.len()!=0) fail "response invalid key"
+        size+=ops[n].text.byte_len()
+        if (size>65536) fail "response key literal limit"
+        order=order.push(i)
+    }
+    for i in fields.len() {
+        for j in i {
+            a=order[i]
+            b=order[j]
+            if (earlier(ops[fields[a]].text,ops[fields[b]].text)?) {
+                order[i]=b
+                order[j]=a
+            }
+        }
+    }
+    return ok(order)
+}
+
+fn ResponseRead(&ops:[Op],&facts:[PgFact],node:int,proc:int,handler:int):str! {
+    call=node
+    force=ops[node].kind=="TryUnwrap"
+    if (force) {
+        if (ops[node].args.len()!=1) fail "response invalid checked field"
+        call=ops[node].args[0]
+    }
+    for i in facts.len() {
+        if (facts[i].node!=call || facts[i].procedure!=proc || facts[i].suspended) continue
+        if (!force && (facts[i].action=="rows" || facts[i].action=="cols")) return ok("int")
+        if (!force || facts[i].handler!=handler) fail "response wrong reader handler"
+        if (facts[i].action=="value" && facts[i].result_type=="str!") return ok("str")
+        if (facts[i].action=="value_int" && facts[i].result_type=="int!") return ok("int")
+        if ((facts[i].action=="value_bool" || facts[i].action=="is_null") && facts[i].result_type=="bool!")
+            return ok("bool")
+    }
+    fail "response unregistered field effect"
+}
+
+fn ResponseLocal(&ops:[Op],&up:[int],&facts:[PgFact],node:int,proc:int,handler:int):str! {
+    binding=PgDefinition(ops,up,node)
+    if (binding<0 || PgFunction(ops,up,binding)!=proc || ops[binding].args.len()!=1)
+        fail "response unresolved local"
+    if (ops[binding].kind=="Parameter" && ops[binding].value!=0) fail "response borrowed field"
+    ty=PgScalar(ops,up,node)?
+    if (ty!="str" && ty!="bool" && ty!="int") fail "response non-scalar local"
+    // Check all branch writes to the selected lexical slot before the use.
+    // For unsupported control or a different operand type fail closed.
+    for i in node {
+        if (i<=binding || ops[i].text!=ops[binding].text || !PgDefines(ops[i]) ||
+            !PgVisible(up,binding,i) || PgExclusive(ops,up,i,node)) continue
+        if (ops[i].kind!="Assign" || ops[i].args.len()!=1 || PgFunction(ops,up,i)!=proc)
+            fail "response shadowed field"
+        rhs=ops[i].args[0]
+        update=""
+        if (ops[rhs].kind=="Call" || ops[rhs].kind=="TryUnwrap")
+            update=ResponseRead(ops,facts,rhs,proc,handler)?
+        else update=PgScalar(ops,up,rhs)?
+        if (update!=ty) fail "response incompatible branch write"
+    }
+    if (ty=="str") {
+        PgConsumed(ops,up,node)?
+        // An assignment in another branch still writes the same lexical
+        // slot. Reject unproved uses which a last-definition lookup misses.
+        for i in proc {
+            if (i<=binding || i==node || ops[i].kind!="Variable" || ops[i].text!=ops[node].text ||
+                !PgVisible(up,binding,i) || PgExclusive(ops,up,i,node)) continue
+            if (i>node) fail "response use after field move"
+            if (PgDefinition(ops,up,i)==binding) continue
+            holder=up[i]-1
+            if (holder>=0 && ops[holder].kind=="Binary" &&
+                (ops[holder].text=="==" || ops[holder].text=="!=")) continue
+            fail "response unproven branch ownership"
+        }
+    }
+    return ok(ty)
+}

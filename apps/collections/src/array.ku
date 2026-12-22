@@ -1,0 +1,135 @@
+// Borrow the collection and callback. Only selected output elements need
+// owned values. The callback never receives a copy of the complete input.
+fn Filter<T>(&values: [T], &keep: fn(&T): bool): [T] {
+    result: [T] = []
+    for i in values.len() {
+        if (keep(values[i])) {
+            item = values[i].clone()
+            result = result.push(item)
+        }
+    }
+    return result
+}
+
+// For large or move-only members, keep positions instead of copying items.
+fn FilterIndices<T>(&values: [T], &keep: fn(&T): bool): [int] {
+    result: [int] = []
+    for i in values.len() {
+        if (keep(values[i])) result = result.push(i)
+    }
+    return result
+}
+
+fn FindIndex<T>(&values: [T], &test: fn(&T): bool): int {
+    for i in values.len() {
+        if (test(values[i])) return i
+    }
+    return -1
+}
+
+fn Any<T>(&values: [T], &test: fn(&T): bool): bool {
+    return FindIndex(values, test) >= 0
+}
+
+fn All<T>(&values: [T], &test: fn(&T): bool): bool {
+    for i in values.len() {
+        if (!test(values[i])) return false
+    }
+    return true
+}
+
+fn Reduce<T, A>(&values: [T], seed: A, &combine: fn(A, &T): A): A {
+    state = seed
+    for i in values.len() state = combine(state, values[i])
+    return state
+}
+
+// Stop at the first callback error, without a partial success value.
+fn TryReduce<T, A>(&values: [T], seed: A, &combine: fn(A, &T): A!): A! {
+    state = seed
+    for i in values.len() state = combine(state, values[i])?
+    return ok(state)
+}
+
+fn section<T>(&values: [T], begin: int, end: int): [T] {
+    result: [T] = []
+    i = begin
+    while (i < end && i < values.len()) {
+        item = values[i].clone()
+        result = result.push(item)
+        i += 1
+    }
+    return result
+}
+
+fn Take<T>(&values: [T], count: int): [T]! {
+    if (count < 0) fail "negative take count"
+    return ok(section(values, 0, count))
+}
+
+fn Skip<T>(&values: [T], count: int): [T]! {
+    if (count < 0) fail "negative skip count"
+    return ok(section(values, count, values.len()))
+}
+
+// Strict lengths catch data alignment errors before calling combine.
+fn Zip<T>(&left: [T], &right: [T]): [[T]]! {
+    if (left.len() != right.len()) fail "zip length mismatch"
+    result: [[T]] = []
+    for i in left.len() {
+        pair = [left[i].clone(), right[i].clone()]
+        result = result.push(pair)
+    }
+    return ok(result)
+}
+
+fn ZipWith<T, U, R>(&left: [T], &right: [U], &combine: fn(&T, &U): R): [R]! {
+    if (left.len() != right.len()) fail "zip length mismatch"
+    result: [R] = []
+    for i in left.len() {
+        item = combine(left[i], right[i])
+        result = result.push(item)
+    }
+    return ok(result)
+}
+
+struct Group {
+    key: str
+    indices: [int]
+}
+
+// First-seen key order and stable member order. The side array links each
+// input index to its successor, avoiding nested array copies on every row.
+fn GroupBy<T>(&values: [T], &keyOf: fn(&T): str): [Group]! {
+    keys: [str] = []
+    first: [int] = []
+    last: [int] = []
+    next: [int] = []
+    groups = {}
+    for i in values.len() {
+        key = keyOf(values[i])
+        id = groups.get_or(key, -1).as_int()?
+        if (id < 0) {
+            groups[key] = keys.len()
+            keys = keys.push(key)
+            first = first.push(i)
+            last = last.push(i)
+        } else {
+            next[last[id]] = i
+            last[id] = i
+        }
+        next = next.push(-1)
+    }
+    result: [Group] = []
+    for j in keys.len() {
+        indices: [int] = []
+        index = first[j]
+        while (index >= 0) {
+            indices = indices.push(index)
+            index = next[index]
+        }
+        group = Group { key: keys[j].clone(), indices: indices }
+        result = result.push(group)
+    }
+    return ok(result)
+}

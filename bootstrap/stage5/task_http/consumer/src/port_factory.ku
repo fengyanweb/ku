@@ -1,0 +1,115 @@
+// Select the locked runtime ABI, then bind its typed per-task parameters.
+// Only checked immediate awaits can reach this path. No lexical task groups,
+// finally blocks, pure-scalar skip or compute reservations are claimed.
+import { Op } from "./numeric.ku"
+import { FrameSuffix } from "./frame_slots.ku"
+import { FrameImage } from "./frame_storage.ku"
+import { PortTemplate } from "./port_trust.ku"
+import { PortInput, PortInputs, PortChecks } from "./port_inputs.ku"
+import { PortActive } from "./port_walk.ku"
+import { PortCount, PortValidate, PortMask, PortReceipts } from "./port_receipts.ku"
+
+struct PortFactory {
+    front:str
+    body:str
+}
+
+struct PortTask {
+    owner:int
+    kind:int
+    member:str
+    ty:str
+    params:[str]
+    blocking:bool
+}
+
+fn adapterBase():str! {
+    c=PortTemplate("adapter_function.c.in")?
+    c=c.replace("@HTTP_START_HELPER@","").replace("@START_COMMIT@",PortTemplate("start_body.c.in")?)
+    c=c.replace("@START_PUBLISH@","  output->owner=owner; output->ticket=ticket;")
+    c=c.replace("@VALUE_START@",PortTemplate("value_start.c.in")?)
+    c=c.replace("@VALUE_PUBLISH@","  output->owner=handle.owner; output->ticket=handle.ticket;")
+    c=c.replace("@RECONCILE_HELPER@",PortTemplate("reconcile_helper.c.in")?)
+    c=c.replace("@RECONCILE_RETURN@",PortTemplate("reconcile_after_resume.c.in")?)
+    c=c.replace("@PREFLIGHT@","").replace("@SOURCE_HEADERS@","").replace("@SOURCE_BUFFERS@","")
+    c=c.replace("@PARAMETER_VALUE_CHECKS@","").replace("@HOSTED_HEADERS@","")
+    c=c.replace("@COMPUTE_BANKS_ALLOWED@","0").replace("@SCALAR_RECONCILE_SKIP@","0")
+    c=c.replace("@SCOPE_SELECT@","").replace("@SCOPE_FIELDS@","").replace("@SCOPE_REGISTER@","")
+    c=c.replace("@SCOPE_RESUME_HELPER@","").replace("@SCOPE_RESUME@","").replace("@EXIT_DEADLINE@","")
+    c=c.replace("@FINALLY_FINISH@","").replace("@CLEANUP_CLOCK@","ku_task_adapter_now")
+    return ok(c.replace("@PAYLOAD_TAG_CHECK@",""))
+}
+
+fn blockingHooks(template:str,network:bool):str! {
+    field=""
+    host="NULL"
+    cleanup=""
+    cancel=""
+    call="ku_task_driver_reconcile_charge(&instance->ticket,sizeof(*instance),bytes)"
+    if (network) {
+        field="  KuTaskBlockingTokenV1 blocking;"
+        host="&instance->blocking"
+        cleanup=PortTemplate("blocking_cleanup.c.in")?
+        cancel="  if (instance->blocking.pool && ku_task_blocking_cancel(&instance->ticket,"
+            +"&instance->blocking)!=KU_TASK_DRIVER_OK) return KU_TASK_CONTROL_INVALID_STATE;"
+        call="ku_task_blocking_reconcile_charge(&instance->ticket,&instance->blocking,sizeof(*instance),bytes)"
+    }
+    c=template.replace("@BLOCKING_FIELD@",field).replace("@BLOCKING_HOST@",host)
+    c=c.replace("@BLOCKING_CLEANUP@",cleanup).replace("@BLOCKING_CANCEL@",cancel)
+    return ok(c.replace("@RECONCILE_CALL@",call))
+}
+
+fn reconcile(template:str,&ops:[Op],&item:PortTask,&f:FrameImage):str! {
+    measure=""
+    if (item.blocking) measure="  bytes=instance->blocking.charged_bytes;\n"
+    measure+="  if (instance->frame_initialized) {\n"+f.charge.clone()
+    measure+="  if (instance->frame.header.result_initialized) {\n"
+    measure+=PortActive(ops,item.ty,"instance->frame.result","bytes")?+"  }\n  }\n"
+    measure+="  if (instance->payload_initialized) {\n"+PortActive(ops,item.ty,"instance->payload","bytes")?+"  }\n"
+    name="ku_task_"+str(item.owner)+"_reconcile_charge"
+    test="if ("+name.clone()+"(instance)!=KU_TASK_DRIVER_OK) "
+    fault=test.clone()+"ku_task_adapter_fault(instance->ticket.driver,0);"
+    alloc="sizeof(KuTaskAdapterHostV1),KU_TASK_ALLOCATION_HOST_ABI_VERSION,instance,"+name
+    c=template.replace("@RECONCILE_FIELDS@",measure).replace("@ALLOCATION_HOST@",alloc)
+    c=c.replace("@RECONCILE_TAKE@",fault.clone()).replace("@RECONCILE_DROP@",fault)
+    return ok(c.replace("@RECONCILE_DRAIN@",test+"return KU_TASK_DRIVER_INTERNAL;"))
+}
+
+fn bind(template:str,&id:str,&suffix:str,&input:PortInput,&vacant:str):str! {
+    c=template.replace("@PARAM_DECLS@",input.decl.clone()).replace("@PARAM_ARGS@",input.args.clone())
+    c=c.replace("@ID@",id.clone()).replace("@SUFFIX@",suffix.clone())
+    c=c.replace("@RESULT@","KuResult_"+suffix.clone()).replace("@EMPTY_RESULT@",vacant.clone())
+    if (c.contains("@") || c.byte_len()>=2097152) fail "task factory binding"
+    return ok(c)
+}
+
+fn PortEmit(&ops:[Op],&item:PortTask,&f:FrameImage):PortFactory! {
+    PortValidate(f,item.owner,item.params,item.blocking)?
+    id=str(item.owner)
+    suffix=FrameSuffix(ops,item.ty)?
+    input=PortInputs(ops,id,item.params)?
+    mask=PortMask(f.types,false)
+    empty=PortActive(ops,item.ty,"(*output)","empty")?
+    life=PortTemplate("lifecycle.c.in")?
+    life=life.replace("@FRAME@","KuTaskFrame_"+id.clone()).replace("@STATES@",str(f.states))
+    life=life.replace("@SLOT_MASK@",PortMask(f.types,true)).replace("@TASK_MASK@",mask.clone())
+    life=life.replace("@INIT@",input.init.clone())
+    life=life.replace("@OUTPUT_ALIASES@",PortActive(ops,item.ty,"frame->result","output")?)
+    life=bind(life,id,suffix,input,empty)?
+    c=adapterBase()?
+    c=blockingHooks(c,item.blocking)?
+    c=PortReceipts(c,f,mask)?
+    c=reconcile(c,ops,item,f)?
+    c=PortChecks(c,id,input)
+    c=c.replace("@KIND@",str(item.kind)).replace("@FIELD@",item.member.clone())
+    c=c.replace("@OUTCOME_TYPE@","KuResult_"+suffix.clone())
+    c=c.replace("@REJECTED_DROPS@",input.rejected.clone()).replace("@RESTORE@",input.restore.clone())
+    c=c.replace("@REQUEST_ALIASES@",PortActive(ops,item.ty,"instance->payload","request")?)
+    c=c.replace("@PAYLOAD_ALIASES@",PortActive(ops,item.ty,"instance->payload","payload")?)
+    c=c.replace("@PAYLOAD_MOVE@","ku_result_move_"+suffix.clone()+"(&instance->payload)")
+    c=c.replace("@PAYLOAD_CHARGE@",PortActive(ops,item.ty,"instance->payload","payload_charge")?)
+    c=bind(c,id,suffix,input,empty)?
+    if (PortCount(c,"ku_task_frame_"+id+"_init(")!=1) fail "task factory handoff"
+    front=f.decl.clone()+f.cleanup.clone()+f.drive.clone()+input.guard+life
+    return ok(PortFactory{front:front,body:c})
+}

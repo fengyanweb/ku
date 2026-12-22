@@ -1,0 +1,186 @@
+// Expand only scalar interpolations. Ordinary source and the shared
+// declaration reader used by the PG generator remain unchanged.
+import { fs } from "std"
+import { Run } from "./host.ku"
+import { Op, LiteralValue } from "./numeric.ku"
+import { Lowering, Find, Take, Text, Fresh, Put, Leaf, Constant, Combine } from "./products_values.ku"
+import { ProductTree } from "./products_read.ku"
+
+fn TemplateTree(&file:str):[Op]! {
+    ops=ProductTree(file,true,true)?
+    none:[Op]=[]
+    found=false
+    for i in ops.len() {
+        if (ops[i].kind=="Import") return ok(none)
+        if (ops[i].kind=="TemplateString") found=true
+    }
+    if (!found) return ok(none)
+    return ok(ops)
+}
+
+// Reuse the declared expression parser. No text from an interpolation
+// is copied to C. The wrapper must contain exactly one returned value.
+fn interpolation(&bin:str,&work:str,ordinal:int,code:str):[Op]! {
+    scratch=work.clone()+"/interpolation-"+str(ordinal)
+    fs.mkdir(scratch.clone())?
+    fs.write_new(scratch.clone()+"/mode","declared")?
+    fs.write_new(scratch.clone()+"/module.ku","fn main(){return ("+code+")}")?
+    path=scratch.clone()+".flow"
+    Run([bin.clone()+"/ku-flow"],scratch,path,60)?
+    part=ProductTree(path,true,false)?
+    n=part.len()
+    if (n<4 || part[n-1].kind!="Program" || part[n-1].args.len()!=1 ||
+    part[n-1].args[0]!=n-2 || part[n-2].kind!="Function" || part[n-2].body.len()!=1 ||
+    part[n-2].body[0]!=n-3 || part[n-3].kind!="Return" || part[n-3].args.len()!=1 ||
+    part[n-3].args[0]!=n-4) fail "expected one interpolation expression"
+    return ok(part)
+}
+
+// Keep original declaration IDs. The added expression nodes are visible
+// to capture analysis. The public type trace refers to the template site.
+fn ExpandTemplates(input:[Op],&bin:str,&work:str):[Op]! {
+    ops=input
+    count=ops.len()
+    ordinal=0
+    for at in count {
+        if (ops[at].kind!="TemplateString") continue
+        if (ops[at].args.len()!=0) fail "unexpected template children"
+        line=ops[at].start
+        raw=ops[at].text.clone()
+        inside=false
+        slash=false
+        piece=""
+        parts:[int]=[]
+        for ch in raw.chars() {
+            if (slash) {
+                if (inside || (ch!="{" && ch!="}")) piece+="\\"
+                piece+=ch
+                slash=false
+            } else if (ch=="\\") slash=true
+            else if (!inside && ch=="{") {
+                if (piece!="") {
+                    parts=parts.push(ops.len())
+                    ops=ops.push(Op{kind:"String",text:piece,value:0,args:[],body:[],other:[],start:line})
+                }
+                piece=""
+                inside=true
+            } else if (inside && ch=="}") {
+                ordinal+=1
+                if (ordinal>64 || piece.trim()=="") fail "empty template interpolation or interpolation budget exceeded"
+                values=interpolation(bin,work,ordinal,piece)?
+                base=ops.len()
+                if (base+values.len()>2048) fail "template expansion too large"
+                for k in values.len()-3 {
+                    node=values[k].clone()
+                    atom=node.kind=="Int" || node.kind=="String" || node.kind=="Float" ||
+                        node.kind=="Null" || node.kind=="Bool" || node.kind=="Variable"
+                    lazy=node.kind=="Binary" && (node.text=="&&" || node.text=="||")
+                    allowed=atom && node.args.len()==0
+                    if (node.kind=="Unary" && node.args.len()==1) allowed=true
+                    if (node.kind=="Binary" && !lazy && node.args.len()==2) allowed=true
+                    if (lazy && node.args.len()==1 && node.body.len()==1) {
+                        node.body[0]=base+node.body[0]
+                        allowed=true
+                    }
+                    if (!allowed || node.other.len()!=0 || (!lazy && node.body.len()!=0)) fail "unsupported interpolation expression"
+                    for a in node.args.len() {
+                        node.args[a]=base+node.args[a]
+                    }
+                    ops=ops.push(node)
+                }
+                parts=parts.push(ops.len()-1)
+                piece=""
+                inside=false
+            } else piece+=ch
+        }
+        if (inside) fail "unterminated template interpolation"
+        if (slash) piece+="\\"
+        if (piece!="" || parts.len()==0) {
+            parts=parts.push(ops.len())
+            ops=ops.push(Op{kind:"String",text:piece,value:0,args:[],body:[],other:[],start:line})
+        }
+        if (ops.len()>=2048) fail "template expansion too large"
+        ops[at].args=parts
+    }
+    if (ops.len()!=count) {
+        root=ops[count-1].clone()
+        ops[count-1].kind="TemplateArena"
+        ops[count-1].args=[]
+        ops=ops.push(root)
+    }
+    return ok(ops)
+}
+
+fn formatPart(seed:Lowering,&ops:[Op],id:int,site:int,depth:int):Lowering! {
+    if (depth>32) fail "template expression nesting limit exceeded"
+    s=seed
+    n=ops[id].clone()
+    if (n.kind=="Variable") {
+        cell=Find(s,n.text)
+        if (cell<0) fail "unknown template binding "+n.text
+        return Take(s,cell,false)
+    }
+    if (n.kind=="String") return Text(s,n.text,site)
+    if (n.kind=="Unary") {
+        s=formatPart(s,ops,n.args[0],site,depth+1)?
+        x=s.pool[s.last].clone()
+        result=Fresh(x.ty)
+        if (x.expr=="") fail "expected a scalar operand"
+        if (n.text=="-" && (x.ty=="int" || x.ty=="float")) result.expr="ku_n_neg("+x.expr+")"
+        else if (n.text=="!" && x.ty=="bool") result.expr="ku_n_b(!ku_n_truth("+x.expr+"))"
+        else fail "invalid unary interpolation"
+        return Leaf(s,result,site)
+    }
+    if (n.kind!="Binary") {
+        scalar=LiteralValue(n)?
+        text=n.text
+        if (n.kind=="Int") text=str(n.value)
+        return Constant(s,scalar.ty,scalar.output,text,site)
+    }
+    s=formatPart(s,ops,n.args[0],site,depth+1)?
+    a=s.last
+    if (n.text=="&&" || n.text=="||") {
+        if (s.pool[a].ty!="bool" || s.pool[a].expr=="") fail "expected boolean interpolation"
+        check=Fresh("bool")
+        check.expr=s.pool[a].expr.clone()
+        s=Leaf(s,check,site)?
+        join=s.last
+        name=s.pool[join].expr.clone()
+        neg=""
+        if (n.text=="||") neg="!"
+        s.code+="    if ("+neg+"ku_n_truth("+name.clone()+")) {\n"
+        s=formatPart(s,ops,n.body[0],site,depth+1)?
+        rightOperand=s.pool[s.last].clone()
+        if (rightOperand.ty!="bool" || rightOperand.expr=="") fail "expected boolean interpolation"
+        s.code+="        "+name+"="+rightOperand.expr+";\n    }\n"
+        s.last=join
+        return ok(s)
+    }
+    s=formatPart(s,ops,n.args[1],site,depth+1)?
+    b=s.last
+    left=s.pool[a].ty.clone()
+    right=s.pool[b].ty.clone()
+    if (n.text=="+" && ((left=="str" && (right=="float" || right=="int")) ||
+    (right=="str" && (left=="float" || left=="int")))) {
+        pair=Fresh("str")
+        pair.form="display"
+        pair.ids=[a,b]
+        return Put(s,pair,site)
+    }
+    if (left!=right && (n.text=="==" || n.text=="!=")) fail "incompatible template comparison"
+    return Combine(s,a,b,n.text,site)
+}
+
+fn FormatValue(seed:Lowering,&ops:[Op],i:int):Lowering! {
+    if (ops[i].args.len()==0) fail "template requires expression binding"
+    s=seed
+    v=Fresh("str")
+    v.form="display"
+    for part in ops[i].args.clone() {
+        s=formatPart(s,ops,part,i,0)?
+        leaf=s.pool[s.last].clone()
+        if (leaf.function>=0 || leaf.ty.ends_with("!") || leaf.form=="json") fail "unsupported interpolation value"
+        v.ids=v.ids.push(s.last)
+    }
+    return Put(s,v,i)
+}

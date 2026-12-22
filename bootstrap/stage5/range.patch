@@ -1,0 +1,217 @@
+--- a/bootstrap/semantics/linked_statement_c.ku
++++ b/bootstrap/semantics/linked_statement_c.ku
+@@ -1,10 +1,11 @@
++import { ContractingRange } from "./scalar_int_calls.ku"
+ import { FindLinkedLocalRead } from "./call_contracts.ku"
+ import { ResolveProjectionDirectFunction } from "./struct_projection_c.ku"
+ import { Node } from "../stage2/ast.ku"
+ import { DeclarationSpan } from "./names.ku"
+ import { LinkedErrorInitializer, LinkedErrorInitializerField, RejectLayout, ReadLinkedErrorInitializer } from "./struct_layouts.ku"
+ import { LinkedBooleanWhileCondition, LinkedBuiltinNameAvailable } from "./link_plan_json_c.ku"
+-import { LinkedCountedBoundWrite, BindLinkedCatch, DropLinkedNullScope, LinkedNullDropC, MoveLinkedNullSlot, UnwindLinkedNullScope } from "./linked_member_ownership.ku"
++import { LinkedLiveIntBinding, LinkedCountedBoundWrite, BindLinkedCatch, DropLinkedNullScope, LinkedNullDropC, MoveLinkedNullSlot, UnwindLinkedNullScope } from "./linked_member_ownership.ku"
+ import { ExitLinkedFailure, HasLinkedIntCountGuard, LinkedFailureTarget, LinkedNullFunction, LinkedDirectCallExpression, LinkedLocalAppendIndex, RememberLinkedCall, LinkedNullBinding, LinkedNullExpression, LinkedNullOwner, LinkedNullSlot, LinkedNullState, PreserveLinkedOwners } from "./link_plan_c.ku"
+ import { CheckLinkedFinallyMoves, LinkedBuiltin, LinkedNullChild, LinkedNullHasResultValue, LinkedNullNode, LinkedNullProject, LinkedStringResult } from "./linked_null_types_c.ku"
+ import { LowerLinkedNullTry, LowerLinkedNullValue, LowerLinkedRetainedTry } from "./linked_null_values_c.ku"
+@@ -139,6 +140,18 @@
+     guard = LinkedNullNode(project, 1, id)
+     if (guard.kind == "Binary" && guard.text == "&&" && guard.edge_count == 2) {
+         return LinkedWhileCondition { conjunction: id, local: "" }
++    }
++    // Keep counted loops on their original path. A conditional loop
++    // can instead carry a statically contracting pair of live bounds.
++    if (guard.kind == "Binary" && guard.text == "<" && guard.edge_count == 2) {
++        left = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, 0))
++        right = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, 1))
++        a = LinkedLiveIntBinding(state, left)
++        b = LinkedLiveIntBinding(state, right)
++        if (a > 0 && b > 0 && a != b && ContractingRange(project.supplied[0].named.parsed.arena.nodes,
++            project.supplied[0].named.parsed.arena.edges, statement, left.text, right.text)) {
++            return LinkedWhileCondition { conjunction: id, local: "" }
++        }
+     }
+     return LinkedWhileCondition { conjunction: 0, local: LinkedBooleanWhileCondition(state, guard) }
+ }
+--- a/bootstrap/semantics/scalar_int_calls.ku
++++ b/bootstrap/semantics/scalar_int_calls.ku
+@@ -200,3 +200,71 @@
+     }
+     return ok(instructions)
+ }
++
++// Prove strict progress on each arm. The linked emitter checks every
++// arithmetic operation, so overflow exits before an invalid update.
++fn boundChild(&nodes: [Node], &edges: [int], &expr: Node, index: int): Node {
++    return nodes[edges[expr.first_edge + index] - 1].clone()
++}
++
++fn boundBinary(&expr: Node, &op: str): bool {
++    return expr.kind == "Binary" && expr.text == op && expr.edge_count == 2
++}
++
++fn boundVariable(&expr: Node, &name: str): bool {
++    return expr.kind == "Variable" && expr.edge_count == 0 && expr.text == name
++}
++
++// low + ceil((high - low) / k) lies in (low, high] for any k >= 2.
++// Check the complete expression tree, including the rounding constant.
++fn upperPivot(&nodes: [Node], &edges: [int], &expr: Node, &low: str, &high: str): bool {
++    if (!boundBinary(expr, "+")) { return false }
++    start = boundChild(nodes, edges, expr, 0)
++    quotient = boundChild(nodes, edges, expr, 1)
++    if (!boundVariable(start, low) || !boundBinary(quotient, "/")) { return false }
++    sum = boundChild(nodes, edges, quotient, 0)
++    divisor = boundChild(nodes, edges, quotient, 1)
++    if (!boundBinary(sum, "+") || divisor.kind != "Int" || divisor.int_value < 2) { return false }
++    span = boundChild(nodes, edges, sum, 0)
++    rounding = boundChild(nodes, edges, sum, 1)
++    if (!boundBinary(span, "-") || rounding.kind != "Int" || rounding.int_value != divisor.int_value - 1) {
++        return false
++    }
++    end = boundChild(nodes, edges, span, 0)
++    origin = boundChild(nodes, edges, span, 1)
++    return boundVariable(end, high) && boundVariable(origin, low)
++}
++
++fn narrowingArm(&nodes: [Node], &edges: [int], &arm: Node, &low: str, &high: str, &pivot: str): bool {
++    if (arm.kind != "Assign" || arm.edge_count != 1) { return false }
++    if (arm.text != low && arm.text != high) { return false }
++    value = boundChild(nodes, edges, arm, 0)
++    if (pivot != "" && arm.text == low) { return boundVariable(value, pivot) }
++    op = "-"
++    if (arm.text == low) { op = "+" }
++    if (!boundBinary(value, op)) { return false }
++    base = boundChild(nodes, edges, value, 0)
++    amount = boundChild(nodes, edges, value, 1)
++    if (amount.kind != "Int" || amount.int_value <= 0) { return false }
++    if (pivot != "") { return boundVariable(base, pivot) && amount.int_value == 1 }
++    return boundVariable(base, arm.text)
++}
++
++fn ContractingRange(&nodes: [Node], &edges: [int], &loop: Node, &low: str, &high: str): bool {
++    if (loop.edge_count != 2 && loop.edge_count != 3) { return false }
++    branch = boundChild(nodes, edges, loop, loop.edge_count - 1)
++    if (branch.kind != "If" || branch.int_value != 1 || branch.edge_count != 3) { return false }
++    pivot = ""
++    if (loop.edge_count == 3) {
++        setup = boundChild(nodes, edges, loop, 1)
++        if (setup.kind != "Assign" || setup.edge_count != 1 || setup.text == low || setup.text == high) {
++            return false
++        }
++        expr = boundChild(nodes, edges, setup, 0)
++        if (!upperPivot(nodes, edges, expr, low, high)) { return false }
++        pivot = setup.text.clone()
++    }
++    first = boundChild(nodes, edges, branch, 1)
++    second = boundChild(nodes, edges, branch, 2)
++    return narrowingArm(nodes, edges, first, low, high, pivot) && narrowingArm(nodes, edges, second, low, high, pivot)
++}
+--- a/bootstrap/semantics/linked_char_iter_c.ku
++++ b/bootstrap/semantics/linked_char_iter_c.ku
+@@ -7,13 +7,13 @@
+ import { BindLinkedLocalCallback, LinkedNullBinding, LinkedNullExpression, LinkedNullIntArrayOwner, LinkedNullOwnedArray, LinkedNullRegion, LinkedNullSlot, LinkedNullState,
+     LinkedReadonlyExpression, PreserveLinkedOwners, RestoreLinkedNullSlots } from "./link_plan_c.ku"
+ import { LinkedBuiltin, LinkedCheckedResultCType, LinkedIntResult, LinkedNullResultCleanupReference, LinkedNullChild, LinkedNullCType, LinkedNullNode,
+-    LinkedNullProject, LinkedNullType, LinkedStringResult, LowerLinkedContextualArgument, ReadLinkedOwnedArray, ReadLinkedResult } from "./linked_null_types_c.ku"
++    LinkedNullProject, LinkedNullType, LinkedStringResult, LowerLinkedContextualArgument, ReadLinkedOwnedArray, ReadLinkedResult, SameLinkedType } from "./linked_null_types_c.ku"
+ import { AddLinkedNullSlot, CheckLinkedUnitDecrement, RegisterLinkedNullType } from "./linked_parameters_c.ku"
+ import { DropLinkedNullScope, LinkedIncreasingGuard, LinkedLiveIntBinding, RejectLinkedLoopWrite } from "./linked_member_ownership.ku"
+ import { LowerLinkedNullValue } from "./linked_null_values_c.ku"
+ import { LowerLinkedNullRead } from "./linked_null_read_c.ku"
+ import { ContainsIndex, ProjectionCloneSource } from "./struct_projection_c.ku"
+-import { TypeNameBinding } from "./type_names.ku"
++import { LinkedCopyResult, TypeNameBinding } from "./type_names.ku"
+ import { FinishLinkedFunctionC } from "./guarded_struct_c.ku"
+ import { ManagedSourceCharactersErrors } from "./guarded_string_parts.ku"
+ import { LinkedChildKindIs, RestoreLinkedThunkFrame } from "./link_plan_json_c.ku"
+@@ -63,7 +63,7 @@
+         outer = parent.slots[index - 1].clone()
+         owned_array = LinkedNullOwnedArray(outer.value.ty)
+         array_view = owned_array || outer.value.ty.declaration_kind == "StructArray"
+-        copy = outer.value.ty.declaration_kind == "Builtin" && (outer.value.ty.name == "int" || outer.value.ty.name == "bool")
++        copy = LinkedCopyResult(outer.value.ty)
+         if (!outer.live || outer.moved_members.len() > 0 || (!copy && !array_view)) {
+             RejectLocalCapture(function, "local capture requires a live Copy scalar or readonly named array owner")?
+         }
+@@ -149,12 +149,12 @@
+
+ fn LowerLinkedPredicate(&project: LinkedNullProject, state: LinkedNullState, id: int): LinkedNullExpression! {
+     node = LinkedNullNode(project, 1, id)
+-    equality = node.text == "==" || node.text == "!="
+-    null_test = node.kind == "Binary" && node.edge_count == 2 && equality && LinkedChildKindIs(project, node, 1, "Null")
++    equality = node.kind == "Binary" && node.edge_count == 2 && (node.text == "==" || node.text == "!=")
++    null_test = equality && LinkedChildKindIs(project, node, 1, "Null")
+     invocation = node.kind == "TryUnwrap"
+     if (!invocation) { invocation = LinkedOwnedStringPredicate(project, state, node)? }
++    before = state.slots.len()
+     if (invocation || null_test) {
+-        before = state.slots.len()
+         operand = id
+         if (null_test) { operand = LinkedNullChild(project, 1, node, 0) }
+         value = LowerLinkedNullValue(project, state, operand, 0)?
+@@ -166,7 +166,7 @@
+         done = DropLinkedNullScope(value.state, before)
+         return ok(LinkedReadonlyExpression(done, result.ty, result.text))
+     }
+-    if (node.kind != "Binary" || node.edge_count != 2 || !equality) {
++    if (!equality) {
+         return LowerLinkedNullRead(project, state, id, 0)
+     }
+     left_id = LinkedNullChild(project, 1, node, 0)
+@@ -175,23 +175,31 @@
+         project.supplied[0].named.parsed.arena.edges, left_id) == 0) {
+         return LowerLinkedNullRead(project, state, id, 0)
+     }
+-    before = state.slots.len()
+     left = LowerLinkedNullValue(project, state, left_id, 0)?
+     right = LowerLinkedNullRead(project, left.state, LinkedNullChild(project, 1, node, 1), 0)?
+-    at = DeclarationSpan(node)
+-    if (!LinkedStringResult(left.value.ty) || !LinkedStringResult(right.value.ty)) {
+-        if (!checked) {
+-            RejectLayout("linked_cloned_comparison", "expected a cloned str and a readonly str", at.clone())?
+-        }
+-        RejectLayout("linked_checked_comparison", "expected a checked str and a readonly str", at.clone())?
+-    }
+-    compare = "ku_guard_string_equal(" + left.value.text + ", " + right.value.text + ")"
++    // Equality is tested after unwrapping, before dropping the temporaries.
++    // A cloned operand still uses the existing string-only contract.
++    prefix = "(("
++    middle = ") == ("
++    suffix = "))"
++    if (!checked || !LinkedCopyResult(left.value.ty) || !SameLinkedType(left.value.ty, right.value.ty)) {
++        if (!LinkedStringResult(left.value.ty) || !LinkedStringResult(right.value.ty)) {
++            if (!checked) {
++                RejectLayout("linked_cloned_comparison", "expected a cloned str and a readonly str", DeclarationSpan(node))?
++            }
++            RejectLayout("linked_checked_comparison", "expected a checked int, bool or str and a matching readonly value", DeclarationSpan(node))?
++        }
++        right.state.uses_string_equal = true
++        prefix = "ku_guard_string_equal("
++        middle = ", "
++        suffix = ")"
++    }
++    compare = prefix + left.value.text + middle + right.value.text + suffix
+     if (node.text == "!=") { compare = "!" + compare }
+     name = "predicate" + str(id)
+-    right.state.uses_string_equal = true
+     right.state.code += "    const bool " + name.clone() + " = " + compare + ";\n"
+     done = DropLinkedNullScope(right.state, before)
+-    return ok(LinkedReadonlyExpression(done, LinkedBuiltin("bool", at), name))
++    return ok(LinkedReadonlyExpression(done, LinkedBuiltin("bool", DeclarationSpan(node)), name))
+ }
+
+ fn LowerLinkedCharacterLocal(&project: LinkedNullProject, state: LinkedNullState, &statement: Node,
+--- a/bootstrap/stage3/simple_statements.ku
++++ b/bootstrap/stage3/simple_statements.ku
+@@ -74,9 +74,9 @@
+         expression = add_arena(parsed, origin, false)?
+         span = SpanMerge(SpanFromToken(statement_start.clone()), read_span(expression))
+         statement = add_node("Print", "", 0, span, [expression], statement_start)?
+-    } else if (statement_start.kind == "Return" || statement_start.kind == "Fail") {
++    } else if (statement_start.kind == "Return" || statement_start.kind == "Fail" || statement_start.kind == "Panic") {
+         kind = statement_start.kind.clone()
+-        requires_value = kind == "Fail"
++        requires_value = kind != "Return"
+         cursor = cursor + 1
+         if (!requires_value && WindowKindIs(tokens, cursor, last_index, "Match")) {
+             matched = ReadReturnMatch(tokens, cursor, last_index, token_base, parse_steps,

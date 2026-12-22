@@ -27,8 +27,10 @@ macro_rules! alias_contracts {
             "  ku create --list      List built-in project templates\n",
             "  ku init [--template <template>]\n",
             "  ku template list      List built-in project templates\n",
-            "  ku run [--locked|--offline] [file.ku]\n",
+            "  ku run [--locked|--offline] [file.ku] [-- args...]\n",
             "  ku check [--json] [--deny-unused] [--locked|--offline] [file.ku]\n",
+            "  ku test [--locked|--offline] [file.ku|project]\n",
+            "  ku fmt [--check] [file.ku|project]\n",
             "  ku ir <file.ku>       Print checked Ku IR draft\n",
             "  ku llvm <file.ku>     Emit prototype LLVM text IR\n",
             "  ku build [options] [file.ku|project-directory]\n",
@@ -72,7 +74,7 @@ macro_rules! alias_contracts {
 alias_contracts! {
     ("global", "ku --version", "ku -v, ku -V, ku version", "Top-level -v prints the version; it is not build verbose."),
     ("global", "ku --help", "ku -h, ku -help, ku help", "Use ku help COMMAND or ku COMMAND --help for a command."),
-    ("run", "ku run ./hello.ku", "ku ./hello.ku", "Implicit run takes one source path only. Use explicit run for --offline/--locked; no argv forwarding."),
+    ("run", "ku run ./hello.ku", "ku ./hello.ku", "Implicit run takes one source path only. Use explicit run for --offline/--locked or to forward arguments after --."),
     ("create", "--template TEMPLATE", "-t TEMPLATE", "Example: ku create hello -t http."),
     ("init", "--template TEMPLATE", "-t TEMPLATE", "Example: ku init -t cli."),
     ("template", "ku template list", "ku create --list", "Lists basic, cli, http, json, fs and lib templates."),
@@ -125,10 +127,22 @@ const DEPENDENCY_FLAGS: &[&str] = &["--locked", "--offline"];
 /// Public commands only; private service-child entry points are not advertised.
 pub const COMMANDS: &[CommandContract] = &[
     CommandContract {
-        name: "run", usage: "ku run [--locked|--offline] [file.ku]",
+        name: "run", usage: "ku run [--locked|--offline] [file.ku] [-- args...]",
         description: "Run a Ku source file or the entry of a valid ku.mod project.",
-        notes: "Without a path, use the configured project entry. `ku run .` is not directory shorthand. Implicit `ku ./hello.ku` accepts exactly one source path and no options/argv. Use `ku run ./-hello.ku` for a filename starting with '-'.",
+        notes: "Without a path, use the configured project entry. `ku run .` is not directory shorthand. Implicit `ku ./hello.ku` accepts exactly one source path and no options/argv. Use `ku run ./-hello.ku` for a filename starting with '-'. Arguments after the first -- are passed verbatim to cli.args(), including --help.",
         value_options: &[], flags: DEPENDENCY_FLAGS, maximum_paths: 1,
+    },
+    CommandContract {
+        name: "test", usage: "ku test [--locked|--offline] [file.ku|project]",
+        description: "Run test programs in isolated processes, reporting failures.",
+        notes: "With a project directory containing ku.mod or no path, discover *_test.ku in the project source root and tests/. Each program has 30 seconds and closed standard input. Only run trusted tests.",
+        value_options: &[], flags: &["--locked","--offline"], maximum_paths: 1,
+    },
+    CommandContract {
+        name: "fmt", usage: "ku fmt [--check] [file.ku|project]",
+        description: "Indent Ku source by brace depth, leaving strings and comments intact.",
+        notes: "With a project directory containing ku.mod or no path, process the project source root and tests/. Use --check to report differences without writing.",
+        value_options: &[], flags: &["--check"], maximum_paths: 1,
     },
     CommandContract {
         name: "check", usage: "ku check [--json] [--deny-unused] [--locked|--offline] [file.ku]",
@@ -306,6 +320,15 @@ pub fn error_hint(args: &[String]) -> String {
     }
 }
 
+/// Split only at an exact delimiter after the command. In particular the
+/// forwarded suffix is never searched for options (even --help).
+pub(crate) fn run_arguments(args: &[String]) -> (&[String], &[String]) {
+    match args.iter().skip(2).position(|arg| arg == "--") {
+        Some(offset) => (&args[..offset + 2], &args[offset + 3..]),
+        None => (args, &[]),
+    }
+}
+
 /// Resolve only explicit help requests, before dispatching to any command.
 /// `None` leaves all existing non-help parsing (including legacy native forms)
 /// intact. A token consumed as an option value is never interpreted as help.
@@ -347,6 +370,11 @@ pub fn intercept(args: &[String]) -> Option<Result<String, String>> {
             None
         };
     }
+    let args = if command == "run" {
+        run_arguments(args).0
+    } else {
+        args
+    };
     if !args.iter().skip(2).any(|value| is_help(value)) {
         return None;
     }
@@ -447,6 +475,7 @@ mod tests {
             vec!["ku", "build", "-o", "--help", "hello.ku"],
             vec!["ku", "create", "hello", "-t", "--help"],
             vec!["ku", "service", "--", "server", "--help"],
+            vec!["ku", "run", "main.ku", "--", "--help"],
             vec!["ku", "supervise", "--native", "--", "server", "--help"],
         ] {
             assert!(intercept(&argv(&args)).is_none(), "{args:?}");

@@ -897,10 +897,6 @@ fn native_task_if_cli_rejects_unsupported_and_ownership_before_either_artifact_p
             "task 'grand' has already been awaited",
         ),
         (
-            "async fn main(): null! { if (false) { for item in [[1], [2]] {} } return ok(null) }",
-            "native async subset does not support",
-        ),
-        (
             "async fn main(): null! { try { println(1) } finally { while (false) { println(0) } } return ok(null) }",
             "native async subset does not support loops inside a native Task finally body",
         ),
@@ -1408,5 +1404,340 @@ fn native_task_finally_source_preserves_normal_nonlocal_and_error_routes() {
     ];
     for (index, (source, stdout, failure)) in cases.into_iter().enumerate() {
         run_case_with_workers(5000 + index, source, stdout, failure, Some(1));
+    }
+}
+
+#[test]
+fn dev02_generic_tasks_narrowing_rows_and_callbacks_keep_live_owners() {
+    let cases = [
+        (
+            r#"async fn Keep<T>(x:T):T! {return ok(x)}
+           async fn Pass<U>(x:U):U! {return await Keep(x)}
+           async fn main():null! {
+               println((await Pass("A"+"B"))?)
+               println((await Keep(8))?)
+               return ok(null)
+           }"#,
+            "AB\n8\n",
+            None,
+        ),
+        (
+            r#"struct Leaf{n:int} struct Holder{p:Leaf, s:str, i:int|null}
+           async fn main():null! {
+               x:Holder|null=Holder{p:Leaf{n:8},s:"a"+"b",i:null}
+               if (x!=null) {println(x.p.n) println(x.s) println(x.i) println(x.s)}
+               return ok(null)
+           }"#,
+            "8\nab\nnull\nab\n",
+            None,
+        ),
+        (
+            r#"async fn Tick():int! {return ok(1)}
+           async fn main():null! {
+               rows:[[str]]=[["a"+"b"],[],["世界"]]
+               for row in rows.clone() {
+                   println((await Tick())?)
+                   for item in row {println(item)}
+               }
+               println(rows.len())
+               rows=[[],["3"+"4"]]
+               b=rows
+               println((await Tick())?)
+               println(b.len())
+               return ok(null)
+           }"#,
+            "1\nab\n1\n1\n世界\n3\n1\n2\n",
+            None,
+        ),
+        (
+            r#"async fn Broken():str!{fail "bad leaf"}
+           async fn main():null! {
+               rows:[[str]]=[["a"+"b"],[(await Broken())?]]
+               println(rows.len())
+               return ok(null)
+           }"#,
+            "",
+            Some("bad leaf"),
+        ),
+        (
+            r#"async fn Keep<T>(x:T):T!{return ok(x)}
+           async fn main():null! {
+               x=23
+               f:fn(int,int):int=fn(x:int,y:int):int{return x-y}
+               g:fn(int,int):int=f
+               println(g(42,(await Keep(x))?))
+               return ok(null)
+           }"#,
+            "19\n",
+            None,
+        ),
+        (
+            r#"struct Rec{k:int}
+           async fn Keep<T>(x:T):T!{return ok(x)}
+           async fn main():null! {
+               a=Rec{k:23}
+               xs:[[int]]=[[1],[2,3]]
+               f=fn(x:int):int{return a.k+x+xs.len()}
+               println(f((await Keep(8))?))
+               for row in xs.clone(){for n in row {println(n)}}
+               return ok(null)
+           }"#,
+            "33\n1\n2\n3\n",
+            None,
+        ),
+        (
+            r#"async fn main():null! {
+               for i in 4 {f:fn(int):int=(n)=>n+i println(f(i))}
+               values:[[bool]]=[[],[true]]
+               for row in values.clone(){println(row.is_empty())}
+               return ok(null)
+           }"#,
+            "0\n2\n4\n6\ntrue\nfalse\n",
+            None,
+        ),
+    ];
+    for (index, (source, stdout, failure)) in cases.into_iter().enumerate() {
+        run_case_with_workers(6000 + index, source, stdout, failure, Some(1));
+    }
+}
+
+#[test]
+fn dev02_optional_generic_task_and_composed_closure_cross_await() {
+    let cases = [
+        (
+            r#"async fn Keep<T>(n:T):T!{return ok(n)}
+           async fn main():null! {
+               n:int|null=null
+               s:str|null="a"+"b"
+               b:bool|null=true
+               println((await Keep(n))?)
+               println((await Keep(s))?)
+               println((await Keep(b))?)
+               return ok(null)
+           }"#,
+            "null\nab\ntrue\n",
+        ),
+        (
+            r#"async fn Tick():int!{return ok(7)}
+           async fn main():null! {
+               text="h"+"i"
+               f=(n:int)=>text.len()+n
+               g=fn(n:int):int{return f(n)*2}
+               println(g((await Tick())?))
+               println(g(5))
+               return ok(null)
+           }"#,
+            "18\n14\n",
+        ),
+    ];
+    for (index, (source, expected)) in cases.into_iter().enumerate() {
+        run_case_with_workers(6010 + index, source, expected, None, Some(1));
+    }
+}
+
+#[test]
+fn dev02_scalar_sum_crosses_await_and_generic_task_ownership_boundaries() {
+    let cases = [
+        (
+            r#"async fn Tick():int!{return ok(7)}
+           async fn main():null! {
+               x:int|str="a"+"b"
+               println((await Tick())?)
+               println(x)
+               x=17
+               println(x)
+               return ok(null)
+           }"#,
+            "7\nab\n17\n",
+            None,
+        ),
+        (
+            r#"async fn Keep<T>(x:T):T!{return ok(x)}
+           async fn main():null! {
+               x:int|str="a"+"b"
+               println((await Keep(x))?)
+               y:str|int=42
+               println((await Keep(y))?)
+               return ok(null)
+           }"#,
+            "ab\n42\n",
+            None,
+        ),
+        (
+            r#"async fn Keep<T>(x:T):T!{return ok(x)}
+           async fn main():null! {
+               x:int|str|bool|null=null
+               println(x==null)
+               println((await Keep(x))?)
+               y:int|str|bool|null=true
+               println(y!=null)
+               println((await Keep(y))?)
+               return ok(null)
+           }"#,
+            "true\nnull\ntrue\ntrue\n",
+            None,
+        ),
+        (
+            r#"async fn Report(x:str|int):int!{println(x) return ok(8)}
+           async fn main():null! {
+               println((await Report(7))?)
+               println((await Report("x"+"y"))?)
+               return ok(null)
+           }"#,
+            "7\n8\nxy\n8\n",
+            None,
+        ),
+        (
+            r#"async fn Broken(x:int|str):null!{println(x) fail "child stopped"}
+           async fn main():null! {
+               x:int|str="abc"+"def"
+               r=(await Broken(x))?
+               return ok(null)
+           }"#,
+            "abcdef\n",
+            Some("child stopped"),
+        ),
+    ];
+    for (index, (source, expected, failure)) in cases.into_iter().enumerate() {
+        run_case_with_workers(6020 + index, source, expected, failure, Some(1));
+    }
+}
+
+#[test]
+fn dev02_nested_rows_move_across_await_and_unwind_on_failure() {
+    let cases = [
+        (
+            "async fn main(): null! { for item in [[1], [2]] { println(item) } return ok(null) }",
+            "[1]\n[2]\n",
+            None,
+        ),
+        (
+            r#"async fn main():null! {
+                row=["x"+"y","a, b"]
+                println(row)
+                println(row.len())
+                println([true,false])
+                return ok(null)
+            }"#,
+            "[xy, a, b]\n2\n[true, false]\n",
+            None,
+        ),
+        (
+            "async fn main(): null! { for item in [[1], [2]] {} return ok(null) }",
+            "",
+            None,
+        ),
+        (
+            "async fn main(): null! { if (false) { for item in [[1], [2]] {} } return ok(null) }",
+            "",
+            None,
+        ),
+        (
+            r#"async fn Send(xs:[[str]]):[[str]]! { return ok(xs) }
+               async fn Forward(xs:[[str]]!):[[str]]! { return xs }
+               async fn main():null! {
+                   callback=Send
+                   xs:[[str]]=[["小"+"明"],[],["尾"]]
+                   rows=await callback(xs)
+                   for row in (await Forward(rows))? {
+                       for s in row {println(s)}
+                   }
+                   return ok(null)
+               }"#,
+            "小明\n尾\n",
+            None,
+        ),
+        (
+            r#"async fn Flags():[[bool]]! {return ok([[],[true,false]])}
+               async fn main():null! {
+                   for row in (await Flags())? { for v in row {println(v)} }
+                   return ok(null)
+               }"#,
+            "true\nfalse\n",
+            None,
+        ),
+        (
+            r#"async fn FailRows(xs:[[str]]):[[str]]! { println(xs.len()) fail "row failure" }
+               async fn main():null! {
+                   rows=(await FailRows([["a"+"b"],[]]))?
+                   println(rows.len())
+                   return ok(null)
+               }"#,
+            "2\n",
+            Some("row failure"),
+        ),
+    ];
+    for (index, (source, expected, failure)) in cases.into_iter().enumerate() {
+        run_case_with_workers(6050 + index, source, expected, failure, Some(1));
+    }
+}
+
+#[test]
+fn dev02_local_layers_keep_each_owned_level_until_frame_cleanup() {
+    let cases = [
+        (
+            r#"async fn main():null! {
+                layers: [[[int]]] = [[[1]], [[2,3]]]
+                println(layers.len())
+                return ok(null)
+            }"#,
+            "2\n",
+            None,
+        ),
+        (
+            r#"async fn main():null! {
+                layers:[[[bool]]]=[]
+                println(layers.is_empty())
+                layers=[[],[[],[false,true]]]
+                println(layers.len())
+                layers=[]
+                println(layers.len())
+                return ok(null)
+            }"#,
+            "true\n2\n0\n",
+            None,
+        ),
+        (
+            r#"async fn main():null! {
+                layers:[[[str]]]=[]
+                println(layers.len())
+                return ok(null)
+            }"#,
+            "0\n",
+            None,
+        ),
+        (
+            r#"async fn Tick():int! { return ok(44) }
+               async fn main():null! {
+                   rows=[["你"+"好","行"],[]]
+                   layers=[rows,[["词"+"组"]]]
+                   moved=layers
+                   println((await Tick())?)
+                   println(moved.len())
+                   moved=[[["新"+"值"]]]
+                   println(moved.len())
+                   return ok(null)
+               }"#,
+            "44\n2\n1\n",
+            None,
+        ),
+        (
+            r#"async fn Broken():str! { fail "leaf failed" }
+               async fn main():null! {
+                   x:[[[str]]]=[[["a"+"b"],["电"+"影"]],[[(await Broken())?]]]
+                   println(x.len())
+                   return ok(null)
+               }"#,
+            "",
+            Some("leaf failed"),
+        ),
+        (
+            "async fn main(): null! { if (false) { for item in [[[1]], [[2]]] {} } return ok(null) }",
+            "",
+            None,
+        ),
+    ];
+    for (index, (source, expected, failure)) in cases.into_iter().enumerate() {
+        run_case_with_workers(6070 + index, source, expected, failure, Some(1));
     }
 }

@@ -1,0 +1,186 @@
+// Enum tags use the resolved declaration and variant names. The representation is valid only while
+// the closed call graph proves which payload is active at every match.
+import { Op } from "./numeric.ku"
+import { TypeAt, Lookup, CopyType } from "./products_types.ku"
+import { Lowering, Bind, Put, Fresh, Find, Place, AddMove, ViewAs } from "./products_values.ku"
+
+fn checkPayload(&ops:[Op],v:int):null! {
+    fields={}
+    for id in ops[v].args.clone() {
+        if (ops[id].kind!="EnumVariantField") fail "invalid enum payload"
+        field=ops[id].text.clone()
+        if (fields.get_or(field,0)!=0) fail "invalid enum payload"
+        fields[field]=1
+        TypeAt(ops,ops[id].args[0],"","")?
+    }
+    return ok(null)
+}
+
+fn CheckEnum(&ops:[Op],index:int):null! {
+    seen={}
+    if (ops[index].args.len()==0) fail "empty enum"
+    for v in ops[index].args.clone() {
+        if (ops[v].kind!="EnumVariant") fail "invalid enum variant"
+        name=ops[v].text.clone()
+        if (seen.get_or(name,0)!=0) fail "invalid enum variant"
+        seen[name]=1
+        checkPayload(ops,v)?
+    }
+    return ok(null)
+}
+
+fn Variant(&ops:[Op],def:int,&name:str):int! {
+    for v in ops[def].args.clone() {
+        if (ops[v].text==name) return ok(v)
+    }
+    fail "unknown variant "+name.clone()
+}
+
+fn CaseIndex(&s:Lowering,&ops:[Op],def:int,arm:int):int! {
+    if (ops[arm].kind!="MatchArm" || ops[arm].args.len()!=1 ||
+    ops[arm].body.len()!=1 || ops[arm].other.len()!=0) fail "expected an unguarded pattern"
+    id=ops[arm].args[0]
+    if (ops[id].kind=="MatchWildcard") return ok(-1)
+    field=id
+    arity=0
+    if (ops[id].kind=="Call") {
+        field=ops[id].args[0]
+        arity=ops[id].args.len()-1
+    }
+    if (ops[field].kind!="Field" || ops[field].args.len()!=1) fail "expected enum pattern"
+    name=ops[field].args[0]
+    if (ops[name].kind!="Variable" || ops[name].text!=ops[def].text || Find(s,ops[name].text)>=0) fail "wrong enum type"
+    v=Variant(ops,def,ops[field].text)?
+    if (ops[v].args.len()!=arity) fail "wrong payload count"
+    return ok(v)
+}
+
+// Type check other arms with abstract operands. They are never emitted,
+// executed, or made available as the value of a selected arm.
+fn PatternBindings(seed:Lowering,&ops:[Op],value:int,arm:int,variant:int,active:bool):Lowering! {
+    s=seed
+    if (variant<0) return ok(s)
+    pat=ops[arm].args[0]
+    for k in ops[variant].args.len() {
+        name=ops[pat].args[k+1]
+        if (ops[name].kind=="MatchWildcard") continue
+        if (ops[name].kind!="Variable") fail "expected binding"
+        if (active) s.last=s.pool[value].ids[k]
+        else {
+            field=ops[variant].args[k]
+            ty=TypeAt(ops,ops[field].args[0],"","")?
+            v=Fresh(ty)
+            v.form="abstract"
+            v.expr="ku_n_null()"
+            s=Put(s,v,name)?
+        }
+        if (ops[name].text!="_") s=Bind(s,ops[name].text.clone(),false,false)?
+    }
+    return ok(s)
+}
+
+// A unit variant is a value, except where a local shadows the enum.
+// Use the resolved declaration and variant, just as for payload constructors.
+fn UnitCase(seed:Lowering,&ops:[Op],i:int):Lowering! {
+    s=seed
+    s.last=-1
+    base=ops[i].args[0]
+    if (ops[base].kind!="Variable" || Find(s,ops[base].text)>=0) return ok(s)
+    def=Lookup(ops,ops[base].text)
+    if (def<0 || ops[def].kind!="Enum") return ok(s)
+    tag=Variant(ops,def,ops[i].text)?
+    if (ops[tag].args.len()!=0) fail "variant needs its payload"
+    value=Fresh(ops[def].text.clone())
+    value.form="enum"
+    value.literal=ops[def].text.clone()+"."+ops[tag].text.clone()
+    return Put(s,value,i)
+}
+
+// A bare tag or a discarded payload is a read. Any arm that binds an
+// owning field consumes the source, even when its tag is known to differ.
+fn MatchTakes(&ops:[Op],i:int):bool! {
+    for arm in ops[i].body.clone() {
+        if (ops[arm].args.len()!=1) fail "expected a single match pattern"
+        pat=ops[arm].args[0]
+        if (ops[pat].kind!="Call" || ops[pat].args.len()<2) continue
+        field=ops[pat].args[0]
+        if (ops[field].kind!="Field" || ops[field].args.len()!=1) fail "expected variant pattern"
+        def=Lookup(ops,ops[ops[field].args[0]].text)
+        if (def<0 || ops[def].kind!="Enum") fail "unknown enum in pattern"
+        tag=Variant(ops,def,ops[field].text)?
+        if (ops[tag].args.len()+1!=ops[pat].args.len()) fail "wrong payload count"
+        for k in ops[tag].args.len() {
+            name=ops[pat].args[k+1]
+            if (ops[name].kind!="Variable" || ops[name].text=="_") continue
+            part=ops[tag].args[k]
+            ty=TypeAt(ops,ops[part].args[0],"","")?
+            if (!CopyType(ty)) return ok(true)
+        }
+    }
+    return ok(false)
+}
+
+// Join ownership only. Each arm starts from the original environment.
+// No unselected value or instruction may leak into the emitted result.
+fn ArmMoves(summary:[Place],&branch:Lowering):[Place] {
+    for k in summary.len() {
+        if (branch.cells[k].moved) summary[k].moved=true
+        for path in branch.cells[k].partial.clone() {
+            summary[k].partial=AddMove(summary[k].partial.clone(),path)
+        }
+    }
+    return summary
+}
+
+fn RestoreMoves(selected:Lowering,&summary:[Place]):Lowering {
+    for k in summary.len() {
+        selected.cells[k].moved=summary[k].moved
+        selected.cells[k].partial=summary[k].partial.clone()
+    }
+    return selected
+}
+
+fn ProductMatch(seed:Lowering,&ops:[Op],i:int,&hint:str,&expr:fn(Lowering,&[Op],int,bool,str):Lowering!):Lowering! {
+    consumes=MatchTakes(ops,i)?
+    s=expr(seed,ops,ops[i].args[0],consumes,"")?
+    value=s.last
+    if (s.pool[value].form!="enum") fail "expected enum scrutinee"
+    def=Lookup(ops,s.pool[value].ty)
+    if (def<0 || ops[def].kind!="Enum") fail "unknown enum type"
+    seen={}
+    covered=0
+    wildcard=false
+    found=false
+    effects=s.cells.clone()
+    finalState=s.clone()
+    ty=hint.clone()
+    for arm in ops[i].body.clone() {
+        if (wildcard) fail "wildcard must be last"
+        variant=CaseIndex(s,ops,def,arm)?
+        chosen=false
+        if (variant<0) {
+            wildcard=true
+            chosen=!found
+        } else {
+            name=ops[variant].text.clone()
+            if (seen.get_or(name,0)!=0) fail "duplicate match arm"
+            seen[name]=1
+            covered+=1
+            chosen=ops[def].text.clone()+"."+ops[variant].text.clone()==s.pool[value].literal
+        }
+        state=PatternBindings(s.clone(),ops,value,arm,variant,chosen)?
+        state=expr(state,ops,ops[arm].body[0],true,ty.clone())?
+        if (ty=="") ty=state.pool[state.last].ty.clone()
+        state=ViewAs(state,ty.clone(),arm)?
+        effects=ArmMoves(effects,state)
+        if (chosen) {
+            found=true
+            finalState=state
+        }
+    }
+    if (!found || (!wildcard && covered!=ops[def].args.len())) fail "incomplete enum match"
+    // Move the saved scope out of the scrutinee before replacing the arm scope.
+    restored=s.scope
+    finalState.scope=restored
+    return ok(RestoreMoves(finalState,effects))
+}

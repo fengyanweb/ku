@@ -94,6 +94,9 @@ pub(super) fn validate_program(program: &IrProgram) -> KuResult<()> {
                     _ => {}
                 }
                 if let IrInst::Temp { ty, value, .. } = instruction {
+                    if crate::ir::guarded_float_division(value).is_some() && *ty != IrType::Float {
+                        return Err(unsupported("checked float destination must be float"));
+                    }
                     if checked_helper(value).is_some()
                         && (*ty != IrType::Int || value.ty != IrType::Int)
                     {
@@ -241,6 +244,9 @@ pub(super) fn validate_identifiers(
                     }
                 }
                 if let IrInst::Temp { value, .. } = instruction {
+                    if crate::ir::guarded_float_division(value).is_some() {
+                        require_unhidden(&visible, &["__ku_sync_raise_math"])?;
+                    }
                     if let Some(helper) = checked_helper(value) {
                         require_unhidden(&visible, &[helper, "__ku_sync_raise_math"])?;
                         // A C declarator enters scope before its initializer.
@@ -317,6 +323,23 @@ pub(super) fn emit_math_temp(
     value: &IrExpr,
 ) -> KuResult<bool> {
     out.check()?;
+    if let Some((left, right)) = crate::ir::guarded_float_division(value) {
+        // Each operand is evaluated once in source order. Avoid shadowing a
+        // user read in the divisor's initializer. Status 2 is KU_INT_DIV_ZERO
+        // in the shared arithmetic mailbox even in a float-only program.
+        let mut divisor = "__ku_divisor".to_owned();
+        while references_ordinary_name(right, &divisor) {
+            divisor.push('_');
+        }
+        out.push_str(&format!(
+            "  double t{0} = (double)({1});\n  {{ double {divisor} = (double)({2}); if ({divisor} == 0.0) __ku_sync_raise_math(2u); else t{0} /= {divisor}; }}\n",
+            id.0,
+            c_expr(left)?,
+            c_expr(right)?,
+        ));
+        out.check()?;
+        return Ok(true);
+    }
     let Some(helper) = checked_helper(value) else {
         return Ok(false);
     };

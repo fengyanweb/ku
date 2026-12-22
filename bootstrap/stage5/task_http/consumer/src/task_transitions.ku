@@ -1,0 +1,154 @@
+import { Op } from "./numeric.ku"
+import { TaskProgramFacts } from "./http_async.ku"
+import { ClientFact } from "./http_async_types.ku"
+import { TaskFrameSite, TaskCode, TaskTarget, TaskOutput, TaskOrdinal, TaskPlace,
+    TaskCheckLayout, TaskStartCode, TaskBit, TaskMask, TaskInvalid, TaskReturnMacro } from "./task_abi.ku"
+
+// Before publishing an exceptional result, settle the work already
+// performed. Published cancellation deadlines are inherited, never reset.
+fn closeAccounting(&site:TaskFrameSite):str {
+    c="    ku_task_driver_compute_close_banks(host->ticket,host->control);\n"
+    if (site.regions) {
+        c+="    if (__ku_region_cleanup_dirty) { frame->header.cleanup_state=__ku_region_cleanup_state; __ku_region_cleanup_dirty=0; }\n"
+        c+="    if (__ku_region_pending) { frame->header.status=KU_TASK_FRAME_PENDING; __ku_region_pending=0; }\n"
+    }
+    if (site.cached.len()>0) {
+        c+="    if (__ku_reservation_open) {\n"
+        c+="      size_t used=__ku_reservation_base+__ku_reservation_limit-__ku_dispatch_budget;\n"
+        c+="      (void)ku_task_driver_compute_reservation_boundary(host->ticket,host->control,used,__ku_reservation_ops);\n"
+        c+="      __ku_reservation_open=0; __ku_reservation_base=used;\n"
+        c+="      __ku_reservation_limit=used ? (used%64u ? 64u-used%64u : 0u) : 64u;\n"
+        c+="      __ku_dispatch_budget=__ku_reservation_limit;\n    }\n"
+    }
+    return c
+}
+
+// No finally or borrowed task inputs enter TaskProgramFacts. The existing
+// adapter drains all outstanding child owners before bitmap destruction.
+fn runtimeExit(&site:TaskFrameSite,error:str,child:bool):str {
+    c=closeAccounting(site)
+    c+="    memset(&frame->result,0,sizeof(frame->result));\n"
+    c+="    frame->result.error="+error+";\n"
+    if (child) {
+        c+="    frame->header.has_exit_deadline=outcome.has_cleanup_deadline;\n"
+        c+="    frame->header.exit_deadline=outcome.cleanup_deadline;\n"
+        c+="    ku_task_outcome_drop(&outcome);\n"
+    } else {
+        c+="    frame->header.has_exit_deadline=0; frame->header.exit_deadline=0;\n"
+    }
+    c+="    frame->header.result_initialized=1; frame->header.exit_class=KU_TASK_EXIT_RUNTIME_FAILURE;\n"
+    c+="    frame->header.cleanup_state=UINT32_MAX;\n"
+    c+="    frame->header.status=KU_TASK_FRAME_EXIT_STAGED; frame->header.running=0;\n"
+    return c+"    KU_STAGE_TASK_RETURN(KU_TASK_FRAME_EXIT_STAGED);\n"
+}
+
+fn pending():str {
+    return "  if (progress==KU_TASK_CONTROL_PENDING) {\n    frame->header.status=KU_TASK_FRAME_PENDING;\n    frame->header.running=0;\n    KU_STAGE_TASK_RETURN(KU_TASK_FRAME_PENDING);\n  }\n"
+}
+
+fn pollChild(&ops:[Op],child:int,&site:TaskFrameSite,&input:str,&output:str):str! {
+    result=TaskOutput(ops,child)?
+    payload="outcome.value."+result.member
+    c="  if (!(frame->header.initialized & "+TaskBit(site.input)+")) "+TaskInvalid()
+    c+="  KuTaskAdapterOutcomeV1 outcome={0};\n"
+    c+="  uint32_t progress=ku_task_host_await(host,&"+input.clone()+",&outcome);\n"
+    c+=pending()
+    c+="  if (progress!=KU_TASK_CONTROL_OK) { ku_task_outcome_drop(&outcome); "+TaskInvalid()+"  }\n"
+    // Host take consumed the owner, including inline admission failures.
+    // Pending and cancellation paths above deliberately retain the bit.
+    c+="  frame->header.initialized &= ~"+TaskBit(site.input)+";\n"
+    c+="  if (outcome.result_kind!="+result.kind+" || (outcome.exit_class!=KU_TASK_EXIT_USER_RESULT && outcome.exit_class!=KU_TASK_EXIT_RUNTIME_FAILURE)) {\n"
+    c+="    ku_task_outcome_drop(&outcome); "+TaskInvalid()+"  }\n"
+    c+="  if (outcome.exit_class==KU_TASK_EXIT_RUNTIME_FAILURE) {\n"
+    c+=runtimeExit(site,"ku_error_move(&"+payload.clone()+".error)",true)+"  }\n"
+    // A normal Result error remains a value. Its following TryResult edge
+    // transfers it to the source catch or to this task's checked return.
+    c+="  "+output.clone()+"=ku_result_move_"+result.suffix+"(&"+payload+");\n"
+    return ok(c+"  ku_task_outcome_drop(&outcome);\n")
+}
+
+fn pollBuiltin(&fact:ClientFact,&site:TaskFrameSite,&input:str,&output:str):str! {
+    c=""
+    if (fact.action=="http.request.object" && fact.type_name=="HttpResponse!") {
+        c+="  if (!(frame->header.initialized & "+TaskBit(site.input)+")) "+TaskInvalid()
+        c+="  uint32_t progress=ku_task_host_http_object(host,"+input.clone()+",&"+output.clone()+");\n"
+        c+="  if (progress==KU_TASK_HTTP_CONFIG_ERROR) {\n"
+        c+=runtimeExit(site,"ku_error_move(&"+output.clone()+".error)",false)+"  }\n"
+        c+=pending()
+    } else if (fact.action=="time.sleep" && fact.type_name=="null!") {
+        c+="  uint32_t progress=ku_task_host_timer(host,"+input.clone()+",&"+output.clone()+");\n"
+        c+=pending()
+        c+="  if (progress==KU_TASK_HOST_TIMER_OVERFLOW) {\n"
+        c+=runtimeExit(site,"ku_error_make(ku_string_static((const uint8_t*)\"time\",4),ku_string_static((const uint8_t*)\"invalid_duration\",16),ku_string_static((const uint8_t*)\"time.sleep duration is too large for this platform\",50))",false)+"  }\n"
+    } else fail "task ABI unsupported suspension"
+    return ok(c+"  if (progress!=KU_TASK_CONTROL_OK) "+TaskInvalid())
+}
+
+fn checkedBranch(&ops:[Op],&fact:ClientFact,&site:TaskFrameSite):str! {
+    suffix="null"
+    if (fact.action=="http.request.object") suffix="struct___ku_http_response"
+    if (fact.action=="await") {
+        target=TaskTarget(ops,fact)?
+        out=TaskOutput(ops,target)?
+        suffix=out.suffix
+    }
+    expression="taken.value"
+    if (suffix.starts_with("struct_")) expression="ku_move_"+suffix.clone()+"(&taken.value)"
+    else if (suffix=="str") expression="ku_string_move(&taken.value)"
+    error=TaskPlace(site.error)?
+    if (fact.handler<0) error+=".error"
+    code="  {\n  KuResult_"+suffix.clone()+" taken=ku_result_move_"+suffix.clone()+"(&"+TaskPlace(site.output)?+");\n"
+    code+="  "+TaskMask(site.output)+" &= ~"+TaskBit(site.output)+";\n  if (taken.ok) {\n"
+    code+="    "+TaskPlace(site.value)?+"="+expression+";\n"
+    code+="    "+TaskMask(site.value)+" |= "+TaskBit(site.value)+";\n"
+    code+="    frame->header.state="+str(site.success)+"u;\n  } else {\n"
+    code+="    "+error+"=ku_error_move(&taken.error);\n"
+    code+="    "+TaskMask(site.error)+" |= "+TaskBit(site.error)+";\n"
+    code+="    frame->header.state="+str(site.failure)+"u;\n  }\n"
+    return ok(code+"  ku_result_drop_"+suffix+"(&taken);\n  }\n  goto ku_task_dispatch;\n")
+}
+
+fn EmitFrameEdge(&ops:[Op],&fact:ClientFact,&site:TaskFrameSite):TaskCode! {
+    TaskCheckLayout(ops,fact,site)?
+    input=TaskPlace(site.input)?
+    output=TaskPlace(site.output)?
+    child=-1
+    start=""
+    c=TaskReturnMacro(site)?+"  if (cleanup) goto ku_task_terminated;\n  {\n"
+    c+="  KuTaskAdapterHostV1* host=(KuTaskAdapterHostV1*)clock->host;\n"
+    c+="  if (!host || frame->header.state!="+str(site.state)+"u || ("+TaskMask(site.output)
+        +" & "+TaskBit(site.output)+")) "+TaskInvalid()
+    c+="  frame->header.cleanup_state="+str(site.cleanup)+"u;\n"
+    if (fact.action=="await") {
+        target=TaskTarget(ops,fact)?
+        child=TaskOrdinal(ops,target)?
+        start=TaskStartCode(ops,target,site)?
+        c+=pollChild(ops,target,site,input,output)?
+    } else c+=pollBuiltin(fact,site,input,output)?
+    c+="  "+TaskMask(site.output)+" |= "+TaskBit(site.output)+";\n"
+    c+="  frame->header.state="+str(site.ready)+"u;\n  goto ku_task_dispatch;\n  }\n#undef KU_STAGE_TASK_RETURN\n"
+    return ok(TaskCode{node:fact.node,handler:fact.handler,owner:site.owner,child:child,
+        action:fact.action.clone(),state:site.state,start:start,poll:c,branch:checkedBranch(ops,fact,site)?})
+}
+
+// Layout is a compiler-owned adapter allocation. One entry per suspension
+// in checked expression order. No layout can supply or omit a source call.
+fn TaskTransitions(&ops:[Op],&layout:[TaskFrameSite]):[TaskCode]! {
+    facts=TaskProgramFacts(ops)?
+    output:[TaskCode]=[]
+    if (layout.len()==0 || layout.len()>256) fail "task ABI suspension count"
+    for i in facts.len() {
+        action=facts[i].action.clone()
+        if (action!="await" && action!="time.sleep" && action!="http.request.object") continue
+        k=output.len()
+        if (k>=layout.len()) fail "task ABI missing suspension"
+        for j in k {
+            if (layout[j].owner==layout[k].owner && layout[j].state==layout[k].state)
+                fail "task ABI repeated poll state"
+        }
+        item=EmitFrameEdge(ops,facts[i],layout[k])?
+        output=output.push(item)
+    }
+    if (output.len()!=layout.len()) fail "task ABI extra suspension"
+    return ok(output)
+}

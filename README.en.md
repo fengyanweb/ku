@@ -4,19 +4,20 @@
 
 [Documentation source](web/src/content/docs/en/docs)
 
-Ku is a programming language for command-line tools, asynchronous HTTP services, and PostgreSQL applications. It supports native C compilation. The current stable release is **0.0.20**, licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) for third-party attribution.
+Ku is a programming language for command-line tools, asynchronous HTTP services, and PostgreSQL applications. It supports native C compilation. The current stable release is **0.0.22**, licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) for third-party attribution.
 
-This release brings together adopted HTTP, Task, JSON and PostgreSQL fixes, CLI/SDK delivery improvements and VS Code extension repairs. The language and runtime remain under development; a formal release does not establish universal production readiness or completion of all performance targets. Read the [release notes](docs/v0.0.20.en.md) and [known limitations](docs/v0.0.20-known-issues.en.md).
+Ku 0.0.22 adds project tests and formatting, expands native support for asynchronous code, and reuses verified build output on macOS. [Release notes](docs/v0.0.22.en.md) · [Installation and compatibility](scripts/distribution/INSTALL.md)
 
 ## Install and run
 
-Choose the matching OS and architecture from [v0.0.20 Release](https://github.com/fengyanweb/ku/releases/tag/v0.0.20), verify the supplied `SHA256SUMS`, extract the archive, and add its directory to `PATH`. Keep the accompanying libraries and metadata with `ku` (`ku.exe` on Windows).
+Choose the matching OS and architecture from [v0.0.22 Release](https://github.com/fengyanweb/ku/releases/tag/v0.0.22), verify the supplied `SHA256SUMS`, extract the archive, and add its directory to `PATH`. Keep the accompanying libraries and metadata with `ku` (`ku.exe` on Windows).
 
 ```sh
 ku -v
 ku create HelloWorld
 cd HelloWorld
 ku check
+ku fmt --check
 ku run
 ```
 
@@ -35,7 +36,7 @@ ku build --backend c --profile release examples/hello.ku -o hello
 ku build --backend runner --profile release examples/hello.ku -o hello-runner
 ```
 
-Current source builds default to native C. Published 0.0.20 packages retain their Runner default; use `--backend c` or `--backend runner` to choose explicitly across versions. Backend coverage differs. Database drivers need native output and their client libraries. Multi-loop HTTP and owner Task execution refer to the native C backend; a successful `ku check` does not prove that every backend supports a program.
+The default native backend requires a C compiler. Select Runner explicitly with `--backend runner`. Database drivers require their client libraries. Unsupported native programs report a build error.
 
 ## Documentation
 
@@ -45,7 +46,7 @@ Current source builds default to native C. Published 0.0.20 packages retain thei
 - [Network and database protocols](docs/protocol-foundation.md): connection options, TLS, and verified platform support.
 - VS Code provides highlighting, completion, formatting, and CLI diagnostics. Install Ku separately. [Extension guide](editors/vscode-ku/README.md) · [Marketplace](https://marketplace.visualstudio.com/items?itemName=ku-lang.ku-language)
 - [Historical 0.0.19 seven-language fixed-load comparison](docs/performance-v0.0.19.en.md).
-- [Release notes](docs/v0.0.20.en.md) and [known limitations](docs/v0.0.20-known-issues.en.md).
+- [Release notes](docs/v0.0.22.en.md) · [Installation and compatibility](scripts/distribution/INSTALL.md)
 
 Use `ku --help` and subcommand help for the installed version's options. Common commands include `check`, `run`, `build`, `ir`, `package`, `service`, and `supervise`.
 
@@ -63,7 +64,7 @@ On Windows, use `target\release\ku.exe`.
 
 ## History
 
-[0.0.19](docs/v0.0.19.md), [0.0.18](docs/v0.0.18.md), its [historical revision](docs/v0.0.18-r1.md), [0.0.17](docs/v0.0.17.md), and [0.0.16](docs/v0.0.16.md) remain available with their original release identities. Historical performance results apply only to their recorded commit, workload, platform, and limits.
+[0.0.21](docs/v0.0.21.en.md), [0.0.20](docs/v0.0.20.en.md), [0.0.19](docs/v0.0.19.md), [0.0.18](docs/v0.0.18.md), its [historical revision](docs/v0.0.18-r1.md), [0.0.17](docs/v0.0.17.md), and [0.0.16](docs/v0.0.16.md) remain available with their original release identities. Historical performance results apply only to their recorded commit, workload, platform, and limits.
 
 ## Feedback
 

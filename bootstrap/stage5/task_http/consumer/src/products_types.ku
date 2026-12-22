@@ -1,0 +1,145 @@
+// Declared-tree utilities for finite, non-recursive specializations.
+// Type spellings here are internal identifiers. Never interpolate a name into C.
+import { string } from "std"
+import { Op } from "./numeric.ku"
+
+fn Lookup(&nodes:[Op], &name:str):int {
+    for j in nodes[nodes.len()-1].args.clone() {
+        if (nodes[j].text == name) return j
+    }
+    return -1
+}
+
+fn Primitive(&t:str):bool {
+    return t=="int" || t=="bool" || t=="float" || t=="str" || t=="null"
+}
+
+fn Members(&t:str):[str] {
+    if (!t.contains("|") || t.starts_with("fn(")) return [t.clone()]
+    part=""
+    depth=0
+    parts:[str]=[]
+    for ch in t.clone().chars() {
+        if (ch=="[" || ch=="(") depth+=1
+        if (ch=="]" || ch==")") depth-=1
+        if (depth==0 && ch=="|") {
+            parts=parts.push(part)
+            part=""
+        } else part+=ch
+    }
+    parts=parts.push(part)
+    return parts
+}
+
+fn Fits(&want:str,&got:str):bool {
+    if (got=="" || want=="") return false
+    if (want==got) return true
+    choices=Members(want)
+    for actual in Members(got) {
+        found=false
+        for i in choices.len() {
+            if (choices[i]==actual) found=true
+        }
+        if (!found) return false
+    }
+    return true
+}
+
+fn Require(&expected:str,&actual:str):null! {
+    if (!Fits(expected,actual)) fail "expected "+expected.clone()+", found "+actual.clone()
+    return ok(null)
+}
+
+fn Element(&ty:str):str! {
+    if (!ty.starts_with("[") || !ty.ends_with("]") || Members(ty).len()!=1) fail "expected array"
+    return string.slice(ty.clone(),1,ty.len()-1)
+}
+
+fn CopyType(&ty:str):bool {
+    for item in Members(ty) {
+        if (item!="int" && item!="bool" && item!="float" && item!="null") return false
+    }
+    return true
+}
+
+fn TypeAt(&ops:[Op], i:int, &symbol:str, &actual:str):str! {
+    n=ops[i].clone()
+    if (n.kind=="TypeName") {
+        if (n.text==symbol && symbol!="") return ok(actual.clone())
+        if (Primitive(n.text) || n.text=="KuValue") return ok(n.text)
+        at=Lookup(ops,n.text)
+        if (at<0 || (ops[at].kind!="Struct" && ops[at].kind!="Enum")) fail "unknown type "+n.text
+        return ok(n.text)
+    }
+    if (n.kind=="TypeArray") return ok("["+TypeAt(ops,n.args[0],symbol,actual)?+"]")
+    if (n.kind=="TypeResult") return ok(TypeAt(ops,n.args[0],symbol,actual)?+"!")
+    if (n.kind=="TypeUnion") {
+        types=""
+        for id in n.args {
+            value=TypeAt(ops,id,symbol,actual)?
+            if (value.starts_with("fn(") || value.ends_with("!")) fail "ambiguous function or result union"
+            for member in Members(value) {
+                if (!Fits(types,member)) {
+                    if (types!="") types+="|"
+                    types+=member
+                }
+            }
+        }
+        return ok(types)
+    }
+    if (n.kind=="TypeFunction") {
+        args="fn("
+        for k in n.args.len() {
+            arg=n.args[k]
+            if (ops[arg].kind!="TypeParameter") {
+                if (k+1!=n.args.len()) fail "invalid callback signature"
+                return ok(args+"):"+TypeAt(ops,arg,symbol,actual)?)
+            }
+            if (k>0) args+=","
+            if (ops[arg].text=="&") args+="&"
+            args+=TypeAt(ops,ops[arg].args[0],symbol,actual)?
+        }
+        return ok(args+"):null")
+    }
+    fail "unsupported type at byte "+str(n.start)
+}
+
+fn SignatureAt(&ops:[Op], id:int, &symbol:str, &actual:str):str! {
+    value="fn("
+    count=0
+    for i in ops[id].args.clone() {
+        if (ops[i].kind=="TypeParameter") continue
+        if (ops[i].kind!="Parameter") return ok(value+"):"+TypeAt(ops,i,symbol,actual)?)
+        if (count>0) value+=","
+        if (ops[i].value==1) value+="&"
+        value+=TypeAt(ops,ops[i].args[0],symbol,actual)?
+        count+=1
+    }
+    return ok(value+"):null")
+}
+
+fn ParamIds(&ops:[Op],id:int):[int] {
+    out:[int]=[]
+    for i in ops[id].args.clone() {
+        if (ops[i].kind=="Parameter") out=out.push(i)
+    }
+    return out
+}
+
+fn TypeVar(&ops:[Op], id:int):str! {
+    symbol=""
+    for i in ops[id].args.clone() {
+        if (ops[i].kind=="TypeParameter") {
+            if (symbol!="" || ops[i].text=="") fail "expected a single unconstrained type variable"
+            symbol=ops[i].text.clone()
+        }
+    }
+    return ok(symbol)
+}
+
+fn SignatureResult(&ops:[Op],id:int,&symbol:str,&actual:str):str! {
+    for i in ops[id].args.clone() {
+        if (ops[i].kind!="Parameter" && ops[i].kind!="TypeParameter") return TypeAt(ops,i,symbol,actual)
+    }
+    return ok("")
+}

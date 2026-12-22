@@ -1,0 +1,176 @@
+--- a/bootstrap/semantics/linked_unit.ku
++++ b/bootstrap/semantics/linked_unit.ku
+@@ -1,8 +1,9 @@
+ import { LinkedImplicitProcedure } from "./linked_statement_c.ku"
++import { FindLinkedLocalRead } from "./call_contracts.ku"
+ import { Span } from "../stage2/span.ku"
+ import { BindProjectModules } from "./project_bindings.ku"
+ import { DeclarationSpan } from "./names.ku"
+-import { LinkedNullParameters, ReadLinkedNullParametersFrom } from "./linked_parameters_c.ku"
++import { AddLinkedNullSlot, LinkedNullParameters, ReadLinkedNullParametersFrom } from "./linked_parameters_c.ku"
+ import { RejectLayout } from "./struct_layouts.ku"
+ import { TypeNameBinding } from "./type_names.ku"
+ import { EmitLinkedNullPrototypes } from "./scalar_project_c.ku"
+@@ -11,12 +12,12 @@
+ import { LinkedOptionalReaderHeader } from "./linked_nullable_reader_c.ku"
+ import { Node } from "../stage2/ast.ku"
+ import { SuppliedModule } from "./imports.ku"
+-import { BuiltinLinkPlanType, LinkedNullC, LinkedNullState, LinkPlanDeclaration, LinkPlanNominalType, LinkPlanType, NewLinkedNullState } from "./link_plan_c.ku"
+-import { CallbackPlanNominals, EmitLinkPlan, EmitLinkedBodyPrelude, LinkedNullDependencyPlan } from "./link_plan_json_c.ku"
++import { AppendLinkedCheckedInvocation, LinkedLocalAppendIndex, LinkedNullBinding, LinkedNullRegion, BuiltinLinkPlanType, LinkedNullC, LinkedNullState, LinkPlanDeclaration, LinkPlanNominalType, LinkPlanType, NewLinkedNullState } from "./link_plan_c.ku"
++import { LinkedBuiltinNameAvailable, PublishLinkedCheckedValue, CallbackPlanNominals, EmitLinkPlan, EmitLinkedBodyPrelude, LinkedNullDependencyPlan } from "./link_plan_json_c.ku"
+ import { LowerLinkedRegion } from "./linked_null_c.ku"
+ import { LinkedBuiltin, LinkedNullChild, LinkedNullNode, LinkedNullProject, LinkedNullType, LinkedStringResult, LinkedCheckedResultCType, LinkedNullCType, LinkedNullResultCleanupReference, LinkedResultPlan } from "./linked_null_types_c.ku"
+ import { RequireProjectionLocalFunction } from "./struct_projection_c.ku"
+-import { EmitStaticJsonString } from "./scalar_int_emit.ku"
++import { EmitJsonInitializer, EmitStaticJsonString } from "./scalar_int_emit.ku"
+ import { ReadStaticAsciiJsonString } from "./scalar_int_operands.ku"
+ import { LayoutIndex, StructLayout } from "./struct_layouts.ku"
+ import { BoundArrayTypePosition, UnitEnumTypeName } from "./type_names.ku"
+@@ -177,7 +178,7 @@
+     function = LinkedNullNode(project, 1, id)
+     parameters = readLinkedEntryParameters(project, function)?
+     result = parameters.result.clone()
+-    region = LowerLinkedRegion(project, function, parameters.state, parameters.body_start, result, 0)?
++    region = lowerUnitBody(project, function, parameters.state, parameters.body_start, result)?
+     if (!region.terminal) {
+         if (parameters.body_start != 0) {
+             RejectLayout("unsupported_linked_terminal", "expected a final return or Error fail", DeclarationSpan(function))?
+@@ -226,3 +227,97 @@
+     if (body.uses_chars) { char_errors = ManagedSourceCharactersErrors() }
+     return ok(FinishLinkedFunctionC(header + body.callback_helpers.clone(), body, symbol, signature, result, keep, char_errors, ""))
+ }
++
++// The two checked operations can share a single string result only when
++// the intermediate value is fresh, consumed once, and never captured.
++fn literalPair(&project: LinkedNullProject, &function: Node, index: int): int {
++    first = LinkedNullNode(project, 1, LinkedNullChild(project, 1, function, index))
++    if (first.kind != "Assign" || first.edge_count != 1) { return 0 }
++    checked = LinkedNullNode(project, 1, LinkedNullChild(project, 1, first, 0))
++    if (checked.kind != "TryUnwrap" || checked.edge_count != 1) { return 0 }
++    parse = LinkedNullNode(project, 1, LinkedNullChild(project, 1, checked, 0))
++    alias = linkedMethodReceiver(project, parse, "parse", 1)
++    if (alias == 0) { return 0 }
++    namespace = LinkedNullNode(project, 1, alias)
++    if (namespace.text != "json" || first.text == namespace.text) { return 0 }
++    literal_id = LinkedNullChild(project, 1, parse, 1)
++    literal = LinkedNullNode(project, 1, literal_id)
++    if (literal.kind != "String" || literal.edge_count != 0) { return 0 }
++    second_id = LinkedNullChild(project, 1, function, index + 1)
++    second = LinkedNullNode(project, 1, second_id)
++    if (second.kind != "Assign" || second.edge_count != 1 || second.text == first.text) { return 0 }
++    unwrap = LinkedNullNode(project, 1, LinkedNullChild(project, 1, second, 0))
++    if (unwrap.kind != "TryUnwrap" || unwrap.edge_count != 1) { return 0 }
++    cast = LinkedNullNode(project, 1, LinkedNullChild(project, 1, unwrap, 0))
++    receiver = linkedMethodReceiver(project, cast, "as_str", 0)
++    if (receiver == 0) { return 0 }
++    value = LinkedNullNode(project, 1, receiver)
++    if (value.text != first.text) { return 0 }
++    // The AST is postorder. A later reference, including a nested function
++    // capture, must still be checked by normal value lowering.
++    i = second_id
++    last = LinkedNullChild(project, 1, function, function.edge_count - 1)
++    while (i < last) {
++        later = LinkedNullNode(project, 1, i + 1)
++        if (later.text == first.text && later.kind != "String" && later.kind != "Field") { return 0 }
++        i = i + 1
++    }
++    return literal_id
++}
++
++fn scopeFree(&project: LinkedNullProject, &state: LinkedNullState, &name: str): bool {
++    return LinkedBuiltinNameAvailable(project.supplied[0].named.names.declarations,
++        project.binding.modules[0].imports, state.slots, name) &&
++        LinkedLocalAppendIndex(state, name) == 0 && FindLinkedLocalRead(state.local_readers, name) == 0
++}
++
++fn isJsonScope(&project: LinkedNullProject, &state: LinkedNullState): bool {
++    if (scopeFree(project, state, "json")) { return true }
++    if (LinkedNullBinding(state.slots, "json") != 0 || LinkedLocalAppendIndex(state, "json") != 0 ||
++        FindLinkedLocalRead(state.local_readers, "json") != 0) { return false }
++    i = 0
++    count = project.binding.modules[0].imports.len()
++    while (i < count) {
++        imported = project.binding.modules[0].imports[i].clone()
++        if (imported.local_name == "json") {
++            return imported.module_index == 0 && imported.target_node == 0 && imported.source_name == "json" &&
++                (imported.path == "std" || imported.path == "std.json")
++        }
++        i = i + 1
++    }
++    return false
++}
++
++fn lowerUnitBody(&project: LinkedNullProject, &function: Node, state: LinkedNullState, start: int,
++                 &result: TypeNameBinding): LinkedNullRegion! {
++    next = state
++    i = start
++    last = function.edge_count - 1
++    while (i < last) {
++        id = literalPair(project, function, i)
++        if (id > 0 && !next.plain_value_result) {
++            text = LinkedNullNode(project, 1, id)
++            decoded = ReadStaticAsciiJsonString(text.text)?
++            if (decoded.accepted) {
++                prefix = function.clone()
++                prefix.edge_count = i
++                before = LowerLinkedRegion(project, prefix, next, start, result, 0)?
++                first = LinkedNullNode(project, 1, LinkedNullChild(project, 1, function, i))
++                dest = LinkedNullNode(project, 1, LinkedNullChild(project, 1, function, i + 1))
++                if (before.terminal || !isJsonScope(project, before.state) ||
++                    !scopeFree(project, before.state, first.text) || !scopeFree(project, before.state, dest.text)) {
++                    RejectLayout("linked_literal_binding", "expected fresh JSON string bindings and the standard json module", DeclarationSpan(first))?
++                }
++                body = before.state
++                body.callback_helpers += EmitJsonInitializer(decoded.literal, decoded.length, decoded.escaped)
++                checked = AppendLinkedCheckedInvocation(body, "KuLiteralString", "literal_result", "ku_literal_string()", "")
++                slot = AddLinkedNullSlot(project, checked, dest.text.clone(), "l" + str(id),
++                        LinkedBuiltin("str", DeclarationSpan(dest)), false)?
++                published = PublishLinkedCheckedValue(slot, "literal_result.value")?
++                return LowerLinkedRegion(project, function, published.state, i + 2, result, 0)
++            }
++        }
++        i = i + 1
++    }
++    return LowerLinkedRegion(project, function, next, start, result, 0)
++}
+--- a/bootstrap/semantics/scalar_int_emit.ku
++++ b/bootstrap/semantics/scalar_int_emit.ku
+@@ -513,8 +513,22 @@
+     text += "typedef struct KuResult_str { bool ok; KuString value; KuError error; } KuResult_str;\n"
+     text += "typedef KuResult_str KuBootstrapResult_KuProjectionString;\n\n"
+     text += "KuResult_str " + symbol.clone() + "(void) {\n"
++    return decodeLiteral(text, literal, length, escaped, "KuResult_str")
++}
++
++// This initializer lives inside its linked provider. Use the provider's
++// own carriers and failure edge instead of emitting a second prelude.
++fn EmitJsonInitializer(&literal: str, length: int, escaped: bool): str {
++    text = "#include <stdlib.h>\n#include <string.h>\n"
++    text += "typedef struct { bool ok; KuProjectionString value; KuBootstrapError error; } KuLiteralString;\n"
++    text += "static KuLiteralString ku_literal_string(void) {\n"
++    return decodeLiteral(text, literal, length, escaped, "KuLiteralString")
++}
++
++fn decodeLiteral(head: str, &literal: str, length: int, escaped: bool, &carrier: str): str {
++    text = head
+     if (length == 0) {
+-        return text + "    return (KuResult_str){.ok = true, .value = {(uint8_t*)\"\", 0u, 0u, 0u}};\n}\n"
++        return text + "    return (" + carrier.clone() + "){.ok = true, .value = {(uint8_t*)\"\", 0u, 0u, 0u}};\n}\n"
+     }
+
+     // The callers prove valid JSON and <=64 decoded bytes. Match Stage0's
+@@ -526,11 +540,11 @@
+         allocation = "realloc(NULL, 64u)"
+     }
+     text += "    uint8_t* decoded = " + allocation + ";\n"
+-    text += "    if (!decoded) return (KuResult_str){.error = {\n"
++    text += "    if (!decoded) return (" + carrier.clone() + "){.error = {\n"
+         + "        {(uint8_t*)\"json\", sizeof(\"json\") - 1u, 0u, 0u},\n"
+         + "        {(uint8_t*)\"out_of_memory\", sizeof(\"out_of_memory\") - 1u, 0u, 0u},\n"
+         + "        {(uint8_t*)\"json allocation failed\", sizeof(\"json allocation failed\") - 1u, 0u, 0u}}};\n"
+     text += "    memcpy(decoded, " + literal.clone() + ");\n"
+-    text += "    return (KuResult_str){.ok = true, .value = {decoded, " + str(length) + "u, " + str(capacity) + "u, 1u}};\n"
++    text += "    return (" + carrier.clone() + "){.ok = true, .value = {decoded, " + str(length) + "u, " + str(capacity) + "u, 1u}};\n"
+     return "#include <stdlib.h>\n#include <string.h>\n" + text + "}\n"
+ }

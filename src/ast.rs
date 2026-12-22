@@ -294,6 +294,11 @@ pub(crate) fn is_pure_append_argument(expr: &Expr, receiver: &str) -> bool {
         ExprKind::Binary { left, right, .. } => {
             is_pure_append_argument(left, receiver) && is_pure_append_argument(right, receiver)
         }
+        // Only the self-append proof has a receiver. Do not expand the
+        // more general snapshot/alias checks that use the empty sentinel.
+        ExprKind::StructLiteral { fields, .. } if !receiver.is_empty() => fields
+            .iter()
+            .all(|(_, field)| is_pure_append_argument(field, receiver)),
         ExprKind::Index { target, index } => {
             is_pure_append_argument(target, receiver) && is_pure_append_argument(index, receiver)
         }

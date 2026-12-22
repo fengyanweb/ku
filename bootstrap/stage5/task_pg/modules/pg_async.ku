@@ -1,0 +1,116 @@
+// Compose before any IR specialization. This registry currently supports
+// one shared checked record producer and up to 63 checked handlers.
+import { Op } from "./numeric.ku"
+import { PgParents, PgFunction, PgOuter } from "./pg_tree.ku"
+import { PgServiceFacts } from "./pg_service.ku"
+import { PgServiceCode } from "./pg_emit.ku"
+import { PgWaitCode } from "./pg_wait.ku"
+import { PgRowCode } from "./pg_rows.ku"
+import { PgResponseCode } from "./response.ku"
+import { PgBlockCode } from "./pg_block.ku"
+import { PgGetCode } from "./pg_get.ku"
+import { GetShape } from "./get_shape.ku"
+import { OuterLayout } from "./outer_shape.ku"
+import { OuterCode } from "./outer_frame.ku"
+import { PgFrontCode } from "./front_frame.ku"
+import { FrontLayout } from "./front_shape.ku"
+import { PgEndCode } from "./pg_end.ku"
+import { PgEndLayout } from "./end_shape.ku"
+import { ObjectFactory } from "./child_factory.ku"
+import { PgAsyncGuards } from "./pg_async_input.ku"
+import { PgAsyncFactory } from "./pg_async_factory.ku"
+
+struct PgAsyncImage {
+    task:int
+    prototypes:str
+    code:str
+    cases:str
+}
+
+fn childTask(&ops:[Op],&up:[int]):int! {
+    task=-1
+    for i in ops.len() {
+        if (ops[i].kind!="Await") continue
+        outer=OuterLayout(ops,i)?
+        if (outer.handler!=-1 || (task>=0 && task!=outer.task) || PgOuter(up,outer.task)!=ops.len()-1)
+            fail "PG needs a single shared checked child"
+        task=outer.task
+    }
+    if (task<0) fail "PG missing record producer"
+    return ok(task)
+}
+
+fn handlerEntry(&ops:[Op],&up:[int],proc:int,child:int,ordinal:int):int! {
+    facts=PgServiceFacts(ops)?
+    handler=-1
+    for k in facts.len() {
+        if (!facts[k].suspended || facts[k].procedure!=proc) continue
+        if (facts[k].handler<0 || (handler>=0 && handler!=facts[k].handler))
+            fail "PG handler crosses protected regions"
+        handler=facts[k].handler
+    }
+    if (handler<0) fail "PG uncovered asynchronous declaration"
+    end=PgEndLayout(ops,up,proc,handler)?
+    branch=PgOuter(up,PgOuter(up,handler))
+    node=-1
+    for i in ops.len() {
+        if (ops[i].kind!="Await" || PgFunction(ops,up,i)!=proc) continue
+        if (node>=0) fail "PG multiple child owners"
+        node=i
+    }
+    if (node<0) {
+        get=GetShape(ops,up,proc,branch)?
+        if (get.status!=end.status || get.body!=end.body) fail "PG request output slots"
+    } else {
+        outer=OuterLayout(ops,node)?
+        if (outer.task!=child || outer.ordinal!=ordinal || outer.parent!=proc || outer.handler!=-1)
+            fail "PG await identity"
+        front=FrontLayout(ops,up,facts,node)?
+        if (front.branch!=branch || front.status!=end.status || front.message!=end.body)
+            fail "PG projection output slots"
+    }
+    return ok(node)
+}
+
+fn handlerCase(index:int):str {
+    id=str(index)
+    prefix="ku_task_"+id.clone()
+    return "  case "+id+": if (value->result_kind!=8u || control->context!=(void*)control || control->operations.resume!="+prefix.clone()+"_resume || control->operations.take_payload!="+prefix+"_take_payload) return KU_TASK_DRIVER_INVALID_ARGUMENT; break;\n"
+}
+
+fn PgAsyncCode(&ops:[Op]):PgAsyncImage! {
+    up=PgParents(ops)?
+    task=childTask(ops,up)?
+    child=ObjectFactory(ops,task,9)?
+    code=PgServiceCode(ops)?
+    code+=PgWaitCode(ops)?
+    code+=PgRowCode(ops)?
+    code+=PgResponseCode(ops)?
+    code+=PgBlockCode(ops)?
+    code+=PgGetCode(ops)?
+    code+=child.front.clone()+"\n"+child.body.clone()+"\n"
+    for i in ops.len() {
+        if (ops[i].kind=="Await") code+=OuterCode(ops,i)?
+    }
+    code+=PgFrontCode(ops)?
+    code+=PgEndCode(ops)?
+    code+=PgAsyncGuards()
+    cases=child.dispatch.clone()
+    index=0
+    for proc in ops.len() {
+        if (ops[proc].kind!="AsyncFunction") continue
+        if (index>=64) fail "PG task function limit"
+        if (proc==task) {
+            if (index!=child.ordinal) fail "PG task ordinal drift"
+        } else {
+            node=handlerEntry(ops,up,proc,task,child.ordinal)?
+            target=-1
+            if (node>=0) target=task
+            code+=PgAsyncFactory(index,proc,node,target)?
+            cases+=handlerCase(index)
+        }
+        index+=1
+        if (code.byte_len()>2097152) fail "PG task source limit"
+    }
+    return ok(PgAsyncImage{task:task,prototypes:child.declaration.clone(),code:code,cases:cases})
+}

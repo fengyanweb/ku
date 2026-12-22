@@ -1,0 +1,13 @@
+// Label assertions at the call site. Propagate with ? in a null! test entry.
+fn Require(condition: bool, label: str): null! {
+    if (!condition) fail { domain: "kit.expect", code: "assertion", message: label }
+    return ok(null)
+}
+
+fn EqualInt(actual: int, expected: int, label: str): null! {
+    if (actual != expected) {
+        message = label + ": expected " + str(expected) + ", got " + str(actual)
+        fail { domain: "kit.expect", code: "not_equal", message: message }
+    }
+    return ok(null)
+}

@@ -1,0 +1,111 @@
+--- a/bootstrap/semantics/linked_null_c.ku
++++ b/bootstrap/semantics/linked_null_c.ku
+@@ -213,5 +213,8 @@
+         return ok(handled)
+     }
+-    if (last) {
++    // Returning on the protected path need not terminate a guarded
++    // arm's recovery path. The enclosing If still checks moved slots
++    // and whether its continuation supplies a return.
++    if (last && !guarded) {
+         RejectLayout("unsupported_linked_catch", "the handler must return or fail", DeclarationSpan(clauses.recovery))?
+     }
+--- a/bootstrap/semantics/linked_parameters_c.ku
++++ b/bootstrap/semantics/linked_parameters_c.ku
+@@ -254,7 +254,11 @@
+ fn LinkedStringArrayAssignmentPlace(place: LinkedNullExpression, owned: bool): LinkedNullExpression {
+     target = place
+-    if (owned && target.value.ty.declaration_kind == "BuiltinArray" && target.value.ty.name == "str") {
+-        // The field reader produced the address of this checked owner field.
+-        target.value.ty.declaration_kind = "OwnedStringArray"
++    if (owned && target.value.ty.declaration_kind == "BuiltinArray") {
++        // Only the checked owner of this place may replace its buffer.
++        // A projected array element reaches us as a pointer to its field.
++        kind = target.value.ty.name.clone()
++        if (kind == "str") target.value.ty.declaration_kind = "OwnedStringArray"
++        else if (kind == "int" || kind == "bool") target.value.ty.declaration_kind = "OwnedIntArray"
++        else return target
+         target.value.text = "(*" + target.value.text.clone() + ")"
+         target.value.borrowed = false
+--- a/bootstrap/semantics/linked_function_c.ku
++++ b/bootstrap/semantics/linked_function_c.ku
+@@ -24,5 +24,5 @@
+ import { LinkedFieldAppendArgument, ReadLinkedMemberPlace } from "./struct_string_calls.ku"
+ import { LowerLinkedArguments, LowerLinkedExpectedValue, LowerLinkedNullValue, LowerLinkedScopedCallbackCall } from "./linked_null_values_c.ku"
+-import { LinkedNullSlot, LinkedNullRegion, PreserveLinkedOwners, IsLinkedScopedCallback, LinkedNullBinding, LinkedIntArrayLayout, LinkedScalarArrayOwner, LinkedNullIntArrayOwner, LinkedNullOwnedArray, LinkedNullState, LinkedNullValue,
++import { LinkedNullSlot, LinkedNullRegion, PreserveLinkedOwners, IsLinkedScopedCallback, LinkedNullBinding, LinkedIntArrayLayout, LinkedScalarArrayOwner, LinkedNullOwnedArray, LinkedNullState, LinkedNullValue,
+          LinkedRecordFields, RestoreLinkedNullSlots } from "./link_plan_c.ku"
+
+@@ -122,6 +122,6 @@
+     }
+     drop = ""
+-    if ((owned && (string || ty.declaration_kind == "OwnedStringArray")) || (tracked &&
+-        (ty.declaration_kind == "Struct" || LinkedNullOwnedArray(ty) || LinkedNullIntArrayOwner(ty)))) {
++    if ((owned && (string || (!replacement.borrowed && LinkedScalarArrayOwner(ty)))) ||
++        (tracked && (ty.declaration_kind == "Struct" || LinkedNullOwnedArray(ty)))) {
+         drop = LinkedNullDropC(place.state.layouts, place.state.owning_layouts, ty, place.value.text)
+     }
+--- a/bootstrap/semantics/linked_null_values_c.ku
++++ b/bootstrap/semantics/linked_null_values_c.ku
+@@ -336,5 +336,6 @@
+             return LowerLinkedExpectedValue(project, state, LinkedBuiltin("", at), id, depth)
+         }
+-        return LowerLinkedIntArrayLiteral(project, state, node, id, "", "int")
++        // The first readonly expression determines the scalar element type.
++        return LowerLinkedIntArrayLiteral(project, state, node, id, "", "")
+     }
+     if (node.kind == "Binary" && node.text == "+" && node.edge_count == 2) {
+--- a/bootstrap/semantics/linked_null_read_c.ku
++++ b/bootstrap/semantics/linked_null_read_c.ku
+@@ -9,5 +9,5 @@
+ import { LinkedLocalReadBinding } from "./call_contracts.ku"
+ import { Node } from "../stage2/ast.ku"
+-import { IsLinkedNegation, ValidLinkedNegation } from "./type_names.ku"
++import { IsLinkedNegation, LinkedCopyResult, ValidLinkedNegation } from "./type_names.ku"
+ import { DeclarationSpan } from "./names.ku"
+ import { RejectLayout } from "./struct_layouts.ku"
+@@ -23,22 +23,28 @@
+ fn LowerLinkedIntArrayLiteral(&project: LinkedNullProject, state: LinkedNullState, &literal: Node, id: int,
+                                binding: str, name: str): LinkedNullExpression! {
++    // Both callers supply nonempty literals. Infer from the actual first
++    // expression exactly once. An explicit annotation is never overwritten.
++    next = state
++    slot = 0
+     element = LinkedBuiltin(name, DeclarationSpan(literal))
+-    ty = element.clone()
+-    ty.declaration_kind = "OwnedIntArray"
+-    output = AddLinkedNullSlot(project, state, binding, "t" + str(id), ty.clone(), false)?
+-    next = RequireLinkedArrayValidation(output.state, ty)
+-    next.append_slots = next.append_slots.push(output.value.slot)
+-    index = 0
+-    while (index < literal.edge_count) {
+-        child = LinkedNullChild(project, 1, literal, index)
+-        value = LowerLinkedNullRead(project, next, child, 0)?
+-        if (!SameLinkedType(element, value.value.ty)) {
++    n = literal.edge_count
++    for index in n {
++        value = LowerLinkedNullRead(project, next, LinkedNullChild(project, 1, literal, index), 0)?
++        if (element.name == "") element = value.value.ty.clone()
++        if (!LinkedCopyResult(element) || !SameLinkedType(element, value.value.ty))
+             RejectLayout("linked_int_array_literal", "expected readonly expressions of the declared array element type", value.value.ty.span.clone())?
+-        }
+         next = value.state
+-        next.code += EmitLinkedIntAppend(output.value.text, value.value.text)
+-        index = index + 1
+-    }
+-    next.slots[output.value.slot - 1].live = true
+-    return ok(LinkedNullExpression { state: next, value: output.value })
++        if (index == 0) {
++            ty = element.clone()
++            ty.declaration_kind = "OwnedIntArray"
++            output = AddLinkedNullSlot(project, next, binding.clone(), "t" + str(id), ty.clone(), false)?
++            next = RequireLinkedArrayValidation(output.state, ty)
++            slot = output.value.slot
++            next.append_slots = next.append_slots.push(slot)
++        }
++        next.code += EmitLinkedIntAppend(next.slots[slot - 1].value.text, value.value.text)
++    }
++    next.slots[slot - 1].live = true
++    result = next.slots[slot - 1].value.clone()
++    return ok(LinkedNullExpression { state: next, value: result })
+ }

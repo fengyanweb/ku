@@ -1,0 +1,358 @@
+// Pass the expression visitor explicitly to break the module cycle.
+// Lowering moves at each step. The visitor and Op arena stay borrowed.
+import { string } from "std"
+import { JsonAlias, JsonPayload, JsonProject, JsonAdd } from "./products_json.ku"
+import { Op, LiteralValue } from "./numeric.ku"
+import { TypeAt, Primitive, Lookup, Require, Fits, Members, SignatureResult } from "./products_types.ku"
+import { Lowering, Find, Fresh, Put, Leaf, Constant, Text, Take, Key, ViewAs, PrintValue, Combine } from "./products_values.ku"
+import { FormatValue } from "./products_format.ku"
+import { ProductMatch, UnitCase } from "./products_enum.ku"
+import { ProductAccess, ProductAssemble, ProductCallback, ProductProjectIndex } from "./products_bindings.ku"
+import { ProductCall, ProductMethod } from "./products_calls.ku"
+import { ProductStopText } from "./products_statements.ku"
+
+fn builtin(seed:Lowering,&ops:[Op],i:int,&name:str):Lowering! {
+    s=seed
+    args=ops[i].args.clone()
+    if (args.len()!=2) fail "expected one argument"
+    hint=""
+    if (name=="ok" && s.scope.result.ends_with("!")) hint=string.slice(s.scope.result.clone(),0,s.scope.result.len()-1)?
+    s=ProductExpr(s,ops,args[1],name=="ok",hint)?
+    id=s.last
+    if (name=="print" || name=="println") return PrintValue(s,id,i,name=="println")
+    if (name=="err") {
+        if (s.pool[id].ty!="str") fail "expected error text"
+        value=Fresh("never!")
+        value.form="err"
+        value.ids=[id]
+        return Put(s,value,i)
+    }
+    if (name=="ok") {
+        if (!s.scope.result.ends_with("!")) fail "ok outside result function"
+        v=s.pool[id].clone()
+        v.ty+="!"
+        return Put(s,v,i)
+    }
+    if (name=="str") {
+        if (s.pool[id].function>=0) fail "cannot format callback"
+        if (s.pool[id].expr!="" && !s.pool[id].ty.ends_with("!")) {
+            v=Fresh("str")
+            v.expr="ku_n_str("+s.pool[id].expr.clone()+")"
+            return Leaf(s,v,i)
+        }
+        v=Fresh("str")
+        v.form="display"
+        v.ids=[id]
+        return Put(s,v,i)
+    }
+    if (name=="len" && s.pool[id].ty=="str" && s.pool[id].fixed) {
+        length=str(s.pool[id].literal.len())
+        return Constant(s,"int","ku_n_i("+length.clone()+")",length,i)
+    }
+    if (name=="len" && s.pool[id].form=="array") {
+        count=s.pool[id].ids.len()
+        return Constant(s,"int","ku_n_i("+str(count)+")",str(count),i)
+    }
+    fail "unresolved builtin "+name.clone()
+}
+
+// A direct null test uses the declared type even in a narrowed arm.
+// An alias bound in that arm has its own (possibly non-null) type.
+fn declaredNullable(&s:Lowering,&ops:[Op],variable:int,other:int):bool {
+    if (ops[other].kind!="Null" || ops[variable].kind!="Variable") return false
+    slot=Find(s,ops[variable].text)
+    if (slot<0) return false
+    for option in Members(s.pool[s.cells[slot].initial].ty) {
+        if (option=="null") return true
+    }
+    return false
+}
+
+// Lower the right operand inside the selected edge. Only the boolean
+// join escapes. No bindings may point into that edge's C block afterwards.
+fn shortCircuit(seed:Lowering,&ops:[Op],i:int):Lowering! {
+    n=ops[i].clone()
+    if (seed.task || n.args.len()!=1 || n.body.len()!=1 || n.other.len()!=0) fail "unsupported conditional region"
+    s=ProductExpr(seed,ops,n.args[0],false,"bool")?
+    left=s.pool[s.last].clone()
+    if (left.ty!="bool" || left.expr=="") fail "expected a boolean left operand"
+    name="ku_join_"+str(s.pool.len())
+    neg=""
+    if (n.text=="||") neg="!"
+    s.code+="    KuNum "+name.clone()+"="+left.expr+"; if ("+neg+"ku_n_truth("+name.clone()+")) {\n"
+    result=Fresh("bool")
+    result.expr=name.clone()
+    s=Put(s,result,i)?
+    join=s.last
+    before=s.cells.clone()
+    s=ProductExpr(s,ops,n.body[0],false,"bool")?
+    right=s.pool[s.last].clone()
+    if (right.ty!="bool" || right.expr=="") fail "expected a boolean right operand"
+    for k in before.len() {
+        if (s.cells[k].value!=before[k].value || s.cells[k].readers!=before[k].readers) fail "conditional write requires a value join"
+    }
+    s.code+="        "+name.clone()+"="+right.expr+";\n    } (void)"+name+";\n"
+    s.last=join
+    return ok(s)
+}
+
+fn contextualCallback(seed:Lowering,&ops:[Op],i:int,hint:str):Lowering! {
+    s=ProductCallback(seed,ops,i,true)?
+    contextual=false
+    if (hint.starts_with("fn(")) {
+        inferred=SignatureResult(ops,i,"","")?
+        contextual=inferred==""
+    }
+    if (contextual) {
+        actual=s.pool[s.last].ty.clone()
+        prefix=string.slice(actual.clone(),0,actual.len()-4)?
+        if (!hint.starts_with(prefix)) fail "mismatched callback parameters"
+        s.pool[s.last].ty=hint
+    }
+    return ok(s)
+}
+
+fn ProductExpr(seed:Lowering,&ops:[Op],i:int,move:bool,hint:str):Lowering! {
+    s=seed
+    s.steps+=1
+    if (s.steps>8192 || s.stack.len()>48) fail "specialization budget exhausted"
+    n=ops[i].clone()
+    tag=n.kind.clone()
+    if (tag=="TemplateString") return FormatValue(s,ops,i)
+    if (tag=="String") return Text(s,n.text,i)
+    if (tag=="Int" || tag=="Bool" || tag=="Float" || tag=="Null") {
+        return lowerConstant(s,ops,i,n,tag)
+    }
+    if (tag=="Variable") {
+        place=Find(s,n.text)
+        if (place>=0) return Take(s,place,move)
+        f=Lookup(ops,n.text)
+        if (f<0 || ops[f].kind!="Function" || n.text=="main") fail "undefined value "+n.text
+        return ProductCallback(s,ops,f,false)
+    }
+    if (tag=="FunctionExpr") return contextualCallback(s,ops,i,hint)
+    if (tag=="Field") {
+        s=UnitCase(s,ops,i)?
+        if (s.last>=0) return ok(s)
+    }
+    if (tag=="Field" || tag=="Index") return ProductAccess(s,ops,i,move,ProductExpr)
+    if (tag=="StructLiteral" || tag=="Array" || tag=="ObjectLiteral") return ProductAssemble(s,ops,i,hint,ProductExpr)
+    if (tag=="Binary") {
+        if (n.text=="||" || n.text=="&&") return shortCircuit(s,ops,i)
+        if (n.args.len()!=2) fail "conditional evaluation needs general lowering"
+        s=ProductExpr(s,ops,n.args[0],false,"")?
+        l=s.last
+        s=ProductExpr(s,ops,n.args[1],false,"")?
+        r=s.last
+        if (n.text=="==" || n.text=="!=") checkComparable(s,ops,i,l,r)?
+        if (n.text=="+" && JsonAlias(ops)!="") {
+            s=Combine(s,l,r,n.text,i)?
+            if (s.pool[s.last].ty=="int") return JsonAdd(s,l,r)
+            return ok(s)
+        }
+        return Combine(s,l,r,n.text,i)
+    }
+    if (tag=="Unary" && n.text=="!") {
+        s=ProductExpr(s,ops,n.args[0],false,"bool")?
+        item=s.pool[s.last].clone()
+        if (item.ty!="bool" || item.expr=="") fail "expected a boolean operand"
+        inverted=Fresh("bool")
+        inverted.expr="ku_n_b(!ku_n_truth("+item.expr+"))"
+        if (item.fixed) {
+            inverted.fixed=true
+            inverted.literal=str(item.literal!="true")
+        }
+        return Leaf(s,inverted,i)
+    }
+    if (tag=="Unary" && n.text=="-") {
+        s=ProductExpr(s,ops,n.args[0],false,"")?
+        v=Fresh(s.pool[s.last].ty)
+        Require("int|float",v.ty)?
+        v.expr="ku_n_neg("+s.pool[s.last].expr.clone()+")"
+        // Keep ku_n_neg in the emitted code. Only carry along a known
+        // decimal spelling for a literal, never negate a runtime value here.
+        operand=ops[n.args[0]].kind.clone()
+        if ((operand=="Int" || operand=="Float") && s.pool[s.last].fixed && JsonAlias(ops)!="") {
+            token=s.pool[s.last].literal.clone()
+            if (token!="" && !token.starts_with("-")) {
+                v.fixed=true
+                v.literal="-"+token.clone()
+                if (operand=="Int" && token=="0") v.literal="0"
+            }
+        }
+        return Leaf(s,v,i)
+    }
+    if (tag=="Match") return ProductMatch(s,ops,i,hint,ProductExpr)
+    if (tag=="Await") {
+        if (!s.task || ops[s.stack[s.stack.len()-1]].kind!="AsyncFunction") fail "await requires async function"
+        inner=n.args[0]
+        if (ops[inner].kind!="Call") fail "expected immediate child invocation"
+        callee=ops[inner].args[0]
+        target=Lookup(ops,ops[callee].text)
+        if (target<0 || ops[callee].kind!="Variable" || ops[target].kind!="AsyncFunction" ||
+        Find(s,ops[callee].text)>=0) fail "expected named child task"
+        s=ProductCallback(s,ops,target,false)?
+        id=s.last
+        return ProductCall(s,ops,id,inner,move,ProductExpr)
+    }
+    if (tag=="OptionalField") {
+        s=ProductExpr(s,ops,n.args[0],false,"")?
+        return optionalMember(s,ops,i)
+    }
+    if (tag=="Call") {
+        callee=n.args[0]
+        name=ops[callee].text.clone()
+        if (ops[callee].kind=="Variable" && Find(s,name)<0 && Lookup(ops,name)<0) return builtin(s,ops,i,name)
+        if (ops[callee].kind=="Field") return ProductMethod(s,ops,i,move,ProductExpr)
+        s=ProductExpr(s,ops,callee,false,"")?
+        id=s.last
+        return ProductCall(s,ops,id,i,move,ProductExpr)
+    }
+    if (tag=="TryUnwrap") {
+        if (!s.scope.result.ends_with("!")) fail "propagation outside result function"
+        inner=n.args[0]
+        return lowerUnwrap(s,ops,i,inner)
+    }
+    fail "unsupported expression in specialization: "+tag
+}
+
+fn optionalMember(seed:Lowering,&ops:[Op],i:int):Lowering! {
+    s=seed
+    n=ops[i].clone()
+    owner=s.pool[s.last].clone()
+    // Resolve the field against the declared non-null member, never
+    // against the current payload alone. Narrow only this local copy.
+    if (owner.ty=="null") return ok(s)
+    nullable=false
+    decl=-1
+    for ty in Members(owner.ty) {
+        if (ty=="null") nullable=true
+        else {
+            if (decl>=0) fail "ambiguous optional field"
+            decl=Lookup(ops,ty)
+            if (decl<0 || ops[decl].kind!="Struct") fail "invalid optional record"
+        }
+    }
+    if (decl<0) fail "invalid optional record"
+    result=""
+    for k in ops[decl].args.clone() {
+        if (ops[k].text==n.text) result=TypeAt(ops,ops[k].args[0],"","")?
+    }
+    if (result=="") return Constant(s,"null","ku_n_null()","null",i)
+    if (owner.form=="null") {
+        s=Constant(s,"null","ku_n_null()","null",i)?
+    } else {
+        owner.ty=ops[decl].text.clone()
+        member=Key(owner,n.text)?
+        s.last=owner.ids[member]
+    }
+    if (nullable && !Fits(result,"null")) result+="|null"
+    return ViewAs(s,result,i)
+}
+
+fn lowerUnwrap(initial:Lowering,&ops:[Op],i:int,inner:int):Lowering! {
+    s=initial
+    if (ops[inner].kind=="Index") {
+        // A fallible lookup obtains an owned value. Check the source
+        // place before projection erases its binding. A call (including
+        // explicit clone) produces a new root, unlike a field or index.
+        place=ops[inner].args[0]
+        for unwrap in ops.len() {
+            if (ops[place].kind!="TryUnwrap") break
+            if (unwrap+1==ops.len()) fail "cyclic result projection"
+            place=ops[place].args[0]
+        }
+        for edge in ops.len() {
+            if (ops[place].kind!="Field" && ops[place].kind!="OptionalField" &&
+                ops[place].kind!="Index") break
+            if (edge+1==ops.len()) fail "cyclic lookup projection"
+            place=ops[place].args[0]
+        }
+        if (ops[place].kind=="Variable") {
+            slot=Find(s,ops[place].text)
+            if (slot>=0 && s.cells[slot].view) fail "borrowed operation is not supported: fallible object lookup; clone the object first"
+        }
+        s=ProductExpr(s,ops,ops[inner].args[0],false,"")?
+        owner=s.last
+        if (s.pool[owner].ty=="KuValue" && s.pool[owner].form=="json") {
+            s=ProductExpr(s,ops,ops[inner].args[1],false,"")?
+            key=s.last
+            if (!s.pool[key].fixed || (s.pool[key].ty!="str" && s.pool[key].ty!="int")) fail "invalid JSON key"
+            try {
+                root=s.pool[owner].literal.clone()
+                path=s.pool[owner].ids.clone()
+                path=path.push(key)
+                child=JsonProject(s,owner,key,false)?
+                return JsonPayload(s,child,i,false,root,path)
+            } catch (problem) {
+                if (s.task || s.stack.len()!=1 || s.scope.result!="null!") fail "lookup needs runtime cleanup"
+                s=Text(s,problem.message,i)?
+                at=s.last
+                s=ProductStopText(s,at)?
+                return Constant(s,"KuValue","ku_n_null()","null",i)
+            }
+        }
+        if (s.pool[owner].form!="object" && !(s.pool[owner].form=="array" && s.pool[owner].ty=="KuValue")) {
+            fail "expected a checked object or dynamic array read"
+        }
+        s=ProductExpr(s,ops,ops[inner].args[1],false,"")?
+        index=ProductProjectIndex(s,owner,s.last)?
+        child=s.pool[s.pool[owner].ids[index]].clone()
+        child.ty="KuValue"
+        return Put(s,child,i)
+    }
+    s=ProductExpr(s,ops,inner,true,"")?
+    v=s.pool[s.last].clone()
+    if (v.form=="checked-error") {
+        // Only the top level may discharge an unhandled error directly.
+        // The message is a static byte span. Never quote the key as C.
+        if (s.task || s.stack.len()!=1 || s.scope.result!="null!") fail "propagating error needs runtime cleanup"
+        text=s.pool[v.ids[0]].expr.clone()
+        s.code+="    (void)fwrite("+text.clone()+".as.s.data,1,"+text+".as.s.len,stderr);ku_n_fail(\"\");\n"
+        resultType=v.ty.clone()
+        v=Fresh(resultType)
+        v.form="null"
+        v.expr="ku_n_null()"
+        // This block is unreachable after ku_n_fail. Its expression
+        // must still satisfy the static type of the continuation.
+        if (v.ty=="KuValue!") v.fixed=true
+        if (v.ty=="int!") {
+            v.form="int"
+            v.expr="ku_n_i(0)"
+        }
+        if (v.ty=="str!") {
+            v.form="str"
+            v.expr="ku_n_s(NULL,0)"
+        }
+    }
+    if (v.form=="err" || v.form=="fail") fail "propagating error needs runtime cleanup"
+    if (!v.ty.ends_with("!")) fail "expected a result"
+    v.ty=string.slice(v.ty.clone(),0,v.ty.len()-1)?
+    return Put(s,v,i)
+}
+
+fn lowerConstant(s:Lowering,&ops:[Op],i:int,n:Op,tag:str):Lowering! {
+    v=LiteralValue(n)?
+    text=n.text
+    if (tag=="Int") text=str(n.value)
+    // The source lexer admits redundant leading zeroes. Keep the
+    // emitted C literal. Normalize only the closed JSON spelling.
+    if (tag=="Float" && text.starts_with("0") && JsonAlias(ops)!="") {
+        while (text.starts_with("0") && !text.starts_with("0.")) {
+            text=string.slice(text.clone(),1,text.len())?
+        }
+    }
+    return Constant(s,v.ty,v.output,text,i)
+}
+
+fn checkComparable(&s:Lowering,&ops:[Op],i:int,l:int,r:int):null! {
+    left=s.pool[l].ty.clone()
+    right=s.pool[r].ty.clone()
+    if (left==right) return ok(null)
+    args=ops[i].args.clone()
+    if (declaredNullable(s,ops,args[0],args[1]) || declaredNullable(s,ops,args[1],args[0])) return ok(null)
+    if (Primitive(left) && Primitive(right)) fail "incompatible scalar comparison"
+    if ((s.pool[l].form=="enum" || s.pool[r].form=="enum") &&
+    !Fits(left,right) && !Fits(right,left)) fail "incompatible enum comparison"
+    return ok(null)
+}

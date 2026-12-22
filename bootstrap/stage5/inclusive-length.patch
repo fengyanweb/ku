@@ -1,0 +1,93 @@
+--- a/bootstrap/semantics/linked_char_iter_c.ku
++++ b/bootstrap/semantics/linked_char_iter_c.ku
+@@ -334,7 +334,6 @@
+     previous = LinkedNullChild(project, 1, region, index - 1)
+     initial = LinkedNullNode(project, 1, previous)
+-    guard_id = LinkedNullChild(project, 1, loop, 0)
+     guard = LinkedIncreasingGuard(project, loop)
+-    if (guard.kind != "Binary" || guard.text != "<" || guard.edge_count != 2) { return ok(initial) }
++    if (guard.kind != "Binary" || (guard.text != "<" && guard.text != "<=") || guard.edge_count != 2) { return ok(initial) }
+     bound = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, 1))
+     if (LinkedLiveIntBinding(state, bound) == 0 && bound.kind != "Call") { return ok(initial) }
+@@ -352,5 +351,5 @@
+         candidate = LinkedNullNode(project, 1, id)
+         if (candidate.kind == "Assign" && candidate.edge_count == 1 && candidate.text == cursor.text) {
+-            CheckLinkedStartRange(project, id + 1, guard_id, cursor.text, bound.kind == "Call")?
++            CheckLinkedStartRange(project, id + 1, LinkedNullChild(project, 1, loop, 0), cursor.text, bound.kind == "Call")?
+             return ok(candidate)
+         }
+--- a/bootstrap/semantics/linked_owner_assignment_c.ku
++++ b/bootstrap/semantics/linked_owner_assignment_c.ku
+@@ -391,6 +391,8 @@
+     guard = LinkedIncreasingGuard(project, loop)
+     bounded = false
+-    if (guard.kind == "Binary" && guard.edge_count == 2 && guard.text == "<") {
+-        bounded = LinkedCountBound(project, state, LinkedNullChild(project, 1, guard, 1))?
++    bound_id = 0
++    if (guard.kind == "Binary" && guard.edge_count == 2 && (guard.text == "<" || guard.text == "<=")) {
++        bound_id = LinkedNullChild(project, 1, guard, 1)
++        bounded = LinkedCountBound(project, state, bound_id)?
+     }
+     if (!bounded) {
+@@ -404,9 +406,9 @@
+         RejectLayout("unsupported_linked_loop", "counted while requires one distinct int cursor", DeclarationSpan(loop))?
+     }
+-    bound = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, 1))
++    bound = LinkedNullNode(project, 1, bound_id)
+     named_bound = LinkedLiveIntBinding(state, bound) > 0
+     valid_start = ValidLinkedCountedStart(project, state, LinkedNullChild(project, 1, initial, 0), slot, named_bound)
+-    growth = RangeStride(project.supplied[0].named.parsed.arena, loop, left, bound, initial, step,
+-                         positive, named_bound, valid_start, state.local_appends.len() == 0 && state.local_callbacks.len() == 0)?
+-    return ok(LinkedCursor { index: slot, positive: growth })
+-}
++    return ok(LinkedCursor { index: slot, positive: RangeStride(project.supplied[0].named.parsed.arena,
++        loop, left, bound, initial, step, positive, named_bound, valid_start,
++        state.local_appends.len() + state.local_callbacks.len() == 0)? })
++}
+--- a/bootstrap/semantics/scalar_int_c.ku
++++ b/bootstrap/semantics/scalar_int_c.ku
+@@ -387,4 +387,44 @@
+ fn RangeStride(&arena: Arena, &loop: Node, &left: Node, &bound: Node, &initial: Node,
+                &step: Node, &positive: str, named: bool, valid: bool, direct: bool): str! {
++    // A terminal delimiter needs one iteration at exactly array.len().
++    // Preserve the original comparison and checked final increment. Do not
++    // form length + 1 or infer a positive numeric bound from this scan.
++    guard = RangeChild(arena, loop, 0)
++    inclusive = guard.text == "<="
++    if (guard.kind == "Binary" && guard.text == "&&" && guard.edge_count == 2) {
++        increasing = RangeChild(arena, guard, 0)
++        inclusive = increasing.text == "<="
++    }
++    if (inclusive) {
++        if (!direct || bound.kind != "Call" || bound.edge_count != 1) {
++            RejectLayout("unsupported_linked_loop", "inclusive scan requires a direct array length", DeclarationSpan(bound))?
++        }
++        method = RangeChild(arena, bound, 0)
++        if (method.kind != "Field" || method.text != "len" || method.edge_count != 1) {
++            RejectLayout("unsupported_linked_loop", "inclusive scan requires an array length", DeclarationSpan(bound))?
++        }
++        source = RangeChild(arena, method, 0)
++        if (source.kind != "Variable" || source.edge_count != 0) {
++            RejectLayout("unsupported_linked_loop", "inclusive scan requires a named array", DeclarationSpan(source))?
++        }
++        // Keep the length fixed for every array, including owned [str].
++        // The ordinary counted-loop checks still validate cursor writes.
++        begin = arena.edges[loop.first_edge]
++        count = arena.edges[loop.first_edge + loop.edge_count - 1] - 1 - begin
++        index = 0
++        while (index < count) {
++            item = arena.nodes[begin + index].clone()
++            writes = item.text == source.text &&
++                (item.kind == "Assign" || item.kind == "VarDecl" || item.kind == "ObjectDestructureLocal")
++            if (item.kind == "CompoundAssign") {
++                place = RangeChild(arena, item, 0)
++                writes = rangeVariable(place, source.text)
++            }
++            if (writes) {
++                RejectLayout("linked_loop_bound_write", "an inclusive scan cannot rebind its array length source", DeclarationSpan(item))?
++            }
++            index = index + 1
++        }
++    }
+     rhs = RangeChild(arena, step, 0)
+     if (direct && named && rhs.kind == "Binary" && rhs.edge_count == 2 && rhs.text == "*") {

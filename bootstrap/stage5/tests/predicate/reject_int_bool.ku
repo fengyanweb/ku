@@ -1,0 +1,8 @@
+fn Number(n: int): int! {
+    return ok(n)
+}
+
+fn main(): null! {
+    if (Number(1)? == true) { fail "mixed" }
+    return ok(null)
+}

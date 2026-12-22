@@ -1,0 +1,38 @@
+import { Lowering } from "./products_values.ku"
+
+struct SuspendTraceRow {
+    node:int
+    continuation:int
+    entering:bool
+}
+
+// One state per transition. The precondition is that every child's only
+// consumer is the directly enclosing await. No detached execution or I/O.
+fn YieldClosed(s:Lowering,site:int,enter:bool):Lowering! {
+    if (!s.task || s.resumes>=8192) fail "invalid closed Task transition"
+    s.resumes+=1
+    label=str(s.resumes)
+    s.code+="    return ku_closed_yield(f,"+label.clone()+","+str(enter)+");\n    case "+label+":;\n"
+    if (s.trace!="[") s.trace+=","
+    s.trace+=json.encode(SuspendTraceRow{node:site+1, continuation:s.resumes, entering:enter})?
+    return ok(s)
+}
+
+fn ClosedProgram(&s:Lowering):str {
+    return "#define KU_CLOSED_SLOTS "+str(s.pool.len())+"\n#include \"closed_tasks.h\"\n"
+    +"static KuClosedStatus ku_closed_poll(KuClosedFrame *f, bool cancelled, bool expired) {\n"
+    +"    if (f->status != KU_CLOSED_PENDING) return f->status;\n"
+    +"    if (cancelled) return ku_closed_release(f, KU_CLOSED_CANCELLED);\n"
+    +"    if (expired) return ku_closed_release(f, KU_CLOSED_EXPIRED);\n"
+    +"    if (!f->fuel) return ku_closed_release(f, KU_CLOSED_EXHAUSTED);\n"
+    +"    --f->fuel;\n    switch(f->pc) {\n    case 0:;\n"
+    +s.code.clone()
+    +"    if(f->depth) return ku_closed_release(f,KU_CLOSED_EXHAUSTED);\n"
+    +"    return f->status = KU_CLOSED_READY;\n"
+    +"    default: return ku_closed_release(f,KU_CLOSED_EXHAUSTED);\n    }\n}\n"
+    +"static uint8_t ku_product_module(void) {\n"
+    +"    KuClosedFrame frame = {.fuel="+str(s.resumes+1)+"};\n"
+    +"    while(ku_closed_poll(&frame,false,false)==KU_CLOSED_PENDING) {}\n"
+    +"    if(!ku_closed_take(&frame)) ku_n_fail(\"task stopped before completion\");\n"
+    +"    return 0;\n}\n"
+}

@@ -8,6 +8,21 @@ pub(super) fn nullable_type(inner: IrType) -> IrType {
 }
 
 pub(super) fn coerce(value: IrExpr, expected: Option<&IrType>) -> IrExpr {
+    if let Some(sum) = expected {
+        if union::repack(&value.ty, sum) {
+            return intrinsic_expr("__ku_widen_sum", vec![value], sum.clone());
+        }
+        if let Some(tag) = union::tag(sum, &value.ty) {
+            return union::inject(sum, tag, value);
+        }
+    }
+    if union::needs_tag(&value.ty, expected) {
+        return intrinsic_expr(
+            "__ku_union_inject",
+            vec![value],
+            expected.expect("proven union target").clone(),
+        );
+    }
     match (expected, &value.ty) {
         (Some(IrType::Nullable(inner)), IrType::Null) => intrinsic_expr(
             "__ku_nullable_null",

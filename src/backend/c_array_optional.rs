@@ -30,15 +30,31 @@ fn equality_payload(inner: &IrType) -> KuResult<String> {
         IrType::Named(name) if name == "__ku_value" => {
             "ku_value_equal(left.value, right.value)".into()
         }
-        _ => {
-            return Err(unsupported(format!(
-                "native C equality does not support nullable {inner}"
-            )))
-        }
+        _ => super::equality::compare(inner, "left.value", "right.value")?,
     })
 }
 
-fn equality_types(expr: &IrExpr, types: &mut Vec<IrType>) {
+// The single-layout nullable helper can wrap T as present, but it cannot
+// wrap a different array layout. Keep both native types for those pairs.
+fn common_nullable<'a>(left: &'a IrType, right: &'a IrType) -> Option<&'a IrType> {
+    match (left, right) {
+        (IrType::Nullable(inner), _)
+            if left == right || inner.as_ref() == right || right == &IrType::Null =>
+        {
+            Some(inner)
+        }
+        (_, IrType::Nullable(inner)) if inner.as_ref() == left || left == &IrType::Null => {
+            Some(inner)
+        }
+        _ => None,
+    }
+}
+
+fn equality_types(
+    expr: &IrExpr,
+    types: &mut Vec<IrType>,
+    aggregates: &mut Vec<super::equality::Comparison>,
+) {
     if let IrExprKind::Binary {
         left,
         op: BinaryOp::Equal | BinaryOp::NotEqual,
@@ -46,19 +62,18 @@ fn equality_types(expr: &IrExpr, types: &mut Vec<IrType>) {
     } = &expr.kind
     {
         if left.ty != IrType::Null && right.ty != IrType::Null {
-            if let IrType::Nullable(inner) = &left.ty {
+            if let Some(inner) = common_nullable(&left.ty, &right.ty) {
+                super::equality::record(inner, inner, aggregates);
                 if !types.contains(inner) {
-                    types.push((**inner).clone());
+                    types.push(inner.clone());
                 }
-            } else if let IrType::Nullable(inner) = &right.ty {
-                if !types.contains(inner) {
-                    types.push((**inner).clone());
-                }
+            } else {
+                super::equality::record(&left.ty, &right.ty, aggregates);
             }
         }
     }
     for child in expr_children(expr) {
-        equality_types(child, types);
+        equality_types(child, types, aggregates);
     }
 }
 
@@ -70,9 +85,8 @@ pub(super) fn equality_expr(
     if !matches!(op, BinaryOp::Equal | BinaryOp::NotEqual) {
         return Ok(None);
     }
-    let inner = match (&left.ty, &right.ty) {
-        (IrType::Nullable(inner), _) | (_, IrType::Nullable(inner)) => inner,
-        _ => return Ok(None),
+    let Some(inner) = common_nullable(&left.ty, &right.ty) else {
+        return Ok(None);
     };
     let suffix = c_type_suffix(inner)?;
     let nullable = nullable_type(inner)?;
@@ -542,17 +556,23 @@ pub(super) fn emit_helpers(
     let nullables = nullable_elements(program);
     let mut ops = Vec::new();
     let mut equalities = Vec::new();
+    let mut aggregates = Vec::new();
     for function in &program.functions {
         for block in &function.blocks {
             for inst in &block.instructions {
                 super::walk_inst_exprs(inst, &mut |expr| collect_ops(expr, &mut ops));
-                super::walk_inst_exprs(inst, &mut |expr| equality_types(expr, &mut equalities));
+                super::walk_inst_exprs(inst, &mut |expr| {
+                    equality_types(expr, &mut equalities, &mut aggregates)
+                });
             }
             walk_terminator_exprs(&block.terminator, &mut |expr| collect_ops(expr, &mut ops));
             walk_terminator_exprs(&block.terminator, &mut |expr| {
-                equality_types(expr, &mut equalities)
+                equality_types(expr, &mut equalities, &mut aggregates)
             });
         }
+    }
+    if synchronous_calls && !aggregates.is_empty() {
+        super::equality::emit(out, program, aggregates)?;
     }
     if ops.is_empty() && nullables.is_empty() {
         return Ok(());

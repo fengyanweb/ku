@@ -1,0 +1,246 @@
+--- a/bootstrap/semantics/scalar_int_calls.ku
++++ b/bootstrap/semantics/scalar_int_calls.ku
+@@ -376,4 +376,12 @@
+     if (boundBinary(guard, ">")) { return indirect == 0 && decrementsFirst(arena, loop, guard) }
+     if (boundBinary(guard, "&&")) { return true }
++    // A sentinel-controlled loop refreshes its owner on each back edge.
++    // The loop lowering checks liveness, string types and exit ownership.
++    if (boundBinary(guard, "!=") || boundBinary(guard, "==")) {
++        step = boundChild(arena.nodes, arena.edges, loop, loop.edge_count - 1)
++        watched = boundChild(arena.nodes, arena.edges, guard, 0)
++        sentinel = boundChild(arena.nodes, arena.edges, guard, 1)
++        return step.kind == "Assign" && boundVariable(watched, step.text) && sentinel.kind == "String"
++    }
+     // Mutable captures can write the induction variables indirectly.
+     if (indirect != 0 || !boundBinary(guard, "||")) { return false }
+--- a/bootstrap/semantics/scalar_int_emit.ku
++++ b/bootstrap/semantics/scalar_int_emit.ku
+@@ -63,39 +63,26 @@
+     text = "#include <stdint.h>\n\n"
+     if (add || sub || mul || div || rem) {
+-        text += "#include <stdio.h>\n#include <stdlib.h>\n\n"
+-        text += "static void ku_scalar_overflow(void) {\n    fputs(\"integer overflow\\n\", stderr);\n    exit(EXIT_FAILURE);\n}\n\n"
++        text += "#include <stdio.h>\n#include <stdlib.h>\n\nstatic void ku_scalar_overflow(void) {\n    fputs(\"integer overflow\\n\", stderr);\n    exit(EXIT_FAILURE);\n}\n\n"
+     }
+     if (add) {
+-        text += "static int64_t ku_scalar_add(int64_t a, int64_t b) {\n"
+-        text += "    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) ku_scalar_overflow();\n"
+-        text += "    return a + b;\n}\n\n"
++        text += "static int64_t ku_scalar_add(int64_t a, int64_t b) {\n    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) ku_scalar_overflow();\n    return a + b;\n}\n\n"
+     }
+     if (sub) {
+-        text += "static int64_t ku_scalar_sub(int64_t a, int64_t b) {\n"
+-        text += "    if ((b > 0 && a < INT64_MIN + b) || (b < 0 && a > INT64_MAX + b)) ku_scalar_overflow();\n"
+-        text += "    return a - b;\n}\n\n"
++        text += "static int64_t ku_scalar_sub(int64_t a, int64_t b) {\n    if ((b > 0 && a < INT64_MIN + b) || (b < 0 && a > INT64_MAX + b)) ku_scalar_overflow();\n    return a - b;\n}\n\n"
+     }
+     if (mul) {
+-        text += "static int64_t ku_scalar_mul(int64_t a, int64_t b) {\n"
+-        text += "    if (a > 0) {\n"
+-        text += "        if ((b > 0 && a > INT64_MAX / b) || (b < 0 && b < INT64_MIN / a)) ku_scalar_overflow();\n"
+-        text += "    } else if (a < 0) {\n"
+-        text += "        if ((b > 0 && a < INT64_MIN / b) || (b < 0 && a < INT64_MAX / b)) ku_scalar_overflow();\n"
+-        text += "    }\n    return a * b;\n}\n\n"
++        text += "static int64_t ku_scalar_mul(int64_t a, int64_t b) {\n    if (a > 0) {\n        if ((b > 0 && a > INT64_MAX / b) || (b < 0 && b < INT64_MIN / a)) ku_scalar_overflow();\n    } else if (a < 0) {\n"
++        text += "        if ((b > 0 && a < INT64_MIN / b) || (b < 0 && a < INT64_MAX / b)) ku_scalar_overflow();\n    }\n    return a * b;\n}\n\n"
+     }
+     if (div || rem) {
+         // C leaves both operations undefined for MIN and -1. Ku reports
+         // overflow for both, even though the mathematical remainder is zero.
+-        text += "static void ku_scalar_check_divisor(int64_t a, int64_t b) {\n"
+-        text += "    if (b == 0) {\n        fputs(\"division by zero\\n\", stderr);\n        exit(EXIT_FAILURE);\n    }\n"
+-        text += "    if (a == INT64_MIN && b == -1) ku_scalar_overflow();\n}\n\n"
++        text += "static void ku_scalar_check_divisor(int64_t a, int64_t b) {\n    if (b == 0) {\n        fputs(\"division by zero\\n\", stderr);\n        exit(EXIT_FAILURE);\n    }\n    if (a == INT64_MIN && b == -1) ku_scalar_overflow();\n}\n\n"
+     }
+     if (div) {
+-        text += "static int64_t ku_scalar_div(int64_t a, int64_t b) {\n"
+-        text += "    ku_scalar_check_divisor(a, b);\n    return a / b;\n}\n\n"
++        text += "static int64_t ku_scalar_div(int64_t a, int64_t b) {\n    ku_scalar_check_divisor(a, b);\n    return a / b;\n}\n\n"
+     }
+     if (rem) {
+-        text += "static int64_t ku_scalar_rem(int64_t a, int64_t b) {\n"
+-        text += "    ku_scalar_check_divisor(a, b);\n    return a % b;\n}\n\n"
++        text += "static int64_t ku_scalar_rem(int64_t a, int64_t b) {\n    ku_scalar_check_divisor(a, b);\n    return a % b;\n}\n\n"
+     }
+     return text
+@@ -110,26 +97,18 @@
+     if (null_result) {
+         // Use the normal Stage0 tags as well as its layout for a shared C ABI.
+-        text += "\ntypedef struct KuString { uint8_t* ptr; size_t len; size_t capacity; uint8_t storage; } KuString;\n"
+-        text += "typedef KuString KuBootstrapString;\ntypedef KuString KuScalarString;\n\n"
+-        text += "typedef struct KuError { KuString domain; KuString code; KuString message; } KuError;\n"
+-        text += "typedef struct KuResult_null { bool ok; uint8_t value; KuError error; } KuResult_null;\n\n"
++        text += "\ntypedef struct KuString { uint8_t* ptr; size_t len; size_t capacity; uint8_t storage; } KuString;\ntypedef KuString KuBootstrapString;\ntypedef KuString KuScalarString;\n\n"
++        text += "typedef struct KuError { KuString domain; KuString code; KuString message; } KuError;\ntypedef struct KuResult_null { bool ok; uint8_t value; KuError error; } KuResult_null;\n\n"
+     } else if (carrier) {
+-        text += "\n/* KuString layout. Static results are immutable and never freed by the caller. */\n"
+-        text += "typedef struct { uint8_t* ptr; size_t len; size_t capacity; uint8_t storage; } KuBootstrapString;\n"
+-        text += "typedef KuBootstrapString KuScalarString;\n\n"
++        text += "\n/* KuString layout. Static results are immutable and never freed by the caller. */\ntypedef struct { uint8_t* ptr; size_t len; size_t capacity; uint8_t storage; } KuBootstrapString;\ntypedef KuBootstrapString KuScalarString;\n\n"
+     }
+     if (comparison) {
+-        text += "static int ku_scalar_string_equal(const uint8_t* a, size_t n, const uint8_t* b, size_t m) {\n"
+-        text += "    return n == m && (n == 0 || memcmp(a, b, n) == 0);\n}\n\n"
++        text += "static int ku_scalar_string_equal(const uint8_t* a, size_t n, const uint8_t* b, size_t m) {\n    return n == m && (n == 0 || memcmp(a, b, n) == 0);\n}\n\n"
+     }
+     if (contains) {
+-        text += "static bool ku_scalar_string_contains(const uint8_t* hay, size_t n, const uint8_t* needle, size_t m) {\n"
+-        text += "    if (m == 0) return true;\n    if (m > n) return false;\n"
+-        text += "    size_t last = n - m;\n    for (size_t i = 0; i <= last; ++i) {\n"
++        text += "static bool ku_scalar_string_contains(const uint8_t* hay, size_t n, const uint8_t* needle, size_t m) {\n    if (m == 0) return true;\n    if (m > n) return false;\n    size_t last = n - m;\n    for (size_t i = 0; i <= last; ++i) {\n"
+         text += "        if (memcmp(hay + i, needle, m) == 0) return true;\n    }\n    return false;\n}\n\n"
+     }
+     if (owned) {
+-        text += "static void ku_scalar_string_drop(KuScalarString value) {\n"
+-        text += "    if (value.storage == 1 && value.ptr) free(value.ptr);\n}\n\n"
++        text += "static void ku_scalar_string_drop(KuScalarString value) {\n    if (value.storage == 1 && value.ptr) free(value.ptr);\n}\n\n"
+     }
+     if (join) { text += ScalarStringJoinHelpers(format) }
+@@ -158,24 +137,10 @@
+     text = "typedef struct { const uint8_t* ptr; size_t len; } KuScalarStringPart;\n\n"
+     if (format) {
+-        text += "static KuScalarStringPart ku_scalar_string_int(int64_t value, uint8_t digits[20]) {\n"
+-        text += "    uint64_t magnitude = (uint64_t)value;\n"
+-        text += "    if (value < 0) magnitude = UINT64_C(0) - magnitude;\n"
+-        text += "    size_t first = 20;\n"
+-        text += "    do { digits[--first] = (uint8_t)('0' + magnitude % 10); magnitude /= 10; } while (magnitude != 0);\n"
+-        text += "    if (value < 0) digits[--first] = '-';\n"
+-        text += "    return (KuScalarStringPart){ digits + first, 20 - first };\n}\n\n"
+-    }
+-    text += "static const char* ku_scalar_string_join(const KuScalarStringPart* parts, size_t count, KuBootstrapString* result) {\n"
+-    text += "    size_t len = 0;\n"
+-    text += "    for (size_t i = 0; i < count; ++i) {\n"
+-    text += "        if (parts[i].len > SIZE_MAX - len) return \"string allocation is too large\\n\";\n"
+-    text += "        len += parts[i].len;\n    }\n"
+-    text += "    uint8_t* data = malloc(len ? len : 1);\n"
+-    text += "    if (!data) return \"out of memory\\n\";\n"
+-    text += "    size_t at = 0;\n"
+-    text += "    for (size_t i = 0; i < count; ++i) {\n"
+-    text += "        if (parts[i].len != 0) memcpy(data + at, parts[i].ptr, parts[i].len);\n"
+-    text += "        at += parts[i].len;\n    }\n"
+-    text += "    *result = (KuBootstrapString){ data, len, len, 1u };\n"
++        text += "static KuScalarStringPart ku_scalar_string_int(int64_t value, uint8_t digits[20]) {\n    uint64_t magnitude = (uint64_t)value;\n    if (value < 0) magnitude = UINT64_C(0) - magnitude;\n    size_t first = 20;\n"
++        text += "    do { digits[--first] = (uint8_t)('0' + magnitude % 10); magnitude /= 10; } while (magnitude != 0);\n    if (value < 0) digits[--first] = '-';\n    return (KuScalarStringPart){ digits + first, 20 - first };\n}\n\n"
++    }
++    text += "static const char* ku_scalar_string_join(const KuScalarStringPart* parts, size_t count, KuBootstrapString* result) {\n    size_t len = 0;\n    for (size_t i = 0; i < count; ++i) {\n"
++    text += "        if (parts[i].len > SIZE_MAX - len) return \"string allocation is too large\\n\";\n        len += parts[i].len;\n    }\n    uint8_t* data = malloc(len ? len : 1);\n    if (!data) return \"out of memory\\n\";\n    size_t at = 0;\n"
++    text += "    for (size_t i = 0; i < count; ++i) {\n        if (parts[i].len != 0) memcpy(data + at, parts[i].ptr, parts[i].len);\n        at += parts[i].len;\n    }\n    *result = (KuBootstrapString){ data, len, len, 1u };\n"
+     return text + "    return NULL;\n}\n\n"
+ }
+@@ -189,8 +154,5 @@
+ fn ScalarCheckedMultiplyC(): str {
+     return "static bool ku_guard_try_mul(int64_t a, int64_t b, int64_t *out) {\n"
+-        + "    if (a > 0) {\n"
+-        + "        if ((b > 0 && a > INT64_MAX / b) || (b < 0 && b < INT64_MIN / a)) return false;\n"
+-        + "    } else if (a < 0) {\n"
+-        + "        if ((b > 0 && a < INT64_MIN / b) || (b < 0 && a < INT64_MAX / b)) return false;\n"
++        + "    if (a > 0) {\n        if ((b > 0 && a > INT64_MAX / b) || (b < 0 && b < INT64_MIN / a)) return false;\n    } else if (a < 0) {\n        if ((b > 0 && a < INT64_MIN / b) || (b < 0 && a < INT64_MAX / b)) return false;\n"
+         + "    }\n    *out = a * b;\n    return true;\n}\n\n"
+ }
+@@ -198,10 +160,6 @@
+ fn ScalarStringPrefixSuffixC(): str {
+     return "#include <string.h>\n\n"
+-        + "static bool ku_scalar_string_matches(KuProjectionString value, KuProjectionString pattern, bool suffix) {\n"
+-        + "    if (pattern.len > value.len) return false;\n"
+-        + "    if (!pattern.len) return true;\n"
+-        + "    size_t offset = suffix ? value.len - pattern.len : 0;\n"
+-        + "    return memcmp(value.ptr + offset, pattern.ptr, pattern.len) == 0;\n"
+-        + "}\n\n"
++        + "static bool ku_scalar_string_matches(KuProjectionString value, KuProjectionString pattern, bool suffix) {\n    if (pattern.len > value.len) return false;\n    if (!pattern.len) return true;\n"
++        + "    size_t offset = suffix ? value.len - pattern.len : 0;\n    return memcmp(value.ptr + offset, pattern.ptr, pattern.len) == 0;\n}\n\n"
+ }
+
+@@ -449,14 +407,7 @@
+ fn EmitOwnedStringArrayClone(&prefix: str, &clone_string: str): str {
+     return "static bool " + prefix.clone() + "_clone_strings(const KuGuardStringArray *source, KuGuardStringArray *out, bool *invalid) {\n"
+-        + "    size_t capacity = source->capacity ? source->capacity : source->len;\n"
+-        + "    if (source->len > capacity || capacity > SIZE_MAX / sizeof(*source->data) || (capacity && !source->data)) { *invalid = true; return false; }\n"
+-        + "    if (!source->len) return true;\n"
+-        + "    out->data = malloc(source->len * sizeof(*out->data));\n"
+-        + "    if (!out->data) return false;\n"
+-        + "    out->capacity = source->len;\n"
+-        + "    while (out->len < source->len) {\n"
+-        + "        KuProjectionString string = source->data[out->len];\n"
+-        + "        if (string.len && !string.ptr) { *invalid = true; return false; }\n"
+-        + "        out->data[out->len] = (KuProjectionString){0};\n"
++        + "    size_t capacity = source->capacity ? source->capacity : source->len;\n    if (source->len > capacity || capacity > SIZE_MAX / sizeof(*source->data) || (capacity && !source->data)) { *invalid = true; return false; }\n"
++        + "    if (!source->len) return true;\n    out->data = malloc(source->len * sizeof(*out->data));\n    if (!out->data) return false;\n    out->capacity = source->len;\n    while (out->len < source->len) {\n"
++        + "        KuProjectionString string = source->data[out->len];\n        if (string.len && !string.ptr) { *invalid = true; return false; }\n        out->data[out->len] = (KuProjectionString){0};\n"
+         + "        if (!" + clone_string.clone() + "(string, &out->data[out->len])) return false;\n"
+         + "        ++out->len;\n    }\n    return true;\n}\n\n"
+@@ -467,8 +418,6 @@
+     // Leave its untrusted buffer alone and still drop the other fields.
+     return "    {\n        KuGuardStringArray *array = &" + target.clone() + ";\n"
+-        + "        size_t capacity = array->capacity ? array->capacity : array->len;\n"
+-        + "        if (array->len <= capacity && capacity <= SIZE_MAX / sizeof(*array->data) && (array->data || !capacity)) {\n"
+-        + "            for (size_t i = array->len; i != 0; --i) ku_projection_string_drop(&array->data[i - 1]);\n"
+-        + "            free(array->data);\n        }\n    }\n"
++        + "        size_t capacity = array->capacity ? array->capacity : array->len;\n        if (array->len <= capacity && capacity <= SIZE_MAX / sizeof(*array->data) && (array->data || !capacity)) {\n"
++        + "            for (size_t i = array->len; i != 0; --i) ku_projection_string_drop(&array->data[i - 1]);\n            free(array->data);\n        }\n    }\n"
+ }
+
+@@ -481,7 +430,5 @@
+     text += "    size_t limit = (size_t)PTRDIFF_MAX / sizeof(" + element.clone() + ");\n"
+     text += "    size_t capacity = " + prefix.clone() + "_capacity(array);\n"
+-    text += "    if (capacity > limit || array->len == limit) return KU_STRUCT_ARRAY_CAPACITY;\n"
+-    text += "    if (array->len == capacity) {\n"
+-    text += "        size_t next = capacity ? (capacity > limit / 2 ? limit : capacity * 2) : (limit < 8 ? limit : 8);\n"
++    text += "    if (capacity > limit || array->len == limit) return KU_STRUCT_ARRAY_CAPACITY;\n    if (array->len == capacity) {\n        size_t next = capacity ? (capacity > limit / 2 ? limit : capacity * 2) : (limit < 8 ? limit : 8);\n"
+     text += "        " + element.clone() + " *data = realloc(array->data, next * sizeof(" + element.clone() + "));\n"
+     text += "        if (!data) return KU_STRUCT_ARRAY_OOM;\n        array->data = data;\n        capacity = next;\n    }\n"
+@@ -493,18 +440,12 @@
+                                   &clone_string: str, &fields: [str], nested: int): str {
+     text = "static bool " + symbol.clone() + "(const " + array_type.clone() + " *source, " + array_type.clone() + " *out, bool *invalid) {\n"
+-        + "    if (!source) { *invalid = true; return false; }\n"
+-        + "    size_t capacity = source->capacity ? source->capacity : source->len;\n"
+-        + "    if (source->len > capacity || capacity > SIZE_MAX / sizeof(*source->data) || (capacity && !source->data)) { *invalid = true; return false; }\n"
+-        + "    if (!source->len) return true;\n"
+-        + "    out->data = malloc(source->len * sizeof(*out->data));\n"
+-        + "    if (!out->data) return false;\n"
+-        + "    out->capacity = source->len;\n"
+-        + "    while (out->len < source->len) {\n"
++        + "    if (!source) { *invalid = true; return false; }\n    size_t capacity = source->capacity ? source->capacity : source->len;\n"
++        + "    if (source->len > capacity || capacity > SIZE_MAX / sizeof(*source->data) || (capacity && !source->data)) { *invalid = true; return false; }\n    if (!source->len) return true;\n"
++        + "    out->data = malloc(source->len * sizeof(*out->data));\n    if (!out->data) return false;\n    out->capacity = source->len;\n    while (out->len < source->len) {\n"
+     if (nested > 0) {
+         // On failure the child cleans its uncommitted element. Only the
+         // initialized prefix of the array is visible to the parent drop.
+         return text + "        if (!ku_linked_element_" + str(nested)
+-            + "_clone_element(&source->data[out->len], &out->data[out->len], invalid)) return false;\n"
+-            + "        ++out->len;\n    }\n    return true;\n}\n\n"
++            + "_clone_element(&source->data[out->len], &out->data[out->len], invalid)) return false;\n        ++out->len;\n    }\n    return true;\n}\n\n"
+     }
+     text += "        const " + element_type.clone() + " *item = &source->data[out->len];\n"
+@@ -535,6 +476,5 @@
+ fn EmitStaticJsonString(&symbol: str, &literal: str, length: int, escaped: bool): str {
+     text = "#include <stdbool.h>\n#include <stdint.h>\n" + ScalarStringHelpers(true, false, false, false, false, false, true)
+-    text += "typedef struct KuResult_str { bool ok; KuString value; KuError error; } KuResult_str;\n"
+-    text += "typedef KuResult_str KuBootstrapResult_KuProjectionString;\n\n"
++    text += "typedef struct KuResult_str { bool ok; KuString value; KuError error; } KuResult_str;\ntypedef KuResult_str KuBootstrapResult_KuProjectionString;\n\n"
+     text += "KuResult_str " + symbol.clone() + "(void) {\n"
+     return decodeLiteral(text, literal, length, escaped, "KuResult_str")
+@@ -544,7 +484,5 @@
+ // own carriers and failure edge instead of emitting a second prelude.
+ fn EmitJsonInitializer(&literal: str, length: int, escaped: bool): str {
+-    text = "#include <stdlib.h>\n#include <string.h>\n"
+-    text += "typedef struct { bool ok; KuProjectionString value; KuBootstrapError error; } KuLiteralString;\n"
+-    text += "static KuLiteralString ku_literal_string(void) {\n"
++    text = "#include <stdlib.h>\n#include <string.h>\ntypedef struct { bool ok; KuProjectionString value; KuBootstrapError error; } KuLiteralString;\nstatic KuLiteralString ku_literal_string(void) {\n"
+     return decodeLiteral(text, literal, length, escaped, "KuLiteralString")
+ }
+@@ -566,6 +504,5 @@
+     text += "    uint8_t* decoded = " + allocation + ";\n"
+     text += "    if (!decoded) return (" + carrier.clone() + "){.error = {\n"
+-        + "        {(uint8_t*)\"json\", sizeof(\"json\") - 1u, 0u, 0u},\n"
+-        + "        {(uint8_t*)\"out_of_memory\", sizeof(\"out_of_memory\") - 1u, 0u, 0u},\n"
++        + "        {(uint8_t*)\"json\", sizeof(\"json\") - 1u, 0u, 0u},\n        {(uint8_t*)\"out_of_memory\", sizeof(\"out_of_memory\") - 1u, 0u, 0u},\n"
+         + "        {(uint8_t*)\"json allocation failed\", sizeof(\"json allocation failed\") - 1u, 0u, 0u}}};\n"
+     text += "    memcpy(decoded, " + literal.clone() + ");\n"
+@@ -619,6 +556,5 @@
+         + "        const int64_t dividend = " + left.clone() + ";\n"
+         + "        const int64_t divisor = " + right.clone() + ";\n"
+-        + "        if (divisor == 0) { division_by_zero = true; goto cleanup; }\n"
+-        + "        if (dividend == INT64_MIN && divisor == -1) { overflow = true; goto cleanup; }\n"
++        + "        if (divisor == 0) { division_by_zero = true; goto cleanup; }\n        if (dividend == INT64_MIN && divisor == -1) { overflow = true; goto cleanup; }\n"
+         + "        " + out.clone() + " = dividend "
+     if (remainder) { return text + "% divisor;\n    }\n" }

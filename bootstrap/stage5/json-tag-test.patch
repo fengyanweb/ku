@@ -1,0 +1,242 @@
+--- a/bootstrap/semantics/linked_char_iter_c.ku
++++ b/bootstrap/semantics/linked_char_iter_c.ku
+@@ -187,5 +187,13 @@
+             // A cloned operand still uses the existing string-only contract.
+             compare = ""
+-            if (checked && LinkedCopyResult(left.ty) && SameLinkedType(left.ty, right.value.ty)) {
++            // Dynamic equality first checks the tag. A wrong tag means
++            // false, not a failed conversion. Never inspect an inactive
++            // union member. The left slot stays live through comparison.
++            if (checked && left.ty.declaration_kind == "LocalJson" && LinkedStringResult(right.value.ty)) {
++                compare = "(" + left.text.clone() + ".tag == KU_LJ_STR && ku_lj_string_equal("
++                    + left.text + ".as.s, " + right.value.text + "))"
++            } else if (checked && left.ty.declaration_kind == "LocalJson" && LinkedCopyResult(right.value.ty) && right.value.ty.name == "bool") {
++                compare = "(" + left.text.clone() + ".tag == KU_LJ_BOOL && " + left.text + ".as.b == (" + right.value.text + "))"
++            } else if (checked && LinkedCopyResult(left.ty) && SameLinkedType(left.ty, right.value.ty)) {
+                 compare = "((" + left.text + ") == (" + right.value.text + "))"
+             } else {
+--- a/bootstrap/semantics/guarded_string_parts.ku
++++ b/bootstrap/semantics/guarded_string_parts.ku
+@@ -195,6 +195,10 @@
+ fn ManagedStringArrayDrop(): str {
+     return "static void ku_managed_source_drop(KuGuardStringArray *array) {\n"
+-        + "    for (size_t i = 0; i < array->len; ++i) ku_projection_string_drop(&array->data[i]);\n"
+-        + "    free(array->data);\n    *array = (KuGuardStringArray){0};\n}\n\n"
++        + "    for (size_t i = 0; i < array->len; ++i) ku_projection_string_drop(&array->data[i]);
++    free(array->data);
++    *array = (KuGuardStringArray){0};
++}
++
++"
+ }
+
+@@ -214,18 +218,27 @@
+     text += "static int ku_managed_source_chars(KuProjectionString input, KuGuardStringArray *out) {\n"
+     text += "    static const uint8_t ascii[128] = {" + ascii + "};\n"
+-    text += "    if (!input.len) return KU_SOURCE_OK;\n"
+-    text += "    if (!input.ptr || (input.ptr[0] & 0xC0u) == 0x80u) return KU_SOURCE_INVALID;\n"
+-    text += "    size_t count = 0;\n"
+-    text += "    for (size_t i = 0; i < input.len; ++i) if ((input.ptr[i] & 0xC0u) != 0x80u) ++count;\n"
+-    text += "    if (count > SIZE_MAX / sizeof(*out->data)) return KU_SOURCE_TOOBIG;\n"
+-    text += "    out->data = calloc(count, sizeof(*out->data));\n    if (!out->data) return KU_SOURCE_ARRAY_OOM;\n    out->capacity = count;\n"
+-    text += "    size_t index = 0;\n    while (index < input.len) {\n"
+-    text += "        size_t next = index + 1;\n        while (next < input.len && (input.ptr[next] & 0xC0u) == 0x80u) ++next;\n"
+-    text += "        size_t bytes = next - index;\n        KuProjectionString value;\n"
+-    text += "        if (bytes == 1 && input.ptr[index] < 128u) {\n"
+-    text += "            value = (KuProjectionString){(uint8_t*)(ascii + input.ptr[index]), 1u, 0u, KU_PROJECTION_STRING_STATIC};\n"
+-    text += "        } else {\n            uint8_t *data = malloc(bytes);\n            if (!data) return KU_SOURCE_CHAR_OOM;\n"
+-    text += "            memcpy(data, input.ptr + index, bytes);\n"
+-    text += "            value = (KuProjectionString){data, bytes, bytes, KU_PROJECTION_STRING_OWNED};\n        }\n"
++    text += "    if (!input.len) return KU_SOURCE_OK;
++    if (!input.ptr || (input.ptr[0] & 0xC0u) == 0x80u) return KU_SOURCE_INVALID;
++    size_t count = 0;
++    for (size_t i = 0; i < input.len; ++i) if ((input.ptr[i] & 0xC0u) != 0x80u) ++count;
++    if (count > SIZE_MAX / sizeof(*out->data)) return KU_SOURCE_TOOBIG;
++    out->data = calloc(count, sizeof(*out->data));
++    if (!out->data) return KU_SOURCE_ARRAY_OOM;
++    out->capacity = count;
++    size_t index = 0;
++    while (index < input.len) {
++        size_t next = index + 1;
++        while (next < input.len && (input.ptr[next] & 0xC0u) == 0x80u) ++next;
++        size_t bytes = next - index;
++        KuProjectionString value;
++        if (bytes == 1 && input.ptr[index] < 128u) {
++            value = (KuProjectionString){(uint8_t*)(ascii + input.ptr[index]), 1u, 0u, KU_PROJECTION_STRING_STATIC};
++        } else {
++            uint8_t *data = malloc(bytes);
++            if (!data) return KU_SOURCE_CHAR_OOM;
++            memcpy(data, input.ptr + index, bytes);
++            value = (KuProjectionString){data, bytes, bytes, KU_PROJECTION_STRING_OWNED};
++        }
++"
+     // Publish initialized elements one at a time for rollback. No returned
+     // str points into input, including the immutable ASCII representation.
+@@ -357,7 +370,5 @@
+     expression = callback.clone() + ".entry ? " + callback.clone() + ".entry(" + callback.clone() + ".environment, " + args.clone() + ")"
+     return expression + " : (" + carrier.clone() + "){.error={"
+-        + ".domain={(uint8_t*)\"bootstrap.callback\",sizeof(\"bootstrap.callback\")-1u,0u,KU_PROJECTION_STRING_STATIC},"
+-        + ".code={(uint8_t*)\"invalid_callback\",sizeof(\"invalid_callback\")-1u,0u,KU_PROJECTION_STRING_STATIC},"
+-        + ".message={(uint8_t*)\"callback entry is missing\",sizeof(\"callback entry is missing\")-1u,0u,KU_PROJECTION_STRING_STATIC}}}"
++        + ".domain={(uint8_t*)\"bootstrap.callback\",sizeof(\"bootstrap.callback\")-1u,0u,KU_PROJECTION_STRING_STATIC},.code={(uint8_t*)\"invalid_callback\",sizeof(\"invalid_callback\")-1u,0u,KU_PROJECTION_STRING_STATIC},.message={(uint8_t*)\"callback entry is missing\",sizeof(\"callback entry is missing\")-1u,0u,KU_PROJECTION_STRING_STATIC}}}"
+ }
+
+@@ -426,8 +437,4 @@
+ fn GuardArrayErrorC(): str {
+     return "    if (array_failure.code == 2) {\n"
+-        + "        fprintf(stderr, \"array/index_out_of_bounds: index %lld out of bounds for length %zu\\n\", (long long)array_failure.index, array_failure.length);\n"
+-        + "        exit(EXIT_FAILURE);\n    }\n"
+-        + "    if (array_failure.code) {\n"
+-        + "        fputs(array_failure.code == 3 ? \"out of memory\\n\" : \"invalid string array ownership\\n\", stderr);\n"
+-        + "        exit(EXIT_FAILURE);\n    }\n"
+-}
++        + "        fprintf(stderr, \"array/index_out_of_bounds: index %lld out of bounds for length %zu\\n\", (long long)array_failure.index, array_failure.length);\n        exit(EXIT_FAILURE);\n    }\n    if (array_failure.code) {\n        fputs(array_failure.code == 3 ? \"out of memory\\n\" : \"invalid string array ownership\\n\", stderr);\n        exit(EXIT_FAILURE);\n    }\n"
++}
+--- a/bootstrap/semantics/guarded_struct_c.ku
++++ b/bootstrap/semantics/guarded_struct_c.ku
+@@ -270,12 +270,20 @@
+     if (add || sub) { text = "#include <stdio.h>\n#include <stdlib.h>\n\n" }
+     if (add) {
+-        text += "static bool ku_guard_try_add(int64_t a, int64_t b, int64_t *out) {\n"
+-        text += "    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return false;\n"
+-        text += "    *out = a + b;\n    return true;\n}\n\n"
++        text += "static bool ku_guard_try_add(int64_t a, int64_t b, int64_t *out) {
++    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return false;
++    *out = a + b;
++    return true;
++}
++
++"
+     }
+     if (sub) {
+-        text += "static bool ku_guard_try_sub(int64_t a, int64_t b, int64_t *out) {\n"
+-        text += "    if ((b > 0 && a < INT64_MIN + b) || (b < 0 && a > INT64_MAX + b)) return false;\n"
+-        text += "    *out = a - b;\n    return true;\n}\n\n"
++        text += "static bool ku_guard_try_sub(int64_t a, int64_t b, int64_t *out) {
++    if ((b > 0 && a < INT64_MIN + b) || (b < 0 && a > INT64_MAX + b)) return false;
++    *out = a - b;
++    return true;
++}
++
++"
+     }
+     return text
+@@ -306,19 +314,27 @@
+     text = "typedef struct { int code; int64_t index; size_t length; } KuGuardArrayFailure;\n\n"
+     text += EmitTryCloneString("ku_guard_clone_string")
+-    text += "static bool ku_guard_string_array_clone_at(const KuGuardStringArray *array, int64_t index, KuProjectionString *item, KuGuardArrayFailure *failure) {\n"
+-    text += "    if (!array) { failure->code = 1; return false; }\n"
+-    text += "    size_t capacity = array->capacity ? array->capacity : array->len;\n"
+-    text += "    if (array->len > capacity || capacity > SIZE_MAX / sizeof(*array->data) || (capacity && !array->data)) { failure->code = 1; return false; }\n"
+-    text += "    if (index < 0 || (uint64_t)index >= array->len) { *failure = (KuGuardArrayFailure){2, index, array->len}; return false; }\n"
+-    text += "    if (!ku_guard_clone_string(array->data[index], item)) { failure->code = 3; return false; }\n"
+-    text += "    return true;\n}\n\n"
++    text += "static bool ku_guard_string_array_clone_at(const KuGuardStringArray *array, int64_t index, KuProjectionString *item, KuGuardArrayFailure *failure) {
++    if (!array) { failure->code = 1; return false; }
++    size_t capacity = array->capacity ? array->capacity : array->len;
++    if (array->len > capacity || capacity > SIZE_MAX / sizeof(*array->data) || (capacity && !array->data)) { failure->code = 1; return false; }
++    if (index < 0 || (uint64_t)index >= array->len) { *failure = (KuGuardArrayFailure){2, index, array->len}; return false; }
++    if (!ku_guard_clone_string(array->data[index], item)) { failure->code = 3; return false; }
++    return true;
++}
++
++"
+     return text
+ }
+
+ fn GuardStringArrayEqualC(): str {
+-    text = "static bool ku_guard_string_array_equal(const KuGuardStringArray *array, int64_t index, KuProjectionString literal, bool *out, KuGuardArrayFailure *failure) {\n"
+-    text += "    KuProjectionString item = {0};\n"
+-    text += "    if (!ku_guard_string_array_clone_at(array, index, &item, failure)) return false;\n"
+-    text += "    *out = ku_guard_string_equal(item, literal);\n    ku_projection_string_drop(&item);\n    return true;\n}\n\n"
++    text = "static bool ku_guard_string_array_equal(const KuGuardStringArray *array, int64_t index, KuProjectionString literal, bool *out, KuGuardArrayFailure *failure) {
++    KuProjectionString item = {0};
++    if (!ku_guard_string_array_clone_at(array, index, &item, failure)) return false;
++    *out = ku_guard_string_equal(item, literal);
++    ku_projection_string_drop(&item);
++    return true;
++}
++
++"
+     return text
+ }
+--- a/bootstrap/semantics/scalar_string_replace.ku
++++ b/bootstrap/semantics/scalar_string_replace.ku
+@@ -251,17 +251,64 @@
+ // only on success so an allocation failure can unwind generated locals.
+ fn ScalarStringReplaceHelpers(): str {
+-    text = "#include <stdio.h>\n#include <string.h>\n\nstatic size_t ku_scalar_replace_chunk(KuScalarString s, size_t at) {\n    size_t next = at + 1;\n    while (next < s.len && (s.ptr[next] & 0xc0u) == 0x80u) ++next;\n    return next;\n}\n\n"
+-    text += "static int ku_scalar_replace_find(KuScalarString s, KuScalarString from, size_t i, size_t* at) {\n    if (from.len > s.len - i) return 0;\n    size_t last = s.len - from.len;\n"
+-    text += "    for (;; ++i) {\n        if (memcmp(s.ptr + i, from.ptr, from.len) == 0) { *at = i; return 1; }\n        if (i == last) return 0;\n    }\n}\n\nstatic const char* ku_scalar_replace_empty(KuScalarString s, KuScalarString to, KuScalarString* out) {\n"
+-    text += "    size_t chunks = 0;\n    for (size_t i = 0; i < s.len; i = ku_scalar_replace_chunk(s, i)) ++chunks;\n    if (chunks == SIZE_MAX || (to.len && chunks + 1 > (SIZE_MAX - s.len) / to.len))\n        return \"string replacement is too large\\n\";\n"
+-    text += "    size_t len = s.len + to.len * (chunks + 1);\n    if (len == 0) { *out = (KuScalarString){0}; return NULL; }\n    uint8_t* data = malloc(len);\n    if (!data) return \"out of memory\\n\";\n"
+-    text += "    size_t used = 0;\n    if (to.len) { memcpy(data, to.ptr, to.len); used += to.len; }\n    for (size_t i = 0; i < s.len;) {\n        size_t next = ku_scalar_replace_chunk(s, i);\n        memcpy(data + used, s.ptr + i, next - i); used += next - i;\n"
+-    text += "        if (to.len) { memcpy(data + used, to.ptr, to.len); used += to.len; }\n        i = next;\n    }\n    *out = (KuScalarString){data, len, len, 1u};\n    return NULL;\n}\n\n"
+-    text += "static const char* ku_scalar_string_replace(KuScalarString s, KuScalarString from, KuScalarString to, KuScalarString* out) {\n    if (from.len == 0) return ku_scalar_replace_empty(s, to, out);\n    size_t count = 0, at, i = 0;\n"
+-    text += "    while (ku_scalar_replace_find(s, from, i, &at)) { ++count; i = at + from.len; }\n    if (count == 0 && (s.storage == 0 || !s.ptr)) { *out = s.storage == 0 ? s : (KuScalarString){0}; return NULL; }\n    size_t kept = s.len - count * from.len;\n"
+-    text += "    if (to.len && count > (SIZE_MAX - kept) / to.len) return \"string replacement is too large\\n\";\n    size_t len = kept + count * to.len;\n    if (len == 0 && count != 0) { *out = (KuScalarString){0}; return NULL; }\n"
+-    text += "    size_t capacity = len ? len : 1u;\n    uint8_t* data = malloc(capacity);\n    if (!data) return \"out of memory\\n\";\n    size_t used = 0;\n    i = 0;\n    while (ku_scalar_replace_find(s, from, i, &at)) {\n"
+-    text += "        if (at > i) { memcpy(data + used, s.ptr + i, at - i); used += at - i; }\n        if (to.len) { memcpy(data + used, to.ptr, to.len); used += to.len; }\n        i = at + from.len;\n    }\n"
+-    text += "    if (s.len > i) memcpy(data + used, s.ptr + i, s.len - i);\n"
++    text = "#include <stdio.h>
++#include <string.h>
++
++static size_t ku_scalar_replace_chunk(KuScalarString s, size_t at) {
++    size_t next = at + 1;
++    while (next < s.len && (s.ptr[next] & 0xc0u) == 0x80u) ++next;
++    return next;
++}
++
++static int ku_scalar_replace_find(KuScalarString s, KuScalarString from, size_t i, size_t* at) {
++    if (from.len > s.len - i) return 0;
++    size_t last = s.len - from.len;
++    for (;; ++i) {
++        if (memcmp(s.ptr + i, from.ptr, from.len) == 0) { *at = i; return 1; }
++        if (i == last) return 0;
++    }
++}
++
++static const char* ku_scalar_replace_empty(KuScalarString s, KuScalarString to, KuScalarString* out) {
++    size_t chunks = 0;
++    for (size_t i = 0; i < s.len; i = ku_scalar_replace_chunk(s, i)) ++chunks;
++    if (chunks == SIZE_MAX || (to.len && chunks + 1 > (SIZE_MAX - s.len) / to.len))
++        return \"string replacement is too large\\n\";
++    size_t len = s.len + to.len * (chunks + 1);
++    if (len == 0) { *out = (KuScalarString){0}; return NULL; }
++    uint8_t* data = malloc(len);
++    if (!data) return \"out of memory\\n\";
++    size_t used = 0;
++    if (to.len) { memcpy(data, to.ptr, to.len); used += to.len; }
++    for (size_t i = 0; i < s.len;) {
++        size_t next = ku_scalar_replace_chunk(s, i);
++        memcpy(data + used, s.ptr + i, next - i); used += next - i;
++        if (to.len) { memcpy(data + used, to.ptr, to.len); used += to.len; }
++        i = next;
++    }
++    *out = (KuScalarString){data, len, len, 1u};
++    return NULL;
++}
++
++static const char* ku_scalar_string_replace(KuScalarString s, KuScalarString from, KuScalarString to, KuScalarString* out) {
++    if (from.len == 0) return ku_scalar_replace_empty(s, to, out);
++    size_t count = 0, at, i = 0;
++    while (ku_scalar_replace_find(s, from, i, &at)) { ++count; i = at + from.len; }
++    if (count == 0 && (s.storage == 0 || !s.ptr)) { *out = s.storage == 0 ? s : (KuScalarString){0}; return NULL; }
++    size_t kept = s.len - count * from.len;
++    if (to.len && count > (SIZE_MAX - kept) / to.len) return \"string replacement is too large\\n\";
++    size_t len = kept + count * to.len;
++    if (len == 0 && count != 0) { *out = (KuScalarString){0}; return NULL; }
++    size_t capacity = len ? len : 1u;
++    uint8_t* data = malloc(capacity);
++    if (!data) return \"out of memory\\n\";
++    size_t used = 0;
++    i = 0;
++    while (ku_scalar_replace_find(s, from, i, &at)) {
++        if (at > i) { memcpy(data + used, s.ptr + i, at - i); used += at - i; }
++        if (to.len) { memcpy(data + used, to.ptr, to.len); used += to.len; }
++        i = at + from.len;
++    }
++    if (s.len > i) memcpy(data + used, s.ptr + i, s.len - i);
++"
+     return text + "    *out = (KuScalarString){data, len, capacity, 1u};\n    return NULL;\n}\n\n"
+ }

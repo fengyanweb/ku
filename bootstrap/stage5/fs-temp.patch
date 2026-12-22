@@ -1,0 +1,94 @@
+--- a/bootstrap/semantics/scalar_result_null.ku
++++ b/bootstrap/semantics/scalar_result_null.ku
+@@ -390,7 +390,8 @@
+     }
+     // Keep the formal checker's ban on forwarding a borrowed owner to
+     // operations outside the no-escape list. An explicit clone owns its result.
+-    if (callee.unit == 0 && ((callee.node >= 2 && callee.node <= 4) || callee.node == 16 || callee.node == 17 || callee.node == 19)) {
++    id = callee.node
++    if (callee.unit == 0 && ((id >= 2 && id <= 4) || id == 16 || id == 17 || id == 19 || id == 21 || id == 22)) {
+         input = LinkedNullChild(project, 1, call, 1)
+         root = ProjectionPlaceRoot(project.supplied[0].named.parsed.arena.nodes,
+                                    project.supplied[0].named.parsed.arena.edges, input)
+--- a/bootstrap/semantics/struct_layouts.ku
++++ b/bootstrap/semantics/struct_layouts.ku
+@@ -50,7 +50,7 @@
+ }
+
+ fn RejectLinkedBuiltinBorrow(id: int, at: Span): null! {
+-    if (id == 16 || id == 17 || id == 19) {
++    if (id == 16 || id == 17 || id == 19 || id == 21 || id == 22) {
+         return RejectLayout("linked_fs_borrow", "filesystem query requires an owned path; clone the View explicitly", at)
+     }
+     if (id == 2) {
+--- a/bootstrap/semantics/struct_projection_c.ku
++++ b/bootstrap/semantics/struct_projection_c.ku
+@@ -290,18 +290,11 @@
+ }
+
+ fn LinkedFsReadReference(&symbol: str): str {
+-    return "#define KU_BOOTSTRAP_FS_NO_COMPAT_STRING\n#include \"fs_read.h\"\n#undef KU_BOOTSTRAP_FS_NO_COMPAT_STRING\nextern KuResult_str " + symbol.clone() + "(const KuString*);\n"
+-        + "static KuProjectionString ku_linked_from_fs_string(KuString value) {\n"
+-        + "    return (KuProjectionString){value.ptr,value.len,value.capacity,value.storage};\n}\n"
+-        + "static KuBootstrapResult_KuProjectionString ku_linked_fs_read(const KuProjectionString* path) {\n"
+-        + "    KuString input = {path->ptr,path->len,path->capacity,path->storage};\n"
+-        + "    KuResult_str read = " + symbol.clone() + "(&input);\n"
+-        + "    KuBootstrapResult_KuProjectionString out = {0};\n"
+-        + "    out.ok = read.ok;\n"
+-        + "    if (read.ok) out.value = ku_linked_from_fs_string(read.value);\n"
+-        + "    else out.error = (KuBootstrapError){ku_linked_from_fs_string(read.error.domain), "
+-        + "ku_linked_from_fs_string(read.error.code), ku_linked_from_fs_string(read.error.message)};\n"
+-        + "    return out;\n}\n"
++    return "#define KU_BOOTSTRAP_FS_NO_COMPAT_STRING\n#include \"fs_read.h\"\n#undef KU_BOOTSTRAP_FS_NO_COMPAT_STRING\nextern KuResult_str "
++        + symbol.clone()
++        + "(const KuString*);\nstatic KuProjectionString ku_linked_from_fs_string(KuString value) {\n    return (KuProjectionString){value.ptr,value.len,value.capacity,value.storage};\n}\nstatic KuBootstrapResult_KuProjectionString ku_linked_fs_read(const KuProjectionString* path) {\n    KuString input = {path->ptr,path->len,path->capacity,path->storage};\n    KuResult_str read = "
++        + symbol.clone()
++        + "(&input);\n    KuBootstrapResult_KuProjectionString out = {0};\n    out.ok = read.ok;\n    if (read.ok) out.value = ku_linked_from_fs_string(read.value);\n    else out.error = (KuBootstrapError){ku_linked_from_fs_string(read.error.domain), ku_linked_from_fs_string(read.error.code), ku_linked_from_fs_string(read.error.message)};\n    return out;\n}\n"
+ }
+
+ fn ProjectionBuiltinResultName(id: int): str {
+@@ -331,6 +324,8 @@
+     if (name == "write_new") { return 12 }
+     if (name == "write_pair") { return 13 }
+     if (name == "read_dir") { return 14 }
++    if (name == "temp_dir") { return 21 }
++    if (name == "temp_file") { return 22 }
+     return 0
+ }
+
+--- a/bootstrap/semantics/type_names.ku
++++ b/bootstrap/semantics/type_names.ku
+@@ -395,14 +395,30 @@
+         if (id == 20) { encoder = "ku_linked_dep_json_encode_str" }
+         return ProjectionBuiltinLink { name: "encode", namespace: "json", path: "std/json.ku", symbol: encoder }
+     }
++    fs_name = ""
++    fs_symbol = ""
+     if (id == 16) {
+-        return ProjectionBuiltinLink { name: "is_file", namespace: "fs", path: "std/fs.ku", symbol: "ku_linked_dep_fs_is_file" }
++        fs_name = "is_file"
++        fs_symbol = "ku_linked_dep_fs_is_file"
+     }
+     if (id == 17) {
+-        return ProjectionBuiltinLink { name: "is_dir", namespace: "fs", path: "std/fs.ku", symbol: "ku_linked_dep_fs_is_dir" }
++        fs_name = "is_dir"
++        fs_symbol = "ku_linked_dep_fs_is_dir"
+     }
+     if (id == 19) {
+-        return ProjectionBuiltinLink { name: "exists", namespace: "fs", path: "std/fs.ku", symbol: "ku_linked_dep_fs_exists" }
++        fs_name = "exists"
++        fs_symbol = "ku_linked_dep_fs_exists"
++    }
++    if (id == 21) {
++        fs_name = "temp_dir"
++        fs_symbol = "ku_linked_dep_fs_temp_dir"
++    }
++    if (id == 22) {
++        fs_name = "temp_file"
++        fs_symbol = "ku_linked_dep_fs_temp_file"
++    }
++    if (fs_name != "") {
++        return ProjectionBuiltinLink { name: fs_name, namespace: "fs", path: "std/fs.ku", symbol: fs_symbol }
+     }
+     if (id == 15) {
+         return ProjectionBuiltinLink { name: "lower", namespace: "string", path: "std/string.ku", symbol: "ku_linked_dep_string_lower" }

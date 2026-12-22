@@ -15,7 +15,7 @@ use crate::ir::task::{
     SlotId, TaskBinaryOp, TaskBytesOperation, TaskCollectionOperation, TaskConstant,
     TaskFinallyPlan, TaskFramePlan, TaskFunction, TaskFunctionFrame, TaskIndirectCallPlan,
     TaskJsonOperation, TaskLimits, TaskNetOperation, TaskOp, TaskProgram, TaskScopeExitPlan,
-    TaskScopeFrame, TaskSlotType, TaskTerminator, TaskUnaryOp,
+    TaskScopeFrame, TaskSlotType, TaskSpan, TaskTerminator, TaskText, TaskUnaryOp,
 };
 use crate::ir::IrType;
 
@@ -27,6 +27,8 @@ use super::{
 
 #[path = "c_task_map_concat.rs"]
 mod map_concat;
+#[path = "c_task_object_field.rs"]
+mod object_field;
 #[path = "c_task_region.rs"]
 mod scalar_region;
 
@@ -346,6 +348,22 @@ pub(super) fn uses_postgres(tasks: &TaskProgram) -> bool {
             .any(|state| matches!(state.terminator, TaskTerminator::PgQuery { .. }))
     })
 }
+pub(super) fn uses_math(tasks: &TaskProgram) -> bool {
+    tasks
+        .functions
+        .iter()
+        .flat_map(|f| &f.states)
+        .flat_map(|s| &s.operations)
+        .any(|op| {
+            matches!(
+                op,
+                TaskOp::Collection {
+                    operation: TaskCollectionOperation::Math(_),
+                    ..
+                }
+            )
+        })
+}
 pub(super) fn uses_json(tasks: &TaskProgram) -> bool {
     tasks.functions.iter().any(|function| {
         function.slots.iter().any(|slot| {
@@ -382,7 +400,13 @@ pub(super) fn uses_checked_integer(tasks: &TaskProgram) -> bool {
             state.operations.iter().any(|operation| {
                 matches!(
                     operation,
-                    TaskOp::Unary {
+                    TaskOp::Collection {
+                        operation: TaskCollectionOperation::Time(
+                            crate::ir::task::TaskTime::FromUnix
+                                | crate::ir::task::TaskTime::Elapsed,
+                        ),
+                        ..
+                    } | TaskOp::Unary {
                         op: TaskUnaryOp::Negate,
                         ..
                     } | TaskOp::Binary {
@@ -405,6 +429,7 @@ pub(super) fn emit_frames(
     plan: &TaskFramePlan,
     layouts: &crate::ir::IrLayoutTable,
     cooperative: bool,
+    poll_unicode: bool,
 ) -> KuResult<()> {
     if tasks.functions.is_empty() {
         return Ok(());
@@ -422,14 +447,49 @@ pub(super) fn emit_frames(
         uses_postgres(tasks),
     )?;
     super::task_adapter::emit_host(out, tasks, layouts)?;
-    if tasks
-        .functions
-        .iter()
-        .flat_map(|function| &function.states)
-        .flat_map(|state| &state.operations)
-        .any(|operation| matches!(operation, TaskOp::SyncCall { .. }))
+    if poll_unicode {
+        out.push_str("static bool __ku_transform_interrupted(void) { const KuTaskAdapterHostV1* host=(const KuTaskAdapterHostV1*)__ku_transform_owner; return host && ku_task_control_atomic_load(&host->control->phase)!=KU_TASK_CONTROL_LIVE; }\n");
+    }
+    if tasks.text_ops().next().is_some()
+        || tasks.uses_time_op(crate::ir::task::TaskTime::DaysInMonth)
+        || tasks
+            .functions
+            .iter()
+            .flat_map(|function| &function.states)
+            .flat_map(|state| &state.operations)
+            .any(|operation| matches!(operation, TaskOp::SyncCall { .. }))
     {
         out.push_str("typedef char KuTaskSyncStatusContract[(KU_TASK_DRIVER_OK==0u && KU_TASK_DRIVER_LIMIT==9u && KU_TASK_DRIVER_INVALID_STATE==10u && KU_TASK_HOST_ALLOCATION_FAILED==98u)?1:-1];\nstatic uint32_t __ku_task_sync_reserve(const void* ticket,size_t bytes) { return ku_task_driver_grow_charge((const KuTaskDriverTicketV1*)ticket,bytes); }\n");
+    }
+    if tasks.text_ops().any(|op| {
+        matches!(
+            op,
+            TaskText::Split
+                | TaskText::Lines
+                | TaskText::Chars
+                | TaskText::IndexOf
+                | TaskText::Replace
+        )
+    }) {
+        out.push_str(include_str!("c_task_match.c"));
+    }
+    if tasks
+        .text_ops()
+        .any(|op| matches!(op, TaskText::Split | TaskText::Lines | TaskText::Chars))
+    {
+        out.push_str(include_str!("c_task_parts.c"));
+    }
+    if tasks.text_ops().any(|op| op == TaskText::Trim) {
+        out.push_str(include_str!("c_task_trim.c"));
+    }
+    if tasks.text_ops().any(|op| op == TaskText::Replace) {
+        out.push_str(include_str!("c_task_replace.c"));
+    }
+    if tasks.text_ops().any(|op| op == TaskText::Slice) {
+        out.push_str(include_str!("c_task_slice.c"));
+    }
+    if tasks.text_ops().any(|op| op == TaskText::Join) {
+        out.push_str(include_str!("c_task_join.c"));
     }
     if tasks
         .functions
@@ -450,6 +510,7 @@ pub(super) fn emit_frames(
             .ok_or_else(|| unsupported("native task frame plan is missing a function"))?;
         let mut emitter = FrameEmitter::new(function, frame, layouts)?;
         emitter.cooperative = cooperative;
+        emitter.poll_unicode = poll_unicode;
         if cooperative {
             if frame.hosted {
                 emitter.map_concat = map_concat::prove(function);
@@ -507,6 +568,7 @@ struct FrameEmitter<'a> {
     callable_parameters: &'a [crate::ir::task::TaskCallableParameterPlan],
     finally: &'a TaskFinallyPlan,
     cooperative: bool,
+    poll_unicode: bool,
     scalar_cache_active: Cell<bool>,
     scalar_init_cache_active: Cell<bool>,
     scalar_cache_mask: Cell<u64>,
@@ -592,7 +654,7 @@ impl<'a> FrameEmitter<'a> {
                         && !*borrowed
                         && (matches!(ty, IrType::Str | IrType::Result(_))
                             || (crate::ir::task::nullable_leaf(ty) && super::is_c_owned_type(ty))
-                            || crate::ir::task::flat_array(ty)
+                            || crate::ir::task::stored_array(ty)
                             || crate::ir::task::pg_params_array(ty)
                             || crate::ir::task::error_type(ty)
                             || crate::ir::task::local_bytes_type(ty)
@@ -637,7 +699,7 @@ impl<'a> FrameEmitter<'a> {
                     || exit_bridge
                     || crate::ir::task::array_result(&function.result) || crate::ir::task::http_type(&function.result)
                     || crate::ir::task::string_enum_value(layouts, &function.result)
-                    || function.slots.iter().any(|slot| matches!(&slot.ty,TaskSlotType::Value {ty,..} if crate::ir::task::flat_array(ty) || crate::ir::task::pg_params_array(ty) || crate::ir::task::array_result(ty) || crate::ir::task::http_type(ty)
+                    || function.slots.iter().any(|slot| matches!(&slot.ty,TaskSlotType::Value {ty,..} if crate::ir::task::stored_array(ty) || crate::ir::task::pg_params_array(ty) || crate::ir::task::array_result(ty) || crate::ir::task::http_type(ty)
                             || crate::ir::task::record_type(ty)
                             || crate::ir::task::nullable_record(ty)
                             || crate::ir::task::string_enum_value(layouts, ty)))
@@ -683,6 +745,7 @@ impl<'a> FrameEmitter<'a> {
             callable_parameters: &frame.callable_parameters,
             finally: &frame.finally,
             cooperative: false,
+            poll_unicode: false,
             scalar_cache_active: Cell::new(false),
             scalar_init_cache_active: Cell::new(false),
             scalar_cache_mask: Cell::new(0),
@@ -891,7 +954,7 @@ impl<'a> FrameEmitter<'a> {
                 !*borrowed
                     && (matches!(ty, IrType::Str | IrType::Result(_))
                         || (crate::ir::task::nullable_leaf(ty) && super::is_c_owned_type(ty))
-                        || crate::ir::task::flat_array(ty)
+                        || crate::ir::task::stored_array(ty)
                         || crate::ir::task::pg_params_array(ty)
                         || crate::ir::task::error_type(ty)
                         || crate::ir::task::local_bytes_type(ty)
@@ -3327,6 +3390,58 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
         Ok(())
     }
 
+    fn emit_text_result(&self, out: &mut COutput, dst: SlotId, expr: &str) -> KuResult<()> {
+        let destination = self.place(dst);
+        out.push_str("  { KuTaskAdapterHostV1* __ku_text_host=(KuTaskAdapterHostV1*)clock->host;\n  if (!__ku_text_host || __ku_text_host->allocation_host_bytes!=sizeof(*__ku_text_host) || __ku_text_host->allocation_host_abi!=KU_TASK_ALLOCATION_HOST_ABI_VERSION || !__ku_text_host->ticket || !__ku_text_host->control || !__ku_text_host->allocation_context || !__ku_text_host->reconcile_charge || __ku_task_sync_allocation.reserve) { frame->header.running=0; return KU_TASK_FRAME_INVALID_STATE; }\n  uint32_t __ku_charge=__ku_text_host->reconcile_charge(__ku_text_host->allocation_context);\n");
+        self.emit_string_allocation_check(out, "__ku_charge")?;
+        if self.poll_unicode {
+            out.push_str("  __ku_transform_owner=cleanup?NULL:__ku_text_host;\n");
+        }
+        out.push_str(&format!("  __ku_task_sync_allocation=(KuTaskSyncAllocation){{__ku_task_sync_reserve,__ku_text_host->ticket,0u,false}};\n  {destination}={expr};\n  uint32_t __ku_status=__ku_task_sync_allocation.status;\n  __ku_task_sync_allocation=(KuTaskSyncAllocation){{0}};\n"));
+        if self.poll_unicode {
+            out.push_str("  __ku_transform_owner=NULL;\n");
+        }
+        self.set_init(out, dst, true);
+        out.push_str(
+            "  __ku_charge=__ku_text_host->reconcile_charge(__ku_text_host->allocation_context);\n",
+        );
+        self.emit_string_allocation_check(out, "__ku_charge")?;
+        self.emit_string_allocation_check(out, "__ku_status")?;
+        // Only a terminal control transition interrupts text work.
+        // Dispatch to the normal cancellation path after resetting
+        // the bridge and publishing a droppable result slot.
+        out.push_str("  if (!cleanup && ku_task_control_atomic_load(&__ku_text_host->control->phase)!=KU_TASK_CONTROL_LIVE) goto ku_task_dispatch;\n");
+        out.push_str("  }\n");
+
+        Ok(())
+    }
+
+    /// A failed non-Result time conversion uses the Task's runtime-failure
+    /// edge. It must not abort the reactor or initialize a partial Time slot.
+    fn emit_time_guard(
+        &self,
+        out: &mut COutput,
+        state: usize,
+        failure: &str,
+        message: &str,
+    ) -> KuResult<()> {
+        out.push_str(&format!("  if ({failure}) {{\n"));
+        if self.scalar_direct_state(state) {
+            out.push_str(&format!("  frame->header.state={state}u;\n"));
+        }
+        self.emit_runtime_error(
+            out,
+            &format!(
+                "ku_error_make({}, {}, {})",
+                c_static_utf8_string("time"),
+                c_static_utf8_string("invalid_time"),
+                c_static_utf8_string(message)
+            ),
+        )?;
+        out.push_str("  }\n");
+        Ok(())
+    }
+
     fn emit_operation(
         &self,
         out: &mut COutput,
@@ -3340,6 +3455,7 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
                 name,
                 result,
                 arguments,
+                string_views,
                 ..
             } => {
                 let result_type = self.slot_type(*dst)?;
@@ -3347,14 +3463,22 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
                 out.push_str("  {\n  KuTaskAdapterHostV1* __ku_call_host=(KuTaskAdapterHostV1*)clock->host;\n  if (!__ku_call_host || __ku_call_host->allocation_host_bytes!=sizeof(*__ku_call_host) || __ku_call_host->allocation_host_abi!=KU_TASK_ALLOCATION_HOST_ABI_VERSION || !__ku_call_host->ticket || !__ku_call_host->control || !__ku_call_host->allocation_context || !__ku_call_host->reconcile_charge) { frame->header.running=0; return KU_TASK_FRAME_INVALID_STATE; }\n  uint32_t __ku_call_charge=__ku_call_host->reconcile_charge(__ku_call_host->allocation_context);\n");
                 self.emit_string_allocation_check(out, "__ku_call_charge")?;
                 out.push_str("  if (__ku_task_sync_allocation.reserve) { frame->header.running=0; return KU_TASK_FRAME_INVALID_STATE; }\n  __ku_task_sync_allocation=(KuTaskSyncAllocation){__ku_task_sync_reserve,__ku_call_host->ticket,0u,false};\n");
+                if self.poll_unicode {
+                    out.push_str("  __ku_transform_owner=cleanup?NULL:__ku_call_host;\n");
+                }
                 let values = arguments
                     .iter()
-                    .map(|argument| {
-                        c_move_value(self.slot_type(*argument)?, &self.place(*argument))
+                    .enumerate()
+                    .map(|(i, argument)| {
+                        if string_views & (1u64 << i) != 0 {
+                            Ok(format!("&{}", self.place(*argument)))
+                        } else {
+                            c_move_value(self.slot_type(*argument)?, &self.place(*argument))
+                        }
                     })
                     .collect::<KuResult<Vec<_>>>()?
                     .join(", ");
-                // The ordinary function owns these arguments and its own
+                // The ordinary function owns only by-value arguments and its own
                 // return/error/finally boundary. No Task or hidden clone exists.
                 if *result == IrType::Void {
                     out.push_str(&format!(
@@ -3369,9 +3493,12 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
                         super::c_symbol(name)
                     ));
                 }
+                if self.poll_unicode {
+                    out.push_str("  __ku_transform_owner=NULL;\n");
+                }
                 out.push_str("  uint32_t __ku_call_allocation=__ku_task_sync_allocation.status;\n  __ku_task_sync_allocation=(KuTaskSyncAllocation){0};\n");
-                for argument in arguments {
-                    if self.owns_slot(*argument) {
+                for (i, argument) in arguments.iter().enumerate() {
+                    if string_views & (1u64 << i) == 0 && self.owns_slot(*argument) {
                         self.set_init(out, *argument, false);
                     }
                 }
@@ -3485,12 +3612,13 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
                     self.set_init(out, *dst, true);
                 }
                 TaskUnaryOp::Negate => {
-                    if self.range_fast.get()
-                        && self
-                            .range_plan
-                            .as_ref()
-                            .unwrap()
-                            .proves(state, operation_id)
+                    if self.slot_type(*dst)? == &IrType::Float
+                        || self.range_fast.get()
+                            && self
+                                .range_plan
+                                .as_ref()
+                                .unwrap()
+                                .proves(state, operation_id)
                     {
                         out.push_str(&format!(
                             "  {} = -{};\n",
@@ -3522,7 +3650,30 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
                     TaskBinaryOp::Remainder => Some("ku_int_rem"),
                     _ => None,
                 };
-                if self.range_fast.get()
+                if self.slot_type(*dst)? == &IrType::Float {
+                    let operator = match op {
+                        TaskBinaryOp::Add => "+",
+                        TaskBinaryOp::Subtract => "-",
+                        TaskBinaryOp::Multiply => "*",
+                        TaskBinaryOp::Divide => "/",
+                        _ => return Err(unsupported("invalid floating Task operation")),
+                    };
+                    if *op == TaskBinaryOp::Divide {
+                        out.push_str(&format!("  if ({} == 0) {{\n", self.place(*right)));
+                        if self.scalar_direct_state(state) {
+                            out.push_str(&format!("  frame->header.state={state}u;\n"));
+                        }
+                        self.emit_runtime_error(out, r#"ku_error_make((KuString){0},(KuString){0},ku_string_static((const uint8_t*)"division by zero",16))"#)?;
+                        out.push_str("  }\n");
+                    }
+                    out.push_str(&format!(
+                        "  {} = ({} {operator} {});\n",
+                        self.place(*dst),
+                        self.place(*left),
+                        self.place(*right)
+                    ));
+                    self.set_init(out, *dst, true);
+                } else if self.range_fast.get()
                     && self
                         .range_plan
                         .as_ref()
@@ -3695,7 +3846,7 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
                             source_type,
                             &c_move_value(source_type, &self.place(*source))?,
                         )?
-                    } else if element.as_ref() == &IrType::Str {
+                    } else if crate::ir::task::element_needs_move(element) {
                         c_move_value(element, &self.place(*source))?
                     } else {
                         self.place(*source)
@@ -3703,7 +3854,7 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
                     out.push_str(&format!(
                         "  {place}.data[{index}]={value}; {place}.len++;\n"
                     ));
-                    if source_type == &IrType::Str {
+                    if crate::ir::task::element_needs_move(source_type) {
                         self.set_init(out, *source, false);
                     }
                 }
@@ -3722,18 +3873,45 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
                     c_type(self.slot_type(*dst)?)?
                 ));
                 self.set_init(out, *dst, true);
+                if crate::ir::task::local_layers(self.slot_type(*dst)?) {
+                    self.emit_nested_clone(out, element, &source, &destination, 0)?;
+                    out.push_str("  }\n");
+                    return Ok(());
+                }
                 out.push_str(&format!(
                     "  for (size_t index=0;index<{source}.len;index++) {{\n"
                 ));
                 if element.as_ref() == &IrType::Str {
                     out.push_str(&format!("    uint32_t cloned=ku_task_host_clone_string((KuTaskAdapterHostV1*)clock->host,{source}.data[index],&{destination}.data[index]);\n"));
                     self.emit_array_allocation_check(out, "cloned")?;
+                } else if let IrType::Array(leaf) = element.as_ref() {
+                    // Register the partially filled row before any other
+                    // allocation. Reconciliation, cancellation and failure
+                    // cleanup must see exactly the initialized prefix.
+                    let row = format!("{destination}.data[index]");
+                    let original = format!("{source}.data[index]");
+                    out.push_str(&format!("    void* cells=NULL; uint32_t reserved=ku_task_host_allocate_array((KuTaskAdapterHostV1*)clock->host,{original}.len,sizeof({}),&cells);\n", c_type(leaf)?));
+                    self.emit_array_allocation_check(out, "reserved")?;
+                    out.push_str(&format!(
+                        "    {row}=({}){{0,cells,{original}.len}}; {destination}.len++;\n",
+                        c_type(element)?
+                    ));
+                    if leaf.as_ref() == &IrType::Str {
+                        out.push_str(&format!("    for(size_t j=0;j<{original}.len;j++) {{\n      uint32_t cloned=ku_task_host_clone_string((KuTaskAdapterHostV1*)clock->host,{original}.data[j],&{row}.data[j]);\n"));
+                        self.emit_array_allocation_check(out, "cloned")?;
+                        out.push_str(&format!("      {row}.len++;\n    }}\n"));
+                    } else {
+                        out.push_str(&format!("    if({original}.len) {{ memcpy(cells,{original}.data,{original}.len*sizeof(*{original}.data)); }} {row}.len={original}.len;\n"));
+                    }
                 } else {
                     out.push_str(&format!(
                         "    {destination}.data[index]={source}.data[index];\n"
                     ));
                 }
-                out.push_str(&format!("    {destination}.len++;\n  }}\n  }}\n"));
+                if !crate::ir::task::flat_array(element) {
+                    out.push_str(&format!("    {destination}.len++;\n"));
+                }
+                out.push_str("  }\n  }\n");
             }
             TaskOp::ArrayLen { dst, src } => {
                 out.push_str(&format!(
@@ -3751,7 +3929,198 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
             } => {
                 let destination = self.place(*dst);
                 match operation {
-                    TaskCollectionOperation::Concat => {
+                    TaskCollectionOperation::MapField => {
+                        let source = source.ok_or_else(|| unsupported("map field receiver"))?;
+                        let key = self.place(other.ok_or_else(|| unsupported("map field key"))?);
+                        let IrType::Named(name) = self.slot_type(source)? else {
+                            return Err(unsupported("map object layout"));
+                        };
+                        let layout = self
+                            .layouts
+                            .structs
+                            .iter()
+                            .find(|l| l.name == *name)
+                            .ok_or_else(|| unsupported("map object layout"))?;
+                        let object = self.place(source);
+                        for field in &layout.fields {
+                            out.push_str(&format!(
+                                "  if (ku_string_equal({key},{})) {{\n",
+                                c_static_utf8_string(&field.name)
+                            ));
+                            self.emit_record_field_clone(
+                                out,
+                                &field.ty,
+                                &format!("{object}.{}", super::c_ident(&field.name)),
+                                &destination,
+                            )?;
+                            out.push_str("  } else ");
+                        }
+                        // Reserve the full error string once, then shift the
+                        // key over the last quote. Preserve the ordinary
+                        // required-index diagnostic, including its key.
+                        out.push_str(&format!("{{\n    KuString message={{0}};\n    uint32_t status=ku_task_host_concat_string((KuTaskAdapterHostV1*)clock->host,{},{key},&message);\n",
+                            c_static_utf8_string("object has no key ''")));
+                        self.emit_string_allocation_check(out, "status")?;
+                        out.push_str(&format!("    if ({key}.len) memmove(message.ptr+message.len-{key}.len-1u,message.ptr+message.len-{key}.len,{key}.len);\n    message.ptr[message.len-1u]=39u;\n    if(cleanup)ku_string_drop(&message);\n"));
+                        self.emit_runtime_error(
+                            out,
+                            &format!(
+                                "ku_error_make({},{},message)",
+                                c_static_utf8_string("object"),
+                                c_static_utf8_string("missing_key")
+                            ),
+                        )?;
+                        out.push_str("  }\n");
+                        self.set_init(out, *dst, true);
+                    }
+                    TaskCollectionOperation::MapBuffer => {
+                        let input = self.place(source.ok_or_else(|| unsupported("map input"))?);
+                        let IrType::Array(element) = self.slot_type(*dst)? else {
+                            return Err(unsupported("map result"));
+                        };
+                        out.push_str(&format!("  {{ size_t count={input}.len; void* data=NULL; uint32_t allocated=ku_task_host_allocate_array((KuTaskAdapterHostV1*)clock->host,count,sizeof({}),&data);\n",c_type(element)?));
+                        self.emit_array_allocation_check(out, "allocated")?;
+                        let initialized = if crate::ir::task::element_needs_move(element) {
+                            "0"
+                        } else {
+                            "count"
+                        };
+                        out.push_str(&format!(
+                            "  {destination}=({}){{{initialized},data,count}}; }}\n",
+                            c_type(self.slot_type(*dst)?)?
+                        ));
+                        self.set_init(out, *dst, true);
+                    }
+                    TaskCollectionOperation::Time(method) => {
+                        use crate::ir::task::TaskTime;
+                        match method {
+                            TaskTime::SteadyMillis
+                            | TaskTime::Instant
+                            | TaskTime::Now
+                            | TaskTime::UnixNow => {
+                                let expr = match method {
+                                    TaskTime::SteadyMillis => "ku_time_steady_millis()",
+                                    TaskTime::Instant => "ku_time_instant()",
+                                    TaskTime::Now => "ku_time_now_millis()",
+                                    _ => "(ku_time_now_millis() / INT64_C(1000))",
+                                };
+                                out.push_str(&format!("  {destination}={expr};\n"));
+                                self.set_init(out, *dst, true);
+                            }
+                            TaskTime::FromUnix | TaskTime::FromMillis => {
+                                let value = self
+                                    .place(source.ok_or_else(|| unsupported("missing timestamp"))?);
+                                if *method == TaskTime::FromUnix {
+                                    out.push_str("  { int64_t millis;\n");
+                                    self.emit_time_guard(
+                                        out,
+                                        state,
+                                        &format!("ku_int_mul({value}, INT64_C(1000), &millis) != KU_INT_OK"),
+                                        "time calculation overflow",
+                                    )?;
+                                } else {
+                                    out.push_str(&format!("  {{ int64_t millis={value};\n"));
+                                    self.emit_time_guard(
+                                        out,
+                                        state,
+                                        super::time::MILLIS_OUTSIDE_RANGE,
+                                        "time millis outside supported range",
+                                    )?;
+                                }
+                                out.push_str(&format!(
+                                    "  {destination}=(KuTime){{KU_TIME_TAG, millis}}; }}\n"
+                                ));
+                                self.set_init(out, *dst, true);
+                            }
+                            TaskTime::Unix | TaskTime::Millis | TaskTime::Elapsed => {
+                                let value = self.place(
+                                    source.ok_or_else(|| unsupported("missing Time value"))?,
+                                );
+                                let read = format!("ku_time_value_millis({value})");
+                                if *method == TaskTime::Elapsed {
+                                    self.emit_time_guard(
+                                        out,
+                                        state,
+                                        &format!("ku_int_sub(ku_time_now_millis(), {read}, &{destination}) != KU_INT_OK"),
+                                        "time calculation overflow",
+                                    )?;
+                                } else {
+                                    // C11 signed division truncates toward zero even before 1970.
+                                    let unit = if *method == TaskTime::Unix {
+                                        " / INT64_C(1000)"
+                                    } else {
+                                        ""
+                                    };
+                                    out.push_str(&format!("  {destination}={read}{unit};\n"));
+                                }
+                                self.set_init(out, *dst, true);
+                            }
+                            TaskTime::Compare => {
+                                let a = self
+                                    .place(source.ok_or_else(|| unsupported("missing left Time"))?);
+                                let b = self
+                                    .place(other.ok_or_else(|| unsupported("missing right Time"))?);
+                                out.push_str(&format!("  {{ int64_t left=ku_time_value_millis({a}), right=ku_time_value_millis({b});\n  {destination}=(left>right)-(left<right); }}\n"));
+                                self.set_init(out, *dst, true);
+                            }
+                            TaskTime::IsLeap => {
+                                let year =
+                                    self.place(source.ok_or_else(|| unsupported("missing year"))?);
+                                out.push_str(&format!(
+                                    "  {destination}=__ku_time_is_leap({year});\n"
+                                ));
+                                self.set_init(out, *dst, true);
+                            }
+                            TaskTime::DaysInMonth => {
+                                let year =
+                                    self.place(source.ok_or_else(|| unsupported("missing year"))?);
+                                let month =
+                                    self.place(other.ok_or_else(|| unsupported("missing month"))?);
+                                // Invalid dates can allocate an owned diagnostic.
+                                // Reserve first, then reconcile the live Result
+                                // even on cancellation or a rejected allocation.
+                                self.emit_text_result(
+                                    out,
+                                    *dst,
+                                    &format!("__ku_time_days_in_month({year}, {month})"),
+                                )?;
+                            }
+                        }
+                    }
+                    TaskCollectionOperation::Math(id) => {
+                        let &(method, _) = crate::stdlib::math::OPERATIONS
+                            .get(*id as usize)
+                            .ok_or_else(|| unsupported("unknown Task math operation"))?;
+                        let args = source
+                            .iter()
+                            .chain(other.iter())
+                            .map(|v| self.place(*v))
+                            .collect::<Vec<_>>();
+                        let expr = super::math_expression(method, &args)?;
+                        out.push_str(&format!("  {destination}={expr};\n"));
+                        self.set_init(out, *dst, true);
+                    }
+                    TaskCollectionOperation::Text(method) => {
+                        let input = self.place(source.ok_or_else(|| unsupported("text receiver"))?);
+                        let arg = other
+                            .map(|id| self.place(id))
+                            .unwrap_or_else(|| "(KuString){0}".to_owned());
+                        let expr=match method {
+                            TaskText::Slice|TaskText::Replace=>return Err(unsupported("missing text span operands")),
+                            TaskText::Trim => format!("ku_string_unicode_trim({input})"),
+                            TaskText::Lower => format!("ku_string_unicode_lower({input})"),
+                            TaskText::Upper => format!("ku_string_unicode_upper({input})"),
+                            TaskText::ParseInt => format!("ku_string_parse_int({input})"),
+                            TaskText::ParseFloat => format!("ku_string_parse_float({input})"),
+                            TaskText::StartsWith => format!("ku_string_starts_with({input},{arg})"),
+                            TaskText::EndsWith => format!("ku_string_ends_with({input},{arg})"),
+                            TaskText::IndexOf => format!("ku_task_text_index(cleanup?NULL:__ku_text_host,{input},{arg})"),
+                            TaskText::Join => format!("ku_task_text_join(cleanup?NULL:__ku_text_host,{input},{arg})"),
+                            TaskText::Split | TaskText::Lines | TaskText::Chars => format!("ku_task_text_parts(cleanup?NULL:__ku_text_host,{input},{arg},{},{})",*method==TaskText::Lines,*method==TaskText::Chars),
+                        };
+                        self.emit_text_result(out, *dst, &expr)?;
+                    }
+                    TaskCollectionOperation::Concat | TaskCollectionOperation::Push => {
                         let left_slot = source.ok_or_else(|| unsupported("concat source"))?;
                         let right_slot = other.ok_or_else(|| unsupported("concat other"))?;
                         let left = self.place(left_slot);
@@ -3759,7 +4128,17 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
                         let IrType::Array(element) = self.slot_type(*dst)? else {
                             return Err(unsupported("concat type"));
                         };
-                        out.push_str(&format!("  if ({left}.len>SIZE_MAX-{right}.len || {left}.len+{right}.len>10000u) {{\n"));
+                        // Push shares concat's checked allocation and initialized-prefix
+                        // cleanup. Read the tail value directly, never as a temporary array.
+                        let (tail_len, tail) = if *operation == TaskCollectionOperation::Push {
+                            ("1u".to_owned(), right)
+                        } else {
+                            (
+                                format!("{right}.len"),
+                                format!("{right}.data[index-{left}.len]"),
+                            )
+                        };
+                        out.push_str(&format!("  if ({left}.len>SIZE_MAX-{tail_len} || {left}.len+{tail_len}>10000u) {{\n"));
                         self.emit_runtime_error(
                             out,
                             &format!(
@@ -3769,7 +4148,7 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
                                 c_static_utf8_string("native Task array size limit exceeded")
                             ),
                         )?;
-                        out.push_str(&format!("  }}\n  {{ size_t count={left}.len+{right}.len; void* data=NULL; uint32_t allocated=ku_task_host_allocate_array((KuTaskAdapterHostV1*)clock->host,count,sizeof({}),&data);\n",c_type(element)?));
+                        out.push_str(&format!("  }}\n  {{ size_t count={left}.len+{tail_len}; void* data=NULL; uint32_t allocated=ku_task_host_allocate_array((KuTaskAdapterHostV1*)clock->host,count,sizeof({}),&data);\n",c_type(element)?));
                         self.emit_array_allocation_check(out, "allocated")?;
                         out.push_str(&format!(
                             "  {destination}=({}){{0,data,count}};\n",
@@ -3777,7 +4156,7 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
                         ));
                         self.set_init(out, *dst, true);
                         out.push_str("  for (size_t index=0;index<count;index++) {\n");
-                        let value = format!("(index<{left}.len ? {left}.data[index] : {right}.data[index-{left}.len])");
+                        let value = format!("(index<{left}.len ? {left}.data[index] : {tail})");
                         if element.as_ref() == &IrType::Str {
                             out.push_str(&format!("    uint32_t cloned=ku_task_host_clone_string((KuTaskAdapterHostV1*)clock->host,{value},&{destination}.data[index]);\n"));
                             self.emit_array_allocation_check(out, "cloned")?;
@@ -3906,6 +4285,41 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
                 out.push_str(&format!("  {}=(int64_t)({length});\n", self.place(*dst)));
                 self.set_init(out, *dst, true);
             }
+            TaskOp::TextSpan {
+                dst,
+                source,
+                left,
+                right,
+                kind,
+            } => {
+                let input = self.place(*source);
+                let a = self.place(*left);
+                let b = self.place(*right);
+                let result = self.place(*dst);
+                match kind {
+                    TaskSpan::TrimStep | TaskSpan::TrimCopy => {
+                        out.push_str(&format!("  if (!ku_task_text_edges({input},{a},{b})) {{frame->header.running=0;return KU_TASK_FRAME_INVALID_STATE;}}\n"));
+                        if *kind == TaskSpan::TrimStep {
+                            out.push_str(&format!(
+                                "  {result}=ku_task_text_trim_step({input},&{a},&{b});\n"
+                            ));
+                        } else {
+                            out.push_str(&format!("  {{ size_t n={input}.len-(size_t){a}-(size_t){b}; KuString piece=ku_string_static(n?{input}.ptr+{a}:NULL,n); uint32_t status=ku_task_host_concat_string((KuTaskAdapterHostV1*)clock->host,piece,(KuString){{0}},&{result});\n"));
+                            self.emit_string_allocation_check(out, "status")?;
+                            out.push_str("  }\n");
+                        }
+                        self.set_init(out, *dst, true);
+                    }
+                    TaskSpan::Slice | TaskSpan::Replace => {
+                        let symbol = if *kind == TaskSpan::Slice {
+                            "slice"
+                        } else {
+                            "replace"
+                        };
+                        self.emit_text_result(out,*dst,&format!("ku_task_text_{symbol}(cleanup?NULL:__ku_text_host,{input},{a},{b})"))?;
+                    }
+                }
+            }
             TaskOp::StringContainsStep {
                 dst,
                 haystack,
@@ -3972,6 +4386,23 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
                 out.push_str("  }\n");
                 self.set_init(out, *dst, true);
             }
+            TaskOp::ArrayStore {
+                array,
+                index,
+                value,
+            } => {
+                let a = self.place(*array);
+                let i = self.place(*index);
+                let v = self.place(*value);
+                let ty = self.slot_type(*value)?;
+                if crate::ir::task::element_needs_move(ty) {
+                    let moved = c_move_value(ty, &v)?;
+                    out.push_str(&format!("  if({i}<0 || (uint64_t){i}!={a}.len || {a}.len>={a}.capacity) {{frame->header.running=0;return KU_TASK_FRAME_INVALID_STATE;}}\n  {a}.data[{a}.len++]={moved};\n"));
+                    self.set_init(out, *value, false);
+                } else {
+                    out.push_str(&format!("  if({i}<0 || (uint64_t){i}>={a}.len) {{frame->header.running=0;return KU_TASK_FRAME_INVALID_STATE;}}\n  {a}.data[{i}]={v};\n"));
+                }
+            }
             TaskOp::ArrayTake { dst, array, index } => {
                 let source = self.place(*array);
                 let index = self.place(*index);
@@ -3988,20 +4419,88 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
                     ),
                 )?;
                 out.push_str("  }\n");
-                let value = if self.slot_type(*dst)? == &IrType::Str {
-                    c_move_value(&IrType::Str, &format!("{source}.data[{index}]"))?
+                let element = self.slot_type(*dst)?;
+                let value = if crate::ir::task::element_needs_move(element) {
+                    c_move_value(element, &format!("{source}.data[{index}]"))?
                 } else {
                     format!("{source}.data[{index}]")
                 };
                 out.push_str(&format!("  {}={value};\n", self.place(*dst)));
                 self.set_init(out, *dst, true);
             }
+            TaskOp::ArrayRead { dst, array, index } => {
+                let a = self.place(*array);
+                let i = self.place(*index);
+                let result = self.place(*dst);
+                out.push_str(&format!("  if ({i}<0 || (uint64_t){i}>={a}.len) {{\n"));
+                self.emit_runtime_error(
+                    out,
+                    &format!(
+                        "ku_error_make({},{},{})",
+                        c_static_utf8_string("array"),
+                        c_static_utf8_string("index_out_of_bounds"),
+                        c_static_utf8_string("array index out of bounds")
+                    ),
+                )?;
+                out.push_str("  }\n");
+                if self.slot_type(*dst)? == &IrType::Str && self.owns_slot(*dst) {
+                    out.push_str(&format!("  {{ uint32_t copied=ku_task_host_clone_string((KuTaskAdapterHostV1*)clock->host,{a}.data[{i}],&{result});\n"));
+                    self.emit_string_allocation_check(out, "copied")?;
+                    out.push_str("  }\n");
+                } else if let IrType::Result(payload) = self.slot_type(*dst)? {
+                    // Publish a valid zero prefix before a possible field
+                    // allocation. A later rejection drops the active arm only.
+                    let src = format!("{a}.data[{i}]");
+                    out.push_str(&format!(
+                        "  {result}={};\n  {result}.ok={src}.ok;\n",
+                        c_zero_initializer(self.slot_type(*dst)?)?
+                    ));
+                    self.set_init(out, *dst, true);
+                    out.push_str(&format!("  if ({src}.ok) {{\n"));
+                    self.emit_record_field_clone(
+                        out,
+                        payload,
+                        &format!("{src}.value"),
+                        &format!("{result}.value"),
+                    )?;
+                    out.push_str("  } else {\n");
+                    for key in ["domain", "code", "message"] {
+                        self.emit_record_field_clone(
+                            out,
+                            &IrType::Str,
+                            &format!("{src}.error.{key}"),
+                            &format!("{result}.error.{key}"),
+                        )?;
+                    }
+                    out.push_str("  }\n");
+                    return out.check();
+                } else if matches!(self.slot_type(*dst)?,IrType::Nullable(inner) if **inner==IrType::Str)
+                {
+                    // Apply exactly the same ownership and allocation gate as
+                    // reading an optional string field. Null has no active payload.
+                    out.push_str(&format!(
+                        "  {result}={};\n",
+                        c_zero_initializer(self.slot_type(*dst)?)?
+                    ));
+                    self.emit_record_field_clone(
+                        out,
+                        self.slot_type(*dst)?,
+                        &format!("{a}.data[{i}]"),
+                        &result,
+                    )?;
+                } else {
+                    out.push_str(&format!("  {result}={a}.data[{i}];\n"));
+                }
+                self.set_init(out, *dst, true);
+            }
             TaskOp::ArrayTryGet { dst, array, index } => {
                 let IrType::Array(element) = self.slot_type(*array)? else {
                     return Err(unsupported("ArrayTryGet source"));
                 };
-                if !matches!(element.as_ref(), IrType::Int | IrType::Bool | IrType::Str)
-                    || self.slot_type(*index)? != &IrType::Int
+                if !matches!(
+                    element.as_ref(),
+                    IrType::Int | IrType::Bool | IrType::Str | IrType::Float
+                ) || self.slot_type(*index)? != &IrType::Int
                     || self.slot_type(*dst)? != &IrType::Result(element.clone())
                 {
                     return Err(unsupported("ArrayTryGet value types"));
@@ -4426,12 +4925,25 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
                 let (function, consumes) = match operation {
                     TaskJsonOperation::Encode => ("encode", false),
                     TaskJsonOperation::Get => ("get", false),
+                    TaskJsonOperation::GetOr(default) => {
+                        let key = key.ok_or_else(|| unsupported("missing object lookup key"))?;
+                        return self.emit_object_default(out, *dst, *source, key, *default);
+                    }
+                    TaskJsonOperation::RequiredGet => {
+                        let key = key.ok_or_else(|| unsupported("missing Task projection key"))?;
+                        return self.emit_required_object_field(out, *dst, *source, key);
+                    }
                     TaskJsonOperation::Take => ("take", true),
                     TaskJsonOperation::AsInt => ("as_int", true),
                     TaskJsonOperation::AsStr => ("as_str", true),
                 };
                 let argument = if consumes {
                     format!("&{}", self.place(*source))
+                } else if *operation == TaskJsonOperation::Encode
+                    && crate::ir::task::json_scalar(self.slot_type(*source)?)
+                {
+                    // Encoding borrows until the prepaid writer returns.
+                    super::ku_value_wrap(self.slot_type(*source)?, &self.place(*source))?
                 } else {
                     self.place(*source)
                 };
@@ -4583,7 +5095,31 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
             }
             TaskOp::Print { value, newline } => {
                 let place = self.place(*value);
-                let expression = match self.slot_type(*value)? {
+                let print_type = self.slot_type(*value)?;
+                let expression = match print_type {
+                    IrType::Array(_) if crate::ir::task::array_layers(print_type) >= 2 => {
+                        out.push_str("  { int print_failed=0;\n");
+                        Self::emit_nested_print(out, print_type, &place, 0)?;
+                        "print_failed".to_owned()
+                    }
+                    IrType::Array(element) if crate::ir::task::flat_array(print_type) => {
+                        let item = format!("({place}).data[print_index]");
+                        let output = match element.as_ref() {
+                            IrType::Int => format!("ku_output_printf(\"%lld\",(long long){item})"),
+                            IrType::Bool => {
+                                format!("ku_output_write({item}?\"true\":\"false\",{item}?4u:5u)")
+                            }
+                            IrType::Str => format!("ku_output_write({item}.ptr,{item}.len)"),
+                            IrType::Float => format!("ku_task_print_float({item})"),
+                            _ => unreachable!("verified flat row"),
+                        };
+                        // Stream a borrowed row directly, retaining the existing Task
+                        // write-error unwind and avoiding an allocated display string.
+                        out.push_str(&format!(
+                            "  {{ int print_failed=ku_output_write(\"[\",1u)<0;\n  for(size_t print_index=0;!print_failed && print_index<({place}).len;print_index++) {{\n    print_failed=(print_index && ku_output_write(\", \",2u)<0) || {output}<0;\n  }}\n"
+                        ));
+                        "print_failed || ku_output_write(\"]\",1u)<0".to_owned()
+                    }
                     IrType::Nullable(inner) => {
                         let payload = match inner.as_ref() {
                             IrType::Int => format!("ku_output_printf(\"%lld\",(long long){place}.value) < 0"),
@@ -4602,6 +5138,33 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
                     ),
                     IrType::Null => "ku_output_write(\"null\",4u) < 0".to_string(),
                     IrType::Str => format!("ku_output_write({place}.ptr,{place}.len) < 0"),
+                    IrType::Float => format!("ku_task_print_float({place}) < 0"),
+                    ty if crate::ir::task::json_value_type(ty) => format!(
+                        "({place}.tag==KU_STR ? ku_output_write({place}.as.s.ptr,{place}.as.s.len) : \
+                         {place}.tag==KU_INT ? ku_output_printf(\"%lld\",(long long){place}.as.i) : \
+                         {place}.tag==KU_FLOAT ? ku_output_printf(\"%.17g\",{place}.as.f) : \
+                         {place}.tag==KU_BOOL ? ku_output_write({place}.as.b?\"true\":\"false\",{place}.as.b?4u:5u) : \
+                         {place}.tag==KU_OBJECT ? ku_output_write(\"[object]\",8u) : \
+                         {place}.tag==KU_ARRAY ? ku_output_write(\"[array]\",7u) : ku_output_write(\"null\",4u)) < 0"
+                    ),
+                    ty if crate::ir::task_lower::sums::valid_layout(ty, self.layouts) => {
+                        use crate::ir::task_lower::sums::{mask, BOOL, FLOAT, INT, NIL, STR};
+                        let mask = mask(ty).expect("validated Task sum");
+                        let arms = [
+                            (INT,format!("ku_output_printf(\"%lld\",(long long){place}.integer)")),
+                            (BOOL,format!("ku_output_write({place}.boolean?\"true\":\"false\",{place}.boolean?4u:5u)")),
+                            (STR,format!("ku_output_write({place}.text.ptr,{place}.text.len)")),
+                            (NIL,"ku_output_write(\"null\",4u)".to_owned()),
+                            (FLOAT,format!("ku_task_print_float({place}.real)")),
+                        ];
+                        let mut body = String::from("-1");
+                        for (tag, write) in arms {
+                            if mask & tag != 0 {
+                                body = format!("{place}.tag=={tag} ? {write} : {body}")
+                            }
+                        }
+                        format!("({body}) < 0")
+                    }
                     _ => return Err(unsupported("Task print requires primitive value")),
                 };
                 out.push_str(&format!(
@@ -4614,6 +5177,9 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
                 ));
                 self.emit_runtime_error(out,"ku_error_make(ku_string_static((const uint8_t*)\"io\",2),ku_string_static((const uint8_t*)\"write_failed\",12),ku_string_static((const uint8_t*)\"output write failed\",19))")?;
                 out.push_str("  }\n");
+                if crate::ir::task::frame_array(print_type) {
+                    out.push_str("  }\n");
+                }
             }
         }
         Ok(())
@@ -4647,6 +5213,75 @@ static uint32_t {prefix}_scope_timeout(void* storage, size_t bytes, uint32_t abi
         self.emit_runtime_error(out,&format!("ku_error_make({},{status}==KU_TASK_DRIVER_LIMIT ? {} : {},{status}==KU_TASK_DRIVER_LIMIT ? {} : {})",c_static_utf8_string("task"),c_static_utf8_string("memory_limit"),c_static_utf8_string("out_of_memory"),c_static_utf8_string("native Task allocation budget exceeded"),c_static_utf8_string("native Task allocation failed")))?;
         out.push_str(&format!("  }}\n  if ({status}!=KU_TASK_DRIVER_OK) {{ frame->header.running=0; return KU_TASK_FRAME_INVALID_STATE; }}\n"));
         Ok(())
+    }
+
+    // Stream the live prefix without cloning rows or materializing a display
+    // string. The caller flushes once and takes the normal I/O error edge.
+    fn emit_nested_print(
+        out: &mut COutput,
+        ty: &IrType,
+        place: &str,
+        depth: usize,
+    ) -> KuResult<()> {
+        if let IrType::Array(inner) = ty {
+            let i = format!("print_layer_{depth}");
+            out.push_str(&format!("  print_failed=ku_output_write(\"[\",1u)<0;\n  for(size_t {i}=0;!print_failed && {i}<({place}).len;{i}++) {{\n    if ({i} && ku_output_write(\", \",2u)<0) {{ print_failed=1; break; }}\n"));
+            Self::emit_nested_print(out, inner, &format!("({place}).data[{i}]"), depth + 1)?;
+            out.push_str("  }\n  print_failed=print_failed || ku_output_write(\"]\",1u)<0;\n");
+        } else {
+            let write = match ty {
+                IrType::Int => format!("ku_output_printf(\"%lld\",(long long){place})"),
+                IrType::Bool => {
+                    format!("ku_output_write({place}?\"true\":\"false\",{place}?4u:5u)")
+                }
+                IrType::Str => format!("ku_output_write({place}.ptr,{place}.len)"),
+                IrType::Float => format!("ku_task_print_float({place})"),
+                _ => return Err(unsupported("nested array print leaf")),
+            };
+            out.push_str(&format!("    print_failed={write}<0;\n"));
+        }
+        out.check()
+    }
+
+    // Only explicit .clone() reaches this path. Publish each child's
+    // initialized header before its first fallible write, so reconciliation
+    // and cancellation can always walk the initialized prefix.
+    fn emit_nested_clone(
+        &self,
+        out: &mut COutput,
+        element: &IrType,
+        source: &str,
+        destination: &str,
+        depth: usize,
+    ) -> KuResult<()> {
+        let index = format!("deep_index_{depth}");
+        let src = format!("{source}.data[{index}]");
+        let dst = format!("{destination}.data[{index}]");
+        out.push_str(&format!(
+            "  for(size_t {index}=0; {index}<{source}.len; {index}++) {{\n"
+        ));
+        match element {
+            IrType::Array(inner) => {
+                out.push_str(&format!("    void* child=NULL; uint32_t reserved=ku_task_host_allocate_array((KuTaskAdapterHostV1*)clock->host,{src}.len,sizeof({}),&child);\n", c_type(inner)?));
+                self.emit_array_allocation_check(out, "reserved")?;
+                out.push_str(&format!(
+                    "    {dst}=({}){{0,child,{src}.len}}; {destination}.len++;\n",
+                    c_type(element)?
+                ));
+                self.emit_nested_clone(out, inner, &src, &dst, depth + 1)?;
+            }
+            IrType::Str => {
+                out.push_str(&format!("    uint32_t cloned=ku_task_host_clone_string((KuTaskAdapterHostV1*)clock->host,{src},&{dst});\n"));
+                self.emit_array_allocation_check(out, "cloned")?;
+                out.push_str(&format!("    {destination}.len++;\n"));
+            }
+            IrType::Int | IrType::Bool => {
+                out.push_str(&format!("    {dst}={src}; {destination}.len++;\n"))
+            }
+            _ => return Err(unsupported("nested array clone leaf")),
+        }
+        out.push_str("  }\n");
+        out.check()
     }
 
     fn emit_array_allocation_check(&self, out: &mut COutput, status: &str) -> KuResult<()> {
@@ -4972,7 +5607,8 @@ static uint32_t {prefix}_finish_finally(void* storage, size_t bytes, uint32_t ab
 }
 
 fn require_slot_type(ty: &IrType) -> KuResult<()> {
-    if crate::ir::task::error_type(ty)
+    if crate::ir::task::local_time_type(ty)
+        || crate::ir::task::error_type(ty)
         || crate::ir::task::local_bytes_type(ty)
         || crate::ir::task::local_net_type(ty)
         || crate::ir::task::http_type(ty)
@@ -4986,9 +5622,9 @@ fn require_slot_type(ty: &IrType) -> KuResult<()> {
     }
     match ty {
         IrType::Nullable(inner) if crate::ir::task::nullable_leaf(ty) => require_slot_type(inner),
-        IrType::Int | IrType::Bool | IrType::Null | IrType::Str => Ok(()),
+        IrType::Float | IrType::Int | IrType::Bool | IrType::Null | IrType::Str => Ok(()),
         IrType::Array(_)
-            if crate::ir::task::flat_array(ty) || crate::ir::task::pg_params_array(ty) =>
+            if crate::ir::task::stored_array(ty) || crate::ir::task::pg_params_array(ty) =>
         {
             Ok(())
         }
@@ -5000,7 +5636,7 @@ fn require_slot_type(ty: &IrType) -> KuResult<()> {
 }
 
 fn require_result_type(ty: &IrType) -> KuResult<()> {
-    if matches!(ty, IrType::Result(inner) if matches!(**inner, IrType::Int | IrType::Bool | IrType::Null | IrType::Str) || crate::ir::task::flat_array(inner) || crate::ir::task::http_response_type(inner) || crate::ir::task::record_type(inner) || crate::ir::task::enum_name(inner).is_some() || matches!(inner.as_ref(), IrType::Named(name) if name == "__ku_pg_result"))
+    if matches!(ty, IrType::Result(inner) if matches!(**inner, IrType::Float | IrType::Int | IrType::Bool | IrType::Null | IrType::Str) || crate::ir::task::nullable_leaf(inner) || crate::ir::task::frame_array(inner) || crate::ir::task::http_response_type(inner) || crate::ir::task::record_type(inner) || crate::ir::task::enum_name(inner).is_some() || matches!(inner.as_ref(), IrType::Named(name) if name == "__ku_pg_result"))
     {
         Ok(())
     } else {
@@ -5072,11 +5708,11 @@ pub(super) fn empty_value_expr(ty: &IrType, place: &str) -> KuResult<String> {
         IrType::Nullable(_) => Ok(format!("({place}).is_null")),
         IrType::Named(name) if name == "__ku_net_client" => Ok(format!("({place}) == NULL")),
         IrType::Named(name) if name == "__ku_bytes" => Ok(format!("({place}).ptr == NULL && ({place}).len == 0 && ({place}).capacity == 0 && ({place}).storage == 0")),
-        IrType::Int | IrType::Bool | IrType::Null => Ok(format!("({place}) == 0")),
+        IrType::Float | IrType::Int | IrType::Bool | IrType::Null => Ok(format!("({place}) == 0")),
         IrType::Str => Ok(format!(
             "({place}).ptr == NULL && ({place}).len == 0 && ({place}).capacity == 0 && ({place}).storage == 0"
         )),
-        IrType::Array(_) if crate::ir::task::flat_array(ty) || crate::ir::task::pg_params_array(ty) => Ok(format!(
+        IrType::Array(_) if crate::ir::task::stored_array(ty) || crate::ir::task::pg_params_array(ty) => Ok(format!(
             "({place}).data == NULL && ({place}).len == 0 && ({place}).capacity == 0"
         )),
         IrType::Result(inner) => Ok(format!(
@@ -5092,6 +5728,13 @@ pub(super) fn empty_value_expr(ty: &IrType, place: &str) -> KuResult<String> {
 
 fn constant_expr(value: &TaskConstant, ty: &IrType) -> KuResult<String> {
     match value {
+        TaskConstant::FloatBits(bits) => {
+            let value = f64::from_bits(*bits);
+            if !value.is_finite() {
+                return Err(unsupported("nonfinite Task constant"));
+            }
+            Ok(format!("{value:e}"))
+        }
         TaskConstant::Int(i64::MIN) => Ok("INT64_MIN".to_string()),
         TaskConstant::Int(value) => Ok(format!("INT64_C({value})")),
         TaskConstant::Bool(value) => Ok(value.to_string()),

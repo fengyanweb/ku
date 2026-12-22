@@ -1,0 +1,12 @@
+--- a/bootstrap/tools/compiler_driver/build.py
++++ b/bootstrap/tools/compiler_driver/build.py
+@@ -121,5 +121,8 @@
+                 return
+     elif bootstrap_host:
+-        command.append("-pthread")
++        # Stage1 alone is a monolithic temporary compiler. Avoid the heavy
++        # inliner on its 20+ MiB translation unit. Stages 2/3 and application
++        # builds are always linked from separate strict C11 -O2 providers.
++        command = [cc, "-std=c11", "-O1", "-fno-inline-functions", "-pthread"]
+     run([*command, source, "-o", name, *libraries], cwd)
+     if os.name == "nt" and bootstrap_host:

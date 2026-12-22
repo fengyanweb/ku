@@ -1,0 +1,139 @@
+// Describe only the typed boundary of the checked immediate-await subset.
+// The runtime pack itself has no knowledge of this program or its identifiers.
+import { Op } from "./numeric.ku"
+import { Lookup } from "./products_types.ku"
+import { ClientResult, ClientType, ClientMember } from "./http_async_types.ku"
+import { TaskProgramFacts } from "./http_async.ku"
+import { TaskOrdinal, TaskOutput } from "./task_abi.ku"
+import { FrameBare, FrameName } from "./frame_slots.ku"
+import { HostValueType } from "./frame_storage.ku"
+
+struct HostShape {
+    network:bool
+    objects:bool
+    count:int
+    entry:int
+    custom:int
+    declarations:str
+    members:str
+    checks:str
+    drops:str
+    failures:str
+    prototypes:str
+    cases:str
+    instances:str
+}
+
+struct OutputCheck {
+    text:str
+    remaining:int
+}
+
+// Mirror the typed-empty contract. An inactive nullable never reads its
+// payload. A present zero-valued nullable is also a legal vacant output.
+fn vacancy(&ops:[Op],&ty:str,place:str,depth:int,left:int):OutputCheck! {
+    if (depth>24 || left<0) fail "task host output shape"
+    path="("+place+")"
+    if (ty=="int" || ty=="null" || ty=="bool") return ok(OutputCheck{text:path+" == 0",remaining:left})
+    if (ty=="str") {
+        test=path.clone()+".ptr == NULL && "+path.clone()+".len == 0 && "
+        test+=path.clone()+".capacity == 0 && "+path+".storage == 0"
+        return ok(OutputCheck{text:test,remaining:left})
+    }
+    if (ty.contains("|")) {
+        inner=vacancy(ops,FrameBare(ty)?,path.clone()+".value",depth+1,left)?
+        test=path+".is_null || ("+inner.text+")"
+        return ok(OutputCheck{text:test,remaining:inner.remaining})
+    }
+    at=Lookup(ops,ty)
+    if (at<0 || ops[at].kind!="Struct") fail "task host unsupported record"
+    remaining=left
+    result=""
+    for field in ops[at].args.clone() {
+        key=FrameName(ops[field].text)?
+        member=ClientMember(ops,ty,key)?
+        item=vacancy(ops,member,path.clone()+"."+key,depth+1,remaining-1)?
+        remaining=item.remaining
+        if (result!="") result+=" && "
+        result+="("+item.text+")"
+    }
+    if (result=="") result="1"
+    return ok(OutputCheck{text:result,remaining:remaining})
+}
+
+fn registerOutcome(seed:HostShape,&ops:[Op],task:int):HostShape! {
+    s=seed
+    result=ClientResult(ops,task)?
+    item=TaskOutput(ops,task)?
+    field=item.member
+    symbol=item.kind
+    if (s.custom==0) s.declarations+="#define KU_TASK_RECORD_OUTCOMES 1\n"
+    s.custom+=1
+    s.declarations+="enum { "+symbol.clone()+"="+str(s.custom+8)+"u };\n"
+    s.members+="          KuResult_"+item.suffix.clone()+" "+field.clone()+";\n"
+    empty=vacancy(ops,result,"output->value."+field.clone()+".value",0,64)?
+    prefix="    case "+symbol.clone()+": "
+    s.checks+=prefix.clone()+"if (output->value."+field.clone()+".ok || !("+empty.text
+        +")) return 0; error=&output->value."+field.clone()+".error; break;\n"
+    s.drops+=prefix.clone()+"ku_result_drop_"+item.suffix+"(&output->value."+field.clone()+"); break;\n"
+    s.failures+="  "+prefix+"output->value."+field+".error=error; break;\n"
+    if (s.checks.byte_len()>262144) fail "task host excessive output"
+    return ok(s)
+}
+
+fn startPrototypes(&ops:[Op],task:int,id:str):str! {
+    inputs=""
+    for i in ops[task].args.len()-1 {
+        p=ops[task].args[i]
+        ty=ClientType(ops,ops[p].args[0],task)?
+        if (ty.contains("|")) fail "task host nullable argument"
+        inputs+=", "+HostValueType(ops,ty)?+"* arg_"+str(i)
+    }
+    inputs+=", KuTaskValueV1* output);\n"
+    fnName="static uint32_t ku_task_"+id
+    return ok(fnName.clone()+"_start_value(KuTaskDriverV1* driver"+inputs.clone()
+        +fnName+"_start_hosted(const KuTaskAdapterHostV1* host"+inputs)
+}
+
+fn HostDeclarations(&ops:[Op]):HostShape! {
+    facts=TaskProgramFacts(ops)?
+    s=HostShape{network:false,objects:false,count:0,entry:-1,custom:0,
+        declarations:"",members:"",checks:"",drops:"",failures:"",prototypes:"",cases:"",instances:""}
+    for i in facts.len() {
+        if (facts[i].action=="http.request.object") s.network=true
+        if (facts[i].action=="headers" || facts[i].action=="config") s.objects=true
+    }
+    if (s.network && !s.objects) fail "task host expects checked request object"
+    registered:[str]=[]
+    for task in ops[ops.len()-1].args.clone() {
+        if (ops[task].kind!="AsyncFunction") continue
+        owner=TaskOrdinal(ops,task)?
+        if (owner!=s.count) fail "task host declaration order"
+        if (ops[task].text=="main") s.entry=owner
+        id=str(owner)
+        s.count+=1
+        value=TaskOutput(ops,task)?
+        kind=value.kind
+        if (kind.starts_with("KU_TASK_OUTCOME_KIND_")) {
+            slot=0
+            for index in registered.len() {
+                if (registered[index]==kind) slot=index+9
+            }
+            if (slot==0) {
+                s=registerOutcome(s,ops,task)?
+                slot=s.custom+8
+                registered=registered.push(kind.clone())
+            }
+            kind=str(slot)+"u"
+        }
+        s.prototypes+=startPrototypes(ops,task,id.clone())?
+        s.cases+="  case "+id.clone()+": if (value->result_kind!="+kind
+            +" || control->context!=(void*)control || control->operations.resume!=ku_task_"+id.clone()
+            +"_resume || control->operations.take_payload!=ku_task_"+id.clone()
+            +"_take_payload) return KU_TASK_DRIVER_INVALID_ARGUMENT; break;\n"
+        s.instances+="  if (maximum_instance < sizeof(KuTaskInstance_"+id.clone()
+            +")) maximum_instance = sizeof(KuTaskInstance_"+id+");\n"
+    }
+    if (s.entry<0) fail "task host missing entry"
+    return ok(s)
+}

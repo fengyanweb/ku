@@ -1,0 +1,366 @@
+// Lower checked json.encode calls with str or [str] operands. Each
+// expression has a statically known C carrier. Temporary owners start empty
+// and are transferred or dropped even if a later operand fails to evaluate.
+import { StringPipeline } from "./string_shapes.ku"
+import { fs, bytes } from "std"
+import { Parent, Count, Split } from "./common.ku"
+import { Lines, Run } from "./host.ku"
+import { Unit, Declaration, ParseUnit } from "./plan.ku"
+import { Op, Operands, Immutable } from "./numeric.ku"
+
+struct StringTraceRow {
+    node:int
+    ty:str
+}
+
+struct Local {
+    name: str
+    ty: str
+    slot: str
+    moved: bool
+}
+
+struct Lower {
+    vars: [Local]
+    head: str
+    code: str
+    tail: str
+    types: str
+    cli: bool
+    ty: str
+    slot: str
+    owned: bool
+}
+
+fn readTree(&file:str): [Op]! {
+    rows:[Op]=[]
+    empty:[Op]=[]
+    offset=0
+    selected=false
+    chunk=Lines(file,offset)?
+    while (chunk!="") {
+        offset+=chunk.byte_len()
+        for line in Split(chunk,"\n") {
+            if (line=="") continue
+            row=json.decode(line)?
+            id=row["id"]?.as_int()?
+            if (id!=rows.len()+1) fail "unexpected JSON operation number"
+            if (id>2048) return ok(empty)
+            kind=row["kind"]?.as_str()?
+            name=row["text"]?.as_str()?
+            args=Operands(row["args"]?,id)?
+            regions=row["regions"]?
+            count=Count(regions,"[")?
+            body:[int]=[]
+            other:[int]=[]
+            if (kind=="Function" && count==1) body=Operands(regions[0]?,id)?
+            else if (count!=0) return ok(empty)
+            if (kind=="Field" && name=="encode" && args.len()==1 &&
+            rows[args[0]].kind=="Variable" && rows[args[0]].text=="json") selected=true
+            rows=rows.push(Op{kind:kind,text:name,args:args,body:body,other:other,
+                value:row["value"]?.as_int()?,start:row["span"]?[0]?.as_int()?})
+        }
+        chunk=Lines(file,offset)?
+    }
+    if (!selected || rows.len()==0 || rows[rows.len()-1].kind!="Program") return ok(empty)
+    return ok(rows)
+}
+
+fn find(&s:Lower,&name:str):int {
+    for i in s.vars.len() {
+        if (s.vars[i].name==name) return i
+    }
+    return -1
+}
+
+fn reserve(state:Lower,ty:str,slot:str):Lower! {
+    s=state
+    ctype="KuProjectionString"
+    if (ty=="array") ctype="KuGuardStringArray"
+    else if (ty=="int") ctype="int64_t"
+    else if (ty!="str") fail "invalid JSON carrier"
+    s.head+=ctype+" "+slot.clone()+"={0};(void)"+slot.clone()+";\n"
+    if (ty!="int") s.tail="ku_sj_drop_"+ty.clone()+"(&"+slot.clone()+");\n"+s.tail
+    s.ty=ty
+    s.slot=slot
+    s.owned=true
+    return ok(s)
+}
+
+fn take(&ty:str,&to:str,&src:str):str {
+    if (ty=="int") return to.clone()+"="+src.clone()+";\n"
+    return "ku_sj_take_"+ty.clone()+"(&"+to.clone()+",&"+src.clone()+");\n"
+}
+
+fn checkedCall(&ops:[Op],at:int,state:Lower,depth:int):Lower! {
+    s=state
+    i=ops[at].args[0]
+    call=ops[i].clone()
+    if (call.kind!="Call" || call.args.len()==0) fail "expected a checked JSON call"
+    field=ops[call.args[0]].clone()
+    if (field.kind!="Field" || field.args.len()!=1) fail "invalid checked call"
+    owner=ops[field.args[0]].clone()
+    if (owner.kind!="Variable" || find(s,owner.text)>=0) fail "invalid or shadowed module"
+    dest="e"+str(at)
+    if (owner.text=="cli" && field.text=="args" && call.args.len()==1) {
+        s=reserve(s,"array",dest.clone())?
+        s.cli=true
+        s.code+="{KuBootstrapResultStringArray a=KuBootstrapCliArgs();"
+        s.code+="if(!a.ok){result.ok=false;result.error=a.error;goto leave;}"
+        s.code+=dest+"=a.value;}\n"
+        return ok(s)
+    }
+    if (owner.text!="json" || field.text!="encode" || call.args.len()!=2) fail "expected json.encode(value)?"
+    // Encoding is a borrow. A named array may be serialized repeatedly.
+    s=expr(ops,call.args[1],s,false,depth+1)?
+    args=""
+    if (s.ty=="array") args=s.slot.clone()+".data,"+s.slot.clone()+".len,true"
+    else if (s.ty=="str") args="&"+s.slot.clone()+",1,false"
+    else fail "expected a string or string array to encode"
+    cleanup=""
+    if (s.owned) cleanup="ku_sj_drop_"+s.ty.clone()+"(&"+s.slot.clone()+");\n"
+    s=reserve(s,"str",dest.clone())?
+    s.code+="result=ku_sj_encode("+args+",&"+dest+");if(!result.ok)goto leave;\n"+cleanup
+    return ok(s)
+}
+
+fn expr(&ops:[Op],i:int,state:Lower,consume:bool,depth:int):Lower! {
+    if (depth>64) fail "JSON expression nesting limit"
+    s=state
+    op=ops[i].clone()
+    id="e"+str(i)
+    n=op.args.len()
+    if (op.kind=="TryUnwrap" && n==1) return checkedCall(ops,i,s,depth)
+    if (op.kind=="Variable") {
+        prior=find(s,op.text)
+        if (prior<0) fail "unbound JSON operand '"+op.text+"'"
+        if (s.vars[prior].moved) fail "use of moved value '"+op.text+"'"
+        ty=s.vars[prior].ty.clone()
+        src=s.vars[prior].slot.clone()
+        if (consume && ty!="int") {
+            s=reserve(s,ty.clone(),id.clone())?
+            s.code+=take(ty,id,src)
+            s.vars[prior].moved=true
+        } else {
+            s.ty=ty
+            s.slot=src
+            s.owned=false
+        }
+        return ok(s)
+    }
+    if (op.kind=="Int" && op.value>=0) {
+        s=reserve(s,"int",id.clone())?
+        s.code+=id+"=INT64_C("+str(op.value)+");\n"
+        return ok(s)
+    }
+    if (op.kind=="String") {
+        data=bytes.from_str(op.text)?
+        if (data.len()>32768) fail "JSON string literal limit"
+        s=reserve(s,"str",id.clone())?
+        code="{static const uint8_t x[]={"
+        for j in data.len() { code+=str(data.get(j)?)+"," }
+        s.code+=code+"0};"+id+"=(KuProjectionString){(uint8_t *)x,"+str(data.len())+",0,0};}\n"
+        return ok(s)
+    }
+    if (op.kind=="Array") {
+        s=reserve(s,"array",id.clone())?
+        s.code+="if(!ku_sj_new_array("+str(n)+",&"+id.clone()+")){result=ku_sj_oom();goto leave;}\n"
+        for j in n {
+            s=expr(ops,op.args[j],s,true,depth+1)?
+            if (s.ty!="str") fail "expected string array elements"
+            s.code+=take("str",id.clone()+".data["+str(j)+"]",s.slot)
+        }
+        s.slot=id
+        s.ty="array"
+        s.owned=true
+        return ok(s)
+    }
+    if (op.kind=="Index" && n==2) {
+        if (consume) fail "cannot move a string out of an array by indexing; use clone()"
+        s=expr(ops,op.args[0],s,false,depth+1)?
+        if (s.ty!="array") fail "expected an array to index"
+        array=s.slot.clone()
+        s=expr(ops,op.args[1],s,false,depth+1)?
+        if (s.ty!="int") fail "expected integer index"
+        pos=s.slot.clone()
+        s.code+="if("+pos.clone()+"<0||(uint64_t)"+pos.clone()+">="+array.clone()+".len){"
+        s.code+="result=ku_sj_bounds("+pos.clone()+","+array.clone()+".len);goto leave;}\n"
+        s.slot=array+".data["+pos+"]"
+        s.ty="str"
+        s.owned=false
+        return ok(s)
+    }
+    if (op.kind=="Call" && n==1) {
+        field=ops[op.args[0]].clone()
+        if (field.kind!="Field" || field.args.len()!=1) fail "expected a string or array method"
+        s=expr(ops,field.args[0],s,false,depth+1)?
+        source=s.slot.clone()
+        ty=s.ty.clone()
+        if (field.text=="len" && ty=="array") {
+            s=reserve(s,"int",id.clone())?
+            s.code+=id+"=(int64_t)"+source+".len;\n"
+            return ok(s)
+        }
+        if (field.text=="clone" && (ty=="str" || ty=="array")) {
+            s=reserve(s,ty.clone(),id.clone())?
+            s.code+="if(!ku_sj_clone_"+ty+"("+source+",&"+id+")){result=ku_sj_oom();goto leave;}\n"
+            return ok(s)
+        }
+    }
+    fail "unsupported string array expression "+op.kind
+}
+
+fn annotated(&ops:[Op],i:int):str! {
+    op=ops[i].clone()
+    if (op.kind=="TypeName" && (op.text=="str" || op.text=="int")) return ok(op.text)
+    if (op.kind=="TypeArray" && op.args.len()==1 && ops[op.args[0]].kind=="TypeName" &&
+    ops[op.args[0]].text=="str") return ok("array")
+    fail "expected a str, [str], or int annotation"
+}
+
+fn bind(&ops:[Op],i:int,state:Lower):Lower! {
+    s=state
+    op=ops[i].clone()
+    n=op.args.len()
+    if (op.text.starts_with("__ku_")) fail "reserved name"
+    if ((op.kind=="Assign" && n!=1) || (op.kind=="VarDecl" && n!=2)) fail "invalid JSON binding"
+    prior=find(s,op.text)
+    if (prior>=0 && (n==2 || Immutable(op))) fail "duplicate or immutable binding"
+    s=expr(ops,op.args[n-1],s,true,0)?
+    ty=s.ty.clone()
+    source=s.slot.clone()
+    if (n==2 && annotated(ops,op.args[0])?!=ty) fail "binding annotation mismatch"
+    dest=""
+    if (prior>=0) {
+        if (s.vars[prior].ty!=ty) fail "incompatible assignment"
+        s.vars[prior].moved=false
+        dest=s.vars[prior].slot.clone()
+    } else {
+        dest="l"+str(i)
+        s=reserve(s,ty.clone(),dest.clone())?
+        binding=Local{name:op.text.clone(),ty:ty.clone(),slot:dest.clone(),moved:false}
+        s.vars=s.vars.push(binding)
+    }
+    s.code+=take(ty,dest,source)
+    return ok(s)
+}
+
+fn display(&ops:[Op],&op:Op,state:Lower):Lower! {
+    s=state
+    if (op.args.len()!=1) fail "invalid JSON display"
+    value=op.args[0]
+    if (op.kind=="ExprStmt") {
+        call=ops[value].clone()
+        if (call.kind!="Call" || call.args.len()!=2 || ops[call.args[0]].kind!="Variable" ||
+        ops[call.args[0]].text!="println" || find(s,"println")>=0) fail "expected println(value)"
+        value=call.args[1]
+    }
+    s=expr(ops,value,s,false,0)?
+    if (s.ty=="str") {
+        s.code+="if("+s.slot.clone()+".len)fwrite("+s.slot.clone()+".ptr,1,"+s.slot.clone()+".len,stdout);\n"
+        if (s.owned) s.code+="ku_sj_drop_str(&"+s.slot.clone()+");\n"
+    } else if (s.ty=="int") s.code+="printf(\"%lld\",(long long)"+s.slot.clone()+");\n"
+    else fail "expected a printable JSON string or integer"
+    if (op.kind=="ExprStmt") s.code+="fputc('\\n',stdout);\n"
+    return ok(s)
+}
+
+fn lower(&ops:[Op],entry:int):Lower! {
+    fnNode=ops[entry].clone()
+    if (fnNode.args.len()!=1) fail "expected fn main():null!"
+    result=ops[fnNode.args[0]].clone()
+    if (result.kind!="TypeResult" || result.args.len()!=1 ||
+    ops[result.args[0]].kind!="TypeName" || ops[result.args[0]].text!="null") fail "expected fn main():null!"
+    vars:[Local]=[]
+    s=Lower{vars:vars,head:"",code:"",tail:"",types:"",cli:false,slot:"",ty:"",owned:false}
+    returned=false
+    for i in fnNode.body {
+        if (returned) fail "unreachable JSON statement"
+        op=ops[i].clone()
+        if (op.kind=="Assign" || op.kind=="VarDecl") s=bind(ops,i,s)?
+        else if (op.kind=="Print" || op.kind=="ExprStmt") s=display(ops,op,s)?
+        else if (op.kind=="Return" && op.args.len()==1) {
+            call=ops[op.args[0]].clone()
+            if (call.kind!="Call" || call.args.len()!=2 || ops[call.args[0]].kind!="Variable" ||
+            ops[call.args[0]].text!="ok" || ops[call.args[1]].kind!="Null" || find(s,"ok")>=0) fail "expected ok(null)"
+            returned=true
+            s.ty="null!"
+        } else fail "unsupported string array statement "+op.kind
+        if (s.head.byte_len()+s.code.byte_len()+s.tail.byte_len()>900000) fail "JSON lowering size limit"
+        s.types+=json.encode(StringTraceRow{node:i+1,ty:s.ty.clone()})?+","
+    }
+    if (!returned) fail "missing checked null return"
+    return ok(s)
+}
+
+fn units(&ops:[Op],&path:str,&runtime:str,&work:str):[Unit]! {
+    entry=-1
+    imported=false
+    top=ops[ops.len()-1].clone()
+    for i in top.args {
+        stmt=ops[i].clone()
+        if (stmt.kind=="Function" && stmt.text=="main" && entry<0) {
+            entry=i
+            continue
+        }
+        if (stmt.kind=="Import" && !imported) {
+            if (stmt.text=="std.cli" && stmt.args.len()==0) {
+                imported=true
+                continue
+            }
+            if (stmt.text=="std" && stmt.args.len()==1) {
+                target=ops[stmt.args[0]].clone()
+                if (target.kind=="ImportName" && target.text=="cli" && target.args.len()==0) {
+                    imported=true
+                    continue
+                }
+            }
+        }
+        fail "expected a single checked JSON entry and optional CLI import"
+    }
+    if (entry<0) fail "missing JSON entry"
+    output=lower(ops,entry)?
+    if (output.cli!=imported) fail "missing or unused cli import"
+    deps=""
+    code=""
+    if (imported) {
+        code="#define KU_SJ_CLI 1\n"
+        deps="{\"source_path\":\"std/cli.ku\",\"node\":8,\"source_name\":\"args\",\"symbol\":\"KuBootstrapCliArgs\","
+        deps+="\"signature\":{\"parameters\":[],\"result\":{\"kind\":\"BuiltinArray\",\"source_name\":\"str\","
+        deps+="\"source_path\":null,\"node\":0,\"c_type\":\"KuBootstrapResultStringArray\",\"passing\":\"value\"},\"returns_result\":true}}"
+    }
+    code+="#include \"strings_json.h\"\nKuBootstrapResultNull ku_strings_json_entry(void){\n"
+    code+="KuBootstrapResultNull result={.ok=true};\n"
+    code+=output.head.clone()+output.code.clone()+"goto leave;\nleave:\n"
+    code+=output.tail.clone()+"return result;\n}\n"
+    plan="{\"schema\":\"ku-bootstrap-link-plan-v1\",\"mode\":\"string-array-json\",\"export\":{\"source_path\":"
+    +json.encode(path.clone())?+",\"node\":"+str(entry+1)+",\"source_name\":\"main\",\"symbol\":\"ku_strings_json_entry\","
+    +"\"signature\":{\"parameters\":[],\"result\":{\"kind\":\"Builtin\",\"source_name\":\"null\","
+    +"\"source_path\":null,\"node\":0,\"c_type\":\"KuBootstrapResultNull\",\"passing\":\"value\"},"
+    +"\"returns_result\":true}},\"dependencies\":["+deps+"]}"
+    unit=ParseUnit(plan,code)?
+    unit.headers=[runtime.clone()+"/strings_json.h",runtime.clone()+"/cli_utf8.h"]
+    metadata="["+output.types.clone()+json.encode(StringTraceRow{node:entry+1,ty:"entry"})?+"]"
+    fs.write_new(work.clone()+"/strings-json-ir",metadata)?
+    if (!imported) return ok([unit])
+    decl=unit.needs[0].clone()
+    needs:[Declaration]=[]
+    builtin=Unit{decl:decl,needs:needs,code:fs.read(runtime.clone()+"/cli_args.c")?,builtin:true,
+        headers:[runtime.clone()+"/c_cli_args.c",runtime.clone()+"/cli_utf8.h"],plan:""}
+    return ok([unit,builtin])
+}
+
+fn StringsJsonModule(&bin:str,&core:str,&source:str,&path:str,&work:str,prefer:bool):[Unit]! {
+    empty:[Unit]=[]
+    text=fs.read(source.clone()+"/"+path.clone())?
+    if (!text.contains("encode") || !text.contains("json")) return ok(empty)
+    scratch=work.clone()+"/strings-json"
+    fs.mkdir(scratch.clone())?
+    fs.write_new(scratch.clone()+"/mode","declared")?
+    fs.write_new(scratch.clone()+"/module.ku",text)?
+    file=work.clone()+"/strings-json-flow"
+    Run([bin.clone()+"/ku-flow"],scratch,file,60)?
+    ops=readTree(file)?
+    if (ops.len()==0 || (prefer && !StringPipeline(ops))) return ok(empty)
+    return units(ops,path,Parent(core)?+"/runtime",work)
+}

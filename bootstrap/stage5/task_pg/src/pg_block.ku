@@ -1,0 +1,100 @@
+import { Op } from "./numeric.ku"
+import { PgParents, PgOuter, PgFunction, UnderPgRegion } from "./pg_tree.ku"
+import { PgFact, PgServiceFacts } from "./pg_service.ku"
+import { BlockCondition } from "./pg_slots.ku"
+import { BlockStatement } from "./pg_statements.ku"
+import { BlockLayout, BlockLeave } from "./pg_layout.ku"
+
+// A transition costs one enclosing Task step. Statement ids 1..2048,
+// pending sites 2049..4096, branch exits 4097..8192. The declaration
+// validator enforces at most 2048 nodes and a strict postorder.
+fn blockEntry(&items:[int],exit:int):int {
+    if (items.len()==0) return exit
+    return items[0]+1
+}
+
+fn blockNext(&ops:[Op],&up:[int],at:int,body:int):int! {
+    parent=PgOuter(up,at)
+    upper=4097+2*parent
+    if (parent==body) upper=9000
+    else if (ops[parent].kind!="If") fail "block statement outside branch"
+    if (up[at]>0) {
+        for k in ops[parent].body.len() {
+            if (ops[parent].body[k]!=at) continue
+            if (k+1==ops[parent].body.len()) return ok(upper)
+            return ok(ops[parent].body[k+1]+1)
+        }
+    } else {
+        for k in ops[parent].other.len() {
+            if (ops[parent].other[k]!=at) continue
+            if (k+1==ops[parent].other.len()) return ok(upper+1)
+            return ok(ops[parent].other[k+1]+1)
+        }
+    }
+    fail "block missing statement"
+}
+
+fn blockArm(&ops:[Op],&up:[int],&facts:[PgFact],i:int,next:int):str! {
+    if (ops[i].args.len()!=1) fail "block expected condition"
+    base=4097+2*i
+    yes=blockEntry(ops[i].body,base)
+    no=blockEntry(ops[i].other,base+1)
+    guard=BlockCondition(ops,up,facts,ops[i].args[0])?
+    guard+="s->pc=guard ? "+str(yes)+"u : "+str(no)+"u; break;\n}\n"
+    guard+="case "+str(base)+"u: {\n"+BlockLeave(facts,up,i+1)+"s->pc="+str(next)+"u; break;\n}\n"
+    guard+="case "+str(base+1)+"u: {\n"+BlockLeave(facts,up,0-i-1)+"s->pc="+str(next)+"u; break;\n}\n"
+    return ok(guard)
+}
+
+fn blockCode(&ops:[Op],&up:[int],&facts:[PgFact],proc:int,handler:int):str! {
+    root=PgOuter(up,handler)
+    if (root<0 || ops[root].kind!="Try" || ops[root].body.len()!=1 || ops[root].other.len()!=1 ||
+        ops[root].other[0]!=handler || ops[handler].kind!="Catch" || ops[handler].body.len()!=1 ||
+        ops[ops[handler].body[0]].kind!="CatchBody" || ops[ops[handler].body[0]].body.len()!=0)
+        fail "block requires explicit empty catch"
+    body=ops[root].body[0]
+    if (ops[body].kind!="TryBody" || ops[body].body.len()==0 || PgFunction(ops,up,body)!=proc)
+        fail "block empty or foreign body"
+    cases=""
+    for i in body {
+        if (!UnderPgRegion(up,body+1,i)) continue
+        parent=PgOuter(up,i)
+        if (parent!=body && ops[parent].kind!="If") continue
+        if (ops[parent].kind=="If" && ops[parent].args.len()==1 && ops[parent].args[0]==i) continue
+        next=blockNext(ops,up,i,body)?
+        cases+="case "+str(i+1)+"u: {\n"
+        if (ops[i].kind=="If") cases+=blockArm(ops,up,facts,i,next)?
+        else {
+            cases+=BlockStatement(ops,up,facts,i,handler)?
+            cases+="s->pc="+str(next)+"u; break;\n}\n"
+        }
+        if (cases.byte_len()>1048576) fail "block too large"
+    }
+    id=str(proc)
+    out=BlockLayout(ops,up,facts,body,proc)?
+    out+="static inline uint32_t ku_stage_pg_block_step_"+id.clone()+"(KuStagePgBlock_"+id.clone()+" *s, KuTaskAdapterHostV1 *h,KuTaskPgCapture c) {\n"
+    out+="if (!s || !h || !h->control || s->pc==9002u) return KU_TASK_CONTROL_INVALID_STATE;\nif (ku_task_control_atomic_load(&h->control->phase)!=KU_TASK_CONTROL_LIVE) return KU_TASK_CONTROL_PENDING;\n"
+    out+="if (!s->pc) { if (!ku_stage_pg_attach(&s->rows.owner,h)) return KU_TASK_CONTROL_INVALID_STATE; s->pc="+str(ops[body].body[0]+1)+"u; }\n"
+    out+="if (!ku_stage_pg_belongs(&s->rows.owner,h)) return KU_TASK_CONTROL_INVALID_STATE;\nuint32_t rc=0;\nint32_t edge=-37;\nswitch(s->pc) {\n"
+    out+=cases+"case 9000u:\ncase 9001u: return ku_stage_pg_block_clear_"+id+"(s,h,false);\ndefault: return KU_TASK_CONTROL_INVALID_STATE;\n}\nreturn ku_stage_pg_recount(h);\n}\n"
+    return ok(out)
+}
+
+fn PgBlockCode(&ops:[Op]):str! {
+    up=PgParents(ops)?
+    facts=PgServiceFacts(ops)?
+    code=""
+    for i in ops.len() {
+        if (ops[i].kind!="AsyncFunction") continue
+        active=false
+        handler=-1
+        for k in facts.len() {
+            if (facts[k].procedure!=i || !facts[k].suspended) continue
+            if (facts[k].handler<0 || (active && facts[k].handler!=handler)) fail "block effect crosses catch"
+            handler=facts[k].handler
+            active=true
+        }
+        if (active) code+=blockCode(ops,up,facts,i,handler)?
+    }
+    return ok(code)
+}

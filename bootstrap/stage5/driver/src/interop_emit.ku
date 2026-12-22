@@ -1,0 +1,188 @@
+// Typed host C bridge. The provider carries a normal Ku checked ABI. Native
+// text ownership never crosses the adapter boundary. Every error drops the
+// arguments it has prepared and any owned return exactly once.
+import { fs } from "std"
+import { Executable } from "./host.ku"
+import { Identifier, Parent } from "./common.ku"
+import { Unit, Declaration, ParseUnit, Matches } from "./plan.ku"
+import { NativeSignature, IntegerRange, NativeType } from "./interop_types.ku"
+import { LinkPlanJsonControls, LinkPlanJsonText } from "./interop_record.ku"
+
+fn carrier(&kind: str, checked: bool): str {
+    if (checked) {
+        if (kind == "int") return "KuBootstrapResult_int64_t"
+        if (kind == "bool") return "KuBootstrapResult_bool"
+        if (kind == "str") return "KuBootstrapResult_KuProjectionString"
+        return "KuBootstrapResultNull"
+    }
+    if (kind == "int") return "int64_t"
+    if (kind == "bool") return "bool"
+    if (kind == "str") return "const KuProjectionString*"
+    return "uint8_t"
+}
+
+fn refText(&kind:str, checked:bool, &controls:str):str! {
+    passing = "value"
+    if (!checked && kind=="str") passing = "view"
+    // The carrier and passing mode are private constant vocabularies. Preserve
+    // canonical key order and the JSON null for a builtin's source path.
+    source = LinkPlanJsonText(kind.clone(), controls)?
+    prefix = "{\"c_type\":\"" + carrier(kind, checked) + "\",\"kind\":\"Builtin\",\"node\":0,\"passing\":\""
+    middle = passing + "\",\"source_name\":"
+    suffix = ",\"source_path\":null}"
+    if (prefix.byte_len() + middle.byte_len() + source.byte_len() + suffix.byte_len() > 1000000) {
+        fail { domain: "json", code: "stringify_error", message: "json.stringify output is too large" }
+    }
+    return ok(prefix + middle + source + suffix)
+}
+
+fn unsignedRange(&limit:str):bool {return limit.starts_with("U") || limit=="SIZE"}
+
+fn argument(i:int, &sig: NativeSignature):str {
+    if (i==sig.address) return "("+sig.args[i].clone()+")(p"+str(sig.length)+"?p"+str(i)+"->ptr:NULL)"
+    if (sig.args[i]=="const char *") return "text"+str(i)
+    return "("+sig.args[i].clone()+")p"+str(i)
+}
+
+fn failIf(condition:str, message:str):str {
+    return "if ("+condition+") { message=\""+message+"\"; goto failed; }\n"
+}
+
+fn rangeCheck(ty:str, arg:str):str {
+    range = IntegerRange(ty)
+    if (range=="" || range=="INT64") return ""
+    cond = ""
+    if (unsignedRange(range)) {
+        cond = arg.clone()+"<0 || (uint64_t)"+arg+">(uint64_t)"+range+"_MAX"
+    } else {
+        cond = arg.clone()+"<(int64_t)"+range.clone()+"_MIN || "+arg+">(int64_t)"+range+"_MAX"
+    }
+    return failIf(cond,"native integer argument out of range")
+}
+
+fn abi(&kind:str, &header:str, &digest:str, cpp:bool):str! {
+    value = carrier(kind,false)
+    if (kind=="str") value = "KuProjectionString"
+    prelude = "/* Local header and source digests "+digest.clone()+" */\n"
+    + "#include <stddef.h>\n#include <stdint.h>\n#include <limits.h>\n#include <stdbool.h>\n"
+    + "#include <stdlib.h>\n#include <string.h>\n#include \"ku-native/"+header.clone()+"\"\n"
+    + "typedef struct { uint8_t *ptr; size_t len,capacity; uint8_t storage; } KuProjectionString;\n"
+    + "typedef struct { KuProjectionString domain,code,message; } KuBootstrapError;\n"
+    + "typedef struct { bool ok; "+value+" value; KuBootstrapError error; } "+carrier(kind,true)+";\n"
+    if (kind=="str" || cpp) {
+        bin = Parent(Executable()?)?
+        prelude += fs.read(Parent(bin)?+"/bootstrap/stage5/runtime/cli_utf8.h")? + "\n"
+    }
+    return ok(prelude)
+}
+
+fn callCode(&sig:NativeSignature,&kind:str,call:str):str {
+    if (kind=="null") return call+";\n"
+    if (kind=="bool") return "out.value="+call+";\n"
+    if (kind=="int") {
+        body = sig.result.clone()+" value="+call+";\n"
+        if (unsignedRange(IntegerRange(sig.result))) {
+            body += failIf("(uint64_t)value>(uint64_t)INT64_MAX","native integer result exceeds Ku int range")
+        }
+        return body+"out.value=(int64_t)value;\n"
+    }
+    return "result="+call+";\nsize_t n=0;\n"
+    + "if(result) while(n<=1000000 && result[n]) ++n;\n"
+    + failIf("!result || n>1000000","native C string result was null, too large or could not be copied")
+    + "error=\"contract_error\";\n"
+    + failIf("!ku_fs_utf8_valid((const uint8_t*)result,n)","interop producer returned an invalid value")
+    + "error=\"allocation_failed\";\nif (n) {\nuint8_t *text=malloc(n);\n"
+    + failIf("!text","could not copy the interop result")
+    + "memcpy(text,result,n);\nout.value=(KuProjectionString){text,n,n,1};\n}\n"
+}
+
+fn NativeUnit(request:Declaration,&sig:NativeSignature,header:str,digest:str,cpp:bool,&scope:str):Unit! {
+    Identifier(sig.target)?
+    if (!request.checked || request.refs.len()!=sig.args.len()+1) fail "C binding signature mismatch"
+    kind = NativeType(sig.result)?
+    symbol = "ku_bridge_"+scope.clone()+sig.name.clone()
+    result = carrier(kind,true)
+    controls = LinkPlanJsonControls()?
+    refs = ""
+    args = ""
+    call = ""
+    prototype = ""
+    checks = ""
+    vars = ""
+    prepare = ""
+    drop = ""
+    for i in sig.args.len() {
+        ty = sig.args[i].clone()
+        tag = NativeType(ty)?
+        if (i>0) {
+            refs += ","
+            args += ","
+            call += ","
+            prototype += ","
+        }
+        refs += refText(tag,false,controls)?
+        arg = "p"+str(i)
+        args += carrier(tag,false)+" "+arg.clone()
+        call += argument(i,sig)
+        prototype += ty.clone()
+        if (tag=="str") {
+            checks += failIf("!"+arg.clone()+" || "+arg.clone()+"->len>1000000 || ("+arg.clone()+"->len && !"+arg.clone()+"->ptr)",
+            "interop text argument exceeds the byte limit")
+            if (i==sig.address) {
+                len = "p"+str(sig.length)
+                checks += failIf(len.clone()+"<0 || (uint64_t)"+len+">"+arg+"->len","native buffer length is outside its borrowed input")
+            } else {
+                buf = "text"+str(i)
+                vars += "char *"+buf.clone()+"=NULL;\n"
+                checks += failIf(arg.clone()+"->len && memchr("+arg.clone()+"->ptr,0,"+arg.clone()+"->len)",
+                "native C strings cannot contain NUL or exceed the text limit")
+                prepare += buf.clone()+"=malloc("+arg.clone()+"->len+1);\n"
+                +failIf("!"+buf.clone(),"could not allocate native C string argument")
+                +"if("+arg.clone()+"->len) memcpy("+buf.clone()+","+arg.clone()+"->ptr,"+arg.clone()+"->len);\n"
+                +buf.clone()+"["+arg+"->len]=0;\n"
+                drop += "free("+buf+");\n"
+            }
+        } else {
+            checks += rangeCheck(ty,arg)
+        }
+    }
+    if (args=="") { args="void" prototype="void" }
+    code = abi(kind,header,digest,cpp)?
+    code += "_Static_assert(_Generic(&"+sig.target.clone()+", "+sig.result.clone()+" (*)("+prototype+"):1,default:0),\"native C declaration changed\");\n"
+    if (kind=="str") {
+        vars += sig.result.clone()+" result=NULL;\n"
+        if (sig.release!="") {
+            Identifier(sig.release)?
+            code += "_Static_assert(_Generic(&"+sig.release.clone()+", void (*)(char*):1,default:0),\"invalid native C destructor\");\n"
+            drop = "if (result) "+sig.release.clone()+"(result);\n"+drop
+        }
+    }
+    body = callCode(sig,kind,sig.target.clone()+"("+call+")")
+    guard = ""
+    if (cpp) {
+        // The C ABI owns every nonempty exception message. Copy it before
+        // any other operation in this thread can replace its scratch bytes.
+        check = "const char *caught=ku_cpp_"+scope.clone()+"last_error();\nif (caught) {\n    size_t bytes=strlen(caught);\n    message=\"native exception\";\n    if (bytes>1000000u || !ku_fs_utf8_valid((const uint8_t*)caught,bytes)) {\n        error=\"contract_error\";\n        message=\"invalid native exception text\";\n    } else if (bytes) {\n        uint8_t *copy=malloc(bytes);\n        if (!copy) {\n            error=\"allocation_failed\";\n            message=\"could not copy native exception\";\n        } else {\n            memcpy(copy,caught,bytes);\n            out.error.message=(KuProjectionString){copy,bytes,bytes,1};\n        }\n    }\n    goto failed;\n}\n"
+        if (kind=="str") body = body.replace("size_t n=0;",check+"size_t n=0;")
+        else body += check
+        guard = "if (!out.error.message.ptr) "
+    }
+    code += result.clone()+" "+symbol.clone()+"("+args+") {\n"+result+" out={0};\n"+vars
+    if (checks=="" && !body.contains("goto failed")) {
+        code += body+"out.ok=true;\nreturn out;\n}\n"
+    } else {
+        code += "const char *message=NULL,*error=\"call_error\";\n"+checks+prepare+body
+        +"out.ok=true;\ngoto done;\nfailed:\n"
+        +"out.error.domain=(KuProjectionString){(uint8_t*)\"interop\",7,0,0};\n"
+        +"out.error.code=(KuProjectionString){(uint8_t*)error,strlen(error),0,0};\n"
+        +guard+"out.error.message=(KuProjectionString){(uint8_t*)message,strlen(message),0,0};\n"
+        +"done:\n"+drop+"return out;\n}\n"
+    }
+    plan = "{\"schema\":\"ku-bootstrap-link-plan-v1\",\"mode\":\"native-c\",\"export\":{\"source_path\":"
+    + LinkPlanJsonText(request.path.clone(), controls)?+",\"node\":"+str(request.node)+",\"source_name\":"+LinkPlanJsonText(request.name.clone(), controls)?
+    + ",\"symbol\":\""+symbol+"\",\"signature\":{\"parameters\":["+refs+"],\"result\":"+refText(kind,true,controls)?
+    + ",\"returns_result\":true}},\"dependencies\":[]}"
+    provider = ParseUnit(plan,code)?
+    Matches(provider.decl,request)?
+    return ok(provider)
+}

@@ -1,0 +1,451 @@
+import { bytes } from "std"
+import { ProjectNamespaceModule } from "./imports.ku"
+import { ResolveLinkedCall } from "./scalar_result_null.ku"
+import { ScalarStringLiteral } from "./scalar_int_operands.ku"
+import { MoveLinkedNullSlot, LinkedNullDropC, LinkedMemberUnavailable } from "./linked_member_ownership.ku"
+import { LinkedNullProject, LinkedNullNode, LinkedNullChild, LinkedStringResult, LinkedIntResult, LinkedBuiltin, SameLinkedType, LowerLinkedNullLeaf } from "./linked_null_types_c.ku"
+import { LinkedNullValue, LinkedScalarArrayLayout, LinkedRecordFields, LinkedNullState, LinkedCheckedCall, LinkedNullExpression, LinkedNullBinding, LinkedLocalAppendIndex, ReadLinkedNullBinding, AppendLinkedCheckedInvocation } from "./link_plan_c.ku"
+import { FindLinkedLocalRead } from "./call_contracts.ku"
+import { RejectLayout } from "./struct_layouts.ku"
+import { Node } from "../stage2/ast.ku"
+import { DeclarationSpan } from "./names.ku"
+import { TypeNameBinding, StandardJsonName } from "./type_names.ku"
+
+fn LinkedCheckedSource(&project: LinkedNullProject, &state: LinkedNullState, &unwrap: Node, payload: bool): int! {
+    if (state.plain_value_result && state.catch_slot == 0) {
+        RejectLayout("linked_value_failure", "a checked call needs a catch before returning a plain value", DeclarationSpan(unwrap))?
+    }
+    if (unwrap.kind != "TryUnwrap" || unwrap.edge_count != 1) {
+        RejectLayout("unsupported_linked_try", "expected a direct checked call followed by ?", DeclarationSpan(unwrap))?
+    }
+    id = LinkedNullChild(project, 1, unwrap, 0)
+    call = LinkedNullNode(project, 1, id)
+    if (payload && call.kind == "Index" && call.edge_count == 2) {
+        root = jsonOwner(project, call)
+        if (root.kind == "Variable") return ok(id)
+    }
+    if (call.kind != "Call" || call.edge_count == 0) {
+        RejectLayout("unsupported_linked_try", "expected a direct checked dependency call", DeclarationSpan(call))?
+    }
+    return ok(id)
+}
+
+fn LinkedTailCall(&project: LinkedNullProject, call_id: int): Node! {
+    call = LinkedNullNode(project, 1, call_id)
+    if (call.kind != "Call" || call.edge_count < 1) {
+        RejectLayout("unsupported_linked_success", "expected return ok or a bound Result call", DeclarationSpan(call))?
+    }
+    return ok(call)
+}
+
+// Checked local JSON values keep their own drop slot. No JSON payload is
+// transferred by a view. Forwarding is allowed, consuming a view is not.
+fn jsonNamespace(&project: LinkedNullProject, &state: LinkedNullState, &name: str): bool {
+    if (LinkedNullBinding(state.slots, name) != 0 || LinkedLocalAppendIndex(state, name) != 0 ||
+        FindLinkedLocalRead(state.local_readers, name) != 0) { return false }
+    return StandardJsonName(project.supplied[0].named.names.declarations, project.binding.modules[0].imports, name)
+}
+
+fn jsonOwner(&project: LinkedNullProject, &access: Node): Node {
+    return LinkedNullNode(project, 1, LinkedNullChild(project, 1, access, 0))
+}
+
+// A zero id leaves the original dependency and method resolution intact.
+fn LinkedJsonArgument(&project: LinkedNullProject, &state: LinkedNullState, &call: Node, &target: Node): int {
+    if (call.kind == "Index") return LinkedNullChild(project, 1, call, 1)
+    if (target.kind != "Field" || target.edge_count != 1) return 0
+    receiver = jsonOwner(project, target)
+    if (receiver.kind == "Variable" && receiver.edge_count == 0 && call.edge_count == 2 &&
+        (target.text == "parse" || target.text == "decode" || target.text == "try_parse") && jsonNamespace(project, state, receiver.text)) return LinkedNullChild(project, 1, call, 1)
+    if (call.edge_count == 2 && receiver.kind == "Variable" && receiver.edge_count == 0 &&
+        (target.text == "encode" || target.text == "stringify") && jsonNamespace(project, state, receiver.text)) {
+        argument = LinkedNullChild(project, 1, call, 1)
+        local = LinkedNullNode(project, 1, argument)
+        if (local.kind == "StructLiteral") return argument
+        if (local.kind == "Variable" && local.edge_count == 0) {
+            ref = LinkedNullBinding(state.slots, local.text)
+            if (ref != 0 && (state.slots[ref - 1].value.ty.declaration_kind == "LocalJson" ||
+                state.slots[ref - 1].value.ty.declaration_kind == "BorrowedJson")) return argument
+        }
+        // Scalars and arrays still use the standard typed providers.
+        return 0
+    }
+    // The ordinary JSON argument path lowers a key before its receiver.
+    // Admit only stable keys from independent places. An effectful key
+    // requires a pending owner before argument evaluation, not a late move.
+    if (target.text == "take" && call.edge_count == 2 && receiver.kind == "Variable" && receiver.edge_count == 0) {
+        slot = LinkedNullBinding(state.slots, receiver.text)
+        if (slot == 0 || state.slots[slot - 1].value.ty.declaration_kind != "LocalJson") return 0
+        id = LinkedNullChild(project, 1, call, 1)
+        key = LinkedNullNode(project, 1, id)
+        if (key.kind == "String" || key.kind == "Int") return id
+        if (key.kind == "Call" && key.edge_count == 1) {
+            method = jsonOwner(project, key)
+            if (method.kind != "Field" || method.edge_count != 1 || method.text != "clone") return 0
+            key = jsonOwner(project, method)
+        }
+        for d in 32 {
+            if (key.kind == "Variable" && key.text != receiver.text) return id
+            if (key.kind == "Index" && key.edge_count == 2) {
+                index = LinkedNullNode(project, 1, LinkedNullChild(project, 1, key, 1))
+                if (index.kind != "Int" && index.kind != "Variable") return 0
+            } else if (key.kind != "Field" || key.edge_count != 1) return 0
+            key = jsonOwner(project, key)
+        }
+        return 0
+    }
+    if ((target.text != "as_str" && target.text != "as_int") || call.edge_count != 1) return 0
+    if (receiver.kind == "Variable" && receiver.edge_count == 0) {
+        slot = LinkedNullBinding(state.slots, receiver.text)
+        if (slot != 0 && state.slots[slot-1].value.ty.declaration_kind == "LocalJson") return LinkedNullChild(project, 1, target, 0)
+        return 0
+    }
+    if (receiver.kind != "TryUnwrap" || receiver.edge_count != 1) return 0
+    access = jsonOwner(project, receiver)
+    if (access.kind != "Index" || access.edge_count != 2) return 0
+    // Match only a sequence of checked indexes rooted at an owned
+    // local JSON value. Key expressions must remain side-effect free.
+    key = LinkedNullChild(project, 1, access, 1)
+    for level in 32 {
+        input = LinkedNullNode(project, 1, LinkedNullChild(project, 1, access, 1))
+        owner = jsonOwner(project, access)
+        // Only a direct lookup can evaluate the key before visiting its
+        // receiver without moving allocation ahead of a fallible lookup.
+        // Inspect the leaf here, but lower the original clone as an owner.
+        if (level == 0 && owner.kind == "Variable" && input.edge_count == 1) {
+            if (input.kind == "Call") {
+                method = jsonOwner(project, input)
+                if (method.kind != "Field" || method.edge_count != 1 || method.text != "clone") return 0
+                input = jsonOwner(project, method)
+            } else if (input.kind == "Unary" && input.text == "-") {
+                input = jsonOwner(project, input)
+            }
+        }
+        if (input.edge_count != 0 || (input.kind != "String" && input.kind != "Int" && input.kind != "Variable")) return 0
+        if (level == 0 && owner.kind == "Call" && owner.edge_count == 1 &&
+            (input.kind == "Int" || input.kind == "String")) {
+            selector = jsonOwner(project, owner)
+            if (selector.kind != "Field" || selector.text != "clone" || selector.edge_count != 1) return 0
+            owner = jsonOwner(project, selector)
+            if (owner.kind != "Variable") return 0
+        }
+        if (owner.kind == "Variable" && owner.edge_count == 0) {
+            slot = LinkedNullBinding(state.slots, owner.text)
+            if (slot == 0 || (state.slots[slot - 1].value.ty.declaration_kind != "LocalJson" &&
+                state.slots[slot - 1].value.ty.declaration_kind != "BorrowedJson")) return 0
+            return key
+        }
+        if (owner.kind != "TryUnwrap" || owner.edge_count != 1) return 0
+        access = jsonOwner(project, owner)
+        if (access.kind != "Index" || access.edge_count != 2) return 0
+    }
+    return 0
+}
+
+fn EmitLinkedJsonRecord(&project: LinkedNullProject, state: LinkedNullState, &value: LinkedNullValue,
+                        &target: Node, id: int): LinkedNullState! {
+    next = state
+    fields = LinkedRecordFields(next.layouts, next.owning_layouts, value.ty)?
+    if (fields.len() > 64) {
+        RejectLayout("linked_json_record_size", "standalone JSON projection allows up to 64 fields", DeclarationSpan(target))?
+    }
+    name = "json_record_" + str(id)
+    next.code += "    KuLJResult_str " + name.clone() + ";\n    {\n        (void)ku_lj_json_parse;\n"
+    stream = false
+    for i in fields.len() {
+        if (LinkedScalarArrayLayout(fields[i].resolved)) stream = true
+    }
+    if (stream) {
+        // Sort field descriptors by UTF-8 once during code generation.
+        // Never reorder evaluation of the source expressions.
+        order: [int] = []
+        for i in fields.len() {
+            left = bytes.from_str(fields[i].name.clone())?
+            rank = 0
+            for j in fields.len() {
+                right = bytes.from_str(fields[j].name.clone())?
+                less = right.len() < left.len()
+                undecided = true
+                for k in left.len() {
+                    if (undecided && k < right.len()) {
+                        a = left.get(k)?
+                        b = right.get(k)?
+                        if (a != b) {
+                            less = b < a
+                            undecided = false
+                        }
+                    }
+                }
+                if (less) rank += 1
+            }
+            order = order.push(rank)
+        }
+        next.code += "        KuLJJsonBuffer buf = {0};\n        KuBootstrapError problem = {0};\n        bool valid = ku_lj_json_write_byte(&buf, '{', &problem);\n"
+        for position in fields.len() {
+            i = 0
+            for j in order.len() {
+                if (order[j] == position) i = j
+            }
+            field = fields[i].clone()
+            origin = LinkedNullNode(project, value.ty.module_index, field.node)
+            if (origin.kind != "StructField" || field.name != origin.text) {
+                RejectLayout("linked_json_record_layout", "unknown record key", DeclarationSpan(origin))?
+            }
+            key = ScalarStringLiteral(origin)?
+            slot = value.text.clone() + ".f" + str(i)
+            ty = field.resolved.name.clone()
+            array = LinkedScalarArrayLayout(field.resolved)
+            if ((!array && field.resolved.declaration_kind != "Builtin") ||
+                (ty != "int" && ty != "bool" && ty != "str")) {
+                RejectLayout("linked_json_record_field", "expected scalar or scalar array field", field.resolved.span.clone())?
+            }
+            if (position != 0) next.code += "        valid = valid && ku_lj_json_write_byte(&buf, ',', &problem);\n"
+            next.code += "        valid = valid && ku_lj_json_write_string(&buf, (KuProjectionString){(uint8_t*)" + key
+                + ", 0u, KU_PROJECTION_STRING_STATIC}, &problem) && ku_lj_json_write_byte(&buf, ':', &problem);\n"
+            if (array) {
+                next.code += "        if (valid && ((" + slot.clone() + ".capacity && " + slot.clone()
+                    + ".len > " + slot.clone() + ".capacity) || (" + slot.clone() + ".len && !" + slot.clone() + ".data)"
+                    + " || " + slot.clone() + ".len > SIZE_MAX / sizeof(*" + slot.clone() + ".data)))"
+                    + " valid = ku_lj_json_fail(&problem, \"stringify_error\", \"invalid array\");\n"
+                next.code += "        valid = valid && ku_lj_json_write_byte(&buf, '[', &problem);\n"
+                    + "        for (size_t ix = 0; valid && ix < " + slot.clone() + ".len; ++ix) {\n"
+                    + "            if (ix) valid = ku_lj_json_write_byte(&buf, ',', &problem);\n"
+                    + "            valid = valid && ku_lj_json_write_value(&buf, ku_lj_v_" + ty + "(" + slot + ".data[ix]), 2, &problem);\n"
+                    + "        }\n        valid = valid && ku_lj_json_write_byte(&buf, ']', &problem);\n"
+            } else {
+                next.code += "        valid = valid && ku_lj_json_write_value(&buf, ku_lj_v_" + ty + "(" + slot + "), 1, &problem);\n"
+            }
+        }
+        next.code += "        valid = valid && ku_lj_json_write_byte(&buf, '}', &problem);\n"
+            + "        if (valid) { ku_lj_error_drop(&problem); " + name.clone()
+            + " = (KuLJResult_str){true, ku_lj_json_buffer_take_string(&buf), (KuBootstrapError){0}}; }\n"
+            + "        else { ku_lj_json_buffer_drop(&buf); if (!problem.code.ptr) problem = ku_lj_json_error(\"stringify_error\", \"json stringify failed\"); "
+            + name.clone() + " = (KuLJResult_str){false, (KuProjectionString){0}, problem}; }\n    }\n"
+    } else {
+        if (fields.len() == 0) {
+            next.code += "        KuLJObject row = {0};\n"
+        } else {
+            next.code += "        KuLJEntry parts[] = {\n"
+            for i in fields.len() {
+                field = fields[i].clone()
+                if (!LinkedStringResult(field.resolved) && !LinkedIntResult(field.resolved) &&
+                    !(field.resolved.declaration_kind == "Builtin" && field.resolved.name == "bool")) {
+                    RejectLayout("linked_json_record_field", "expected int, bool or str record fields", field.resolved.span.clone())?
+                }
+                origin = LinkedNullNode(project, value.ty.module_index, field.node)
+                if (origin.kind != "StructField" || field.name != origin.text) {
+                    RejectLayout("linked_json_record_layout", "field identity differs from the declared record", DeclarationSpan(origin))?
+                }
+                key = ScalarStringLiteral(origin)?
+                next.code += "            {{(uint8_t*)" + key + ", 0u, KU_PROJECTION_STRING_STATIC}, ku_lj_v_"
+                    + field.resolved.name + "(" + value.text.clone() + ".f" + str(i) + "), true},\n"
+            }
+            next.code += "        };\n        KuLJObject row = {" + str(fields.len()) + "u, " + str(fields.len()) + "u, parts};\n"
+        }
+        next.code += "        const KuLJValue view = ku_lj_v_object(&row);\n        " + name.clone()
+            + " = ku_lj_json_encode(&view);\n    }\n"
+    }
+    return ok(next)
+}
+
+fn EmitLinkedJson(&project: LinkedNullProject, input: LinkedNullExpression, &target: Node, id: int, tail: bool): LinkedCheckedCall! {
+    // A receiver named as_int or as_str is still an indexed variable.
+    // A numeric key is never a JSON parser input.
+    direct = false
+    kind = "kuvalue"
+    payload = LinkedBuiltin("object", DeclarationSpan(target))
+    payload.declaration_kind = "LocalJson"
+    if (target.kind == "Field" && (target.text == "as_str" || target.text == "as_int")) {
+        kind = "str"
+        if (target.text == "as_int") kind = "int"
+        payload = LinkedBuiltin(kind.clone(), DeclarationSpan(target))
+        local = jsonOwner(project, target)
+        direct = local.kind == "Variable" && input.value.ty.declaration_kind == "LocalJson"
+    }
+    encoding = target.kind == "Field" && (target.text == "encode" || target.text == "stringify")
+    record = encoding && input.value.ty.declaration_kind == "Struct"
+    lookup = "ku_lj_value_get_result("
+    projection = "ku_lj_project_"
+    if (encoding) {
+        if (input.value.slot == 0 || (!record && input.value.ty.declaration_kind != "LocalJson" &&
+            input.value.ty.declaration_kind != "BorrowedJson")) {
+            RejectLayout("linked_json_input", "expected a live JSON value", DeclarationSpan(target))?
+        }
+        kind = "str"
+        payload = LinkedBuiltin("str", DeclarationSpan(target))
+    } else if (LinkedIntResult(input.value.ty) && (target.kind == "Variable" || kind != "kuvalue")) {
+        lookup = "ku_lj_value_index_result("
+        projection = "ku_lj_project_index_"
+    } else if (!direct && !LinkedStringResult(input.value.ty)) {
+        RejectLayout("linked_json_input", "expected JSON text, a string key or an integer index", DeclarationSpan(target))?
+    }
+    expression = "ku_lj_json_parse(" + input.value.text.clone() + ")"
+    next = input.state
+    handoff = ""
+    if (target.kind == "Variable") {
+        // A checked lookup borrows the live root and produces its own
+        // drop slot. Publish the child only after a successful lookup.
+        read = ReadLinkedNullBinding(next, target)?
+        if (read.value.ty.declaration_kind != "LocalJson") {
+            RejectLayout("unsupported_linked_try", "expected an owned JSON receiver", DeclarationSpan(target))?
+        }
+        next = read.state
+        expression = lookup + read.value.text + ", " + input.value.text + ")"
+    } else if (target.text == "take") {
+        // Preserve the Stage 0 contract. Only a miss (or wrong tag) calls
+        // the ordinary lookup for its structured error. A hit never clones.
+        read = ReadLinkedNullBinding(next, jsonOwner(project, target))?
+        name = "take" + str(id)
+        key = name.clone() + "_key"
+        found = name.clone() + "_found"
+        read.state.code += "    KuProjectionString " + key.clone() + " = " + input.value.text + ";\n    KuLJValue "
+            + name.clone() + " = " + read.value.text.clone() + ";\n"
+        next = read.state
+        next = MoveLinkedNullSlot(next, read.value)?
+        next.code += "    KuLJValue *" + found.clone() + " = " + name.clone() + ".tag == KU_LJ_OBJECT ? ku_lj_object_get("
+            + name.clone() + ".as.o, " + key.clone() + ") : NULL;\n"
+        expression = found.clone() + " ? (KuLJResult_kuvalue){true, ku_lj_value_move(" + found
+            + "), (KuBootstrapError){0}} : ku_lj_value_get_result(" + name.clone() + ", " + key + ")"
+        handoff = "    ku_lj_value_drop(&" + name + ");\n"
+    } else if (encoding) {
+        // No ownership transfer. The writer borrows the value until return.
+        if (record) {
+            // Lowering the literal checked the shape and moves in source
+            // order. The writer sorts keys by UTF-8 bytes without mutating
+            // this short-lived projection. Its fields borrow the real slot.
+            if (input.value.borrowed || input.value.slot == 0 ||
+                LinkedMemberUnavailable(next, input.value, true)) {
+                RejectLayout("linked_json_record_owner", "expected a live temporary record", DeclarationSpan(target))?
+            }
+            next = EmitLinkedJsonRecord(project, next, input.value, target, id)?
+            expression = "json_record_" + str(id)
+            // This entire record is an anonymous expression. Retire its
+            // fields on either outcome before the checked error branch.
+            handoff = LinkedNullDropC(next.layouts, next.owning_layouts, input.value.ty, input.value.text)
+        } else {
+            expression = "ku_lj_json_encode(&(" + input.value.text + "))"
+        }
+    } else if (direct) {
+        // Unlike an indexed projection, a conversion of the owned root
+        // consumes the input on both outcomes. Clear it after the call
+        // but before the error jump. Never duplicate the payload.
+        convert = "ku_lj_value_as_"
+        // A handled error remains part of the program. Only the entry
+        // wrapper opts into presentation of the actual JSON type.
+        if (!tail && next.catch_slot == 0) convert = "ku_lj_uncaught_as_"
+        expression = convert + kind.clone() + "(" + input.value.text.clone() + ")"
+        prefix = next.code
+        next.code = ""
+        next = MoveLinkedNullSlot(next, input.value)?
+        handoff = next.code
+        next.code = prefix
+    } else if (kind != "kuvalue") {
+        receiver = jsonOwner(project, target)
+        access = jsonOwner(project, receiver)
+        owner = jsonOwner(project, access)
+        keys: [int] = []
+        for step in 32 {
+            if (owner.kind != "TryUnwrap") break
+            parent = jsonOwner(project, owner)
+            keys = keys.push(LinkedNullChild(project, 1, parent, 1))
+            owner = jsonOwner(project, parent)
+        }
+        cloned = owner.kind == "Call"
+        if (cloned) {
+            method = jsonOwner(project, owner)
+            owner = jsonOwner(project, method)
+        }
+        read = ReadLinkedNullBinding(next, owner)?
+        if (read.value.ty.declaration_kind != "LocalJson" &&
+            !(cloned && read.value.ty.declaration_kind == "BorrowedJson")) {
+            RejectLayout("linked_borrowed_lookup", "fallible JSON lookup requires an owned receiver", DeclarationSpan(owner))?
+        }
+        source = read.value.text
+        next = read.state
+        if (cloned) {
+            // try_clone leaves null on failure. No exit edge can skip the
+            // handoff between a successful clone and the first projection.
+            temp = "json_root" + str(id)
+            next.uses_clone = true
+            next.code += "    KuLJValue " + temp.clone() + " = {0};\n    if (!ku_lj_value_try_clone("
+                + source + ", &" + temp.clone() + ")) { out_of_memory = true; goto cleanup; }\n"
+            source = temp
+            handoff = "    ku_lj_value_drop(&" + source.clone() + ");\n"
+        }
+        // Lower from root to leaf. Each checked lookup borrows its
+        // input and returns an owned value. Drop the previous temporary
+        // after its last read, including both success and error edges.
+        cursor = keys.len()
+        while (cursor > 0) {
+            key = keys[cursor-1]
+            part = LinkedNullNode(project, 1, key)
+            index = LowerLinkedNullLeaf(next, part)?
+            // The parent keys may alternate between arrays and objects.
+            part_lookup = "ku_lj_value_get_result("
+            if (LinkedIntResult(index.value.ty)) {
+                part_lookup = "ku_lj_value_index_result("
+            } else if (!LinkedStringResult(index.value.ty)) {
+                RejectLayout("linked_json_input", "expected a string key or an integer index", DeclarationSpan(part))?
+            }
+            name = "json_part" + str(key)
+            call = part_lookup + source + ", " + index.value.text + ")"
+            next = AppendLinkedCheckedInvocation(index.state, "KuLJResult_kuvalue", name, call, handoff)
+            source = name + ".value"
+            handoff = "    ku_lj_value_drop(&" + source.clone() + ");\n"
+            cursor = cursor - 1
+        }
+        expression = projection + kind.clone() + "(" + source + ", " + input.value.text + ")"
+    }
+    carrier = "KuLJResult_" + kind
+    name = "dependency" + str(id)
+    if (tail) {
+        next.code += "    " + carrier.clone() + " " + name.clone() + " = " + expression.clone() + ";\n" + handoff
+            + "    result.ok = " + name.clone() + ".ok;\n    result.value = " + name.clone()
+            + ".value;\n    result.error = " + name.clone() + ".error;\n    goto cleanup;\n"
+    } else {
+        next = AppendLinkedCheckedInvocation(next, carrier, name, expression, handoff)
+    }
+    return ok(LinkedCheckedCall { state: next, result: payload, text: name, id: id })
+}
+
+fn LinkedJsonTail(&project: LinkedNullProject, input: LinkedNullExpression, &target: Node, id: int,
+                  &result: TypeNameBinding): LinkedNullState! {
+    forwarded = EmitLinkedJson(project, input, target, id, true)?
+    if (!SameLinkedType(forwarded.result, result)) {
+        RejectLayout("linked_tail_result", "forwarded Result must match the entry's declared payload", DeclarationSpan(target))?
+    }
+    return ok(forwarded.state)
+}
+
+// Overload selection only inspects the signature. Evaluation, loan checks
+// and cleanup of the temporary stay in the ordinary argument lowering.
+fn LinkedJsonEncoder(&project: LinkedNullProject, &state: LinkedNullState, &argument: Node, scoped: bool): int! {
+    if (!jsonNamespace(project, state, "json")) return ok(0)
+    if (argument.kind == "Variable" && argument.edge_count == 0) {
+        slot = LinkedNullBinding(state.slots, argument.text)
+        if (slot == 0 || state.slots[slot - 1].value.ty.name != "str") return ok(0)
+        kind = state.slots[slot - 1].value.ty.declaration_kind.clone()
+        if (kind == "Builtin") return ok(20)
+        // A named owning array can be loaned by a checked expression.
+        // Tail forwarding preserves the original view-only ABI contract.
+        if (kind == "BuiltinArray" || (scoped && kind == "OwnedStringArray")) return ok(18)
+        return ok(0)
+    }
+    if (argument.kind != "Call" || argument.edge_count == 0) return ok(0)
+    target = jsonOwner(project, argument)
+    direct = target.kind == "Variable" && target.edge_count == 0 &&
+        LinkedNullBinding(state.slots, target.text) == 0 &&
+        LinkedLocalAppendIndex(state, target.text) == 0 &&
+        FindLinkedLocalRead(state.local_readers, target.text) == 0
+    if (target.kind == "Field" && target.edge_count == 1) {
+        root = jsonOwner(project, target)
+        direct = root.kind == "Variable" && root.edge_count == 0 &&
+            ProjectNamespaceModule(project.binding.modules[0].imports, root.text) != 0
+    }
+    if (direct && target.text != "str" && target.text != "len") {
+        function = ResolveLinkedCall(project, state, argument, target, false)?
+        if (function.result.declaration_kind == "OwnedStringArray") return ok(18)
+    }
+    // Other calls, including string methods, still require a real str view.
+    return ok(20)
+}

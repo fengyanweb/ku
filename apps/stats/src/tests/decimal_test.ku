@@ -1,0 +1,20 @@
+import { ParseDecimal } from "decimal"
+import { Norm } from "stats"
+
+fn main(): null! {
+    if (ParseDecimal(" -.25 ")? != -0.25) fail "fraction"
+    if (ParseDecimal("+001.23e+2")? != 123.0) fail "exponent"
+    if (ParseDecimal(".5E-2")? != 0.005) fail "negative exponent"
+    if (ParseDecimal("0")? != 0.0) fail "zero"
+    tiny = ParseDecimal("1e-200")?
+    huge = ParseDecimal("1e+200")?
+    if (Norm([tiny])? != tiny || Norm([huge])? != huge) fail "scaled norm"
+    invalid = ["", " ", "-", ".", "1.2.3", "NaN", "inf", "3E-", "1e2x", "12 3", "１２", "1e+309", "1e-400", "1e999", "1234567890123456"]
+    for i in invalid.len() {
+        rejected = false
+        try { _x = ParseDecimal(invalid[i].clone())? } catch (_e) { rejected = true }
+        if (!rejected) fail "accepted: " + invalid[i].clone()
+    }
+    println("decimal ok")
+    return ok(null)
+}

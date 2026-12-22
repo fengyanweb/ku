@@ -1,0 +1,108 @@
+import { Op } from "./numeric.ku"
+import { GetPlain, GetStore } from "./get_shape.ku"
+import { PgOuter, PgDefinition, PgFunction } from "./pg_tree.ku"
+import { InputCall, InputGlobal, InputOne, InputRef, InputReturn, InputSignature } from "./service_input.ku"
+import { PgBytes, PgStatic } from "./pg_operands.ku"
+
+struct ServiceRoutes {
+    handlers:[int]
+    masks:[int]
+    code:str
+}
+
+// A proven field projection can use the ordinary HTTP request mask. Never
+// allocate an incomplete request when the parameter escapes the projection.
+fn routeMask(&ops:[Op],&up:[int],proc:int):int! {
+    if (ops[proc].args.len()!=2 || ops[proc].other.len()!=0) fail "route signature"
+    arg=ops[proc].args[0]
+    recv=InputOne(ops,arg,"Parameter")?
+    if (ops[arg].value!=0) fail "service expected owned request"
+    result=InputOne(ops,ops[proc].args[1],"TypeResult")?
+    if (!GetPlain(ops[recv],"TypeName",0) || ops[recv].text!="HttpRequest" ||
+        !GetPlain(ops[result],"TypeName",0) || ops[result].text!="HttpResponse")
+        fail "route expected checked HTTP handler"
+    body=false
+    params=false
+    for i in ops.len() {
+        if (ops[i].kind!="Variable" || ops[i].text!=ops[arg].text || PgFunction(ops,up,i)!=proc) continue
+        InputRef(ops,up,i,arg)?
+        field=PgOuter(up,i)
+        if (field<0 || !GetPlain(ops[field],"Field",1)) fail "route request escapes"
+        if (ops[field].text=="params") params=true
+        else if (ops[field].text=="body") body=true
+        else fail "route unsupported request projection"
+    }
+    mask=0
+    if (body) mask+=32
+    if (params) mask+=2
+    if (mask==0) fail "route missing request projection"
+    return ok(mask)
+}
+
+fn ServiceRoutePlan(&ops:[Op],&up:[int],proc:int,client:int):ServiceRoutes! {
+    InputSignature(ops,proc,2,"null")?
+    n=ops[proc].body.len()
+    if (n<5 || ops[proc].body[0]!=client) fail "service expected client binding"
+    server=ops[proc].body[1]
+    init=GetStore(ops,server)?
+    space=InputCall(ops,init,"service",0)?
+    InputGlobal(ops,up,space,"http")?
+    if (ops[server].text==ops[client].text) fail "service client reassigned"
+    for i in 2 {
+        param=ops[proc].args[i]
+        if (ops[server].text==ops[param].text || ops[client].text==ops[param].text)
+            fail "service colliding binding"
+    }
+    listen=InputOne(ops,ops[proc].body[n-2],"ExprStmt")?
+    call=InputOne(ops,listen,"TryUnwrap")?
+    target=InputCall(ops,call,"listen",1)?
+    InputRef(ops,up,target,server)?
+    InputRef(ops,up,ops[call].args[1],ops[proc].args[1])?
+    InputReturn(ops,up,ops[proc].body[n-1],-1)?
+    handlers:[int]=[]
+    masks:[int]=[]
+    code=""
+    for i in n-4 {
+        stmt=ops[proc].body[i+2]
+        if (ops[stmt].kind=="AsyncFunction") continue
+        action=InputOne(ops,stmt,"ExprStmt")?
+        if (!GetPlain(ops[action],"Call",3)) fail "service route arity"
+        method=ops[action].args[0]
+        path=ops[action].args[1]
+        handler=ops[action].args[2]
+        if (!GetPlain(ops[method],"Field",1) || !GetPlain(ops[path],"String",0))
+            fail "service expected static route"
+        InputRef(ops,up,ops[method].args[0],server)?
+        verb=""
+        if (ops[method].text=="get") verb="GET"
+        else if (ops[method].text=="post") verb="POST"
+        else fail "service unsupported HTTP method"
+        if (ops[handler].kind=="FunctionExpr") {
+            code+="    if (!ku_stage_pg_sync_"+str(stmt)+"(app,cell)) goto failed;\n"
+        } else {
+            asyncId=PgDefinition(ops,up,handler)
+            if (!GetPlain(ops[handler],"Variable",0) || asyncId<0 || ops[asyncId].kind!="AsyncFunction" ||
+                PgOuter(up,asyncId)!=proc) fail "service unbound async handler"
+            mask=routeMask(ops,up,asyncId)?
+            seen=false
+            for k in handlers.len() { if (handlers[k]==asyncId) seen=true }
+            if (!seen) {
+                handlers=handlers.push(asyncId)
+                masks=masks.push(mask)
+            }
+            code+=PgBytes(method,verb)?
+            code+=PgBytes(path,ops[path].text)?
+            code+="    if (!ku_stage_pg_register_async(app,"+PgStatic(method)+","+PgStatic(path)+
+                ",cell,ku_stage_pg_start_"+str(asyncId)+","+str(mask)+"u)) goto failed;\n"
+        }
+        if (code.byte_len()>1048576) fail "service route limit"
+    }
+    for node in ops[proc].body.clone() {
+        if (ops[node].kind!="AsyncFunction") continue
+        bound=false
+        for i in handlers.len() { if (handlers[i]==node) bound=true }
+        if (!bound) fail "service unused async declaration"
+    }
+    if (handlers.len()==0) fail "service needs async PG handler"
+    return ok(ServiceRoutes{handlers:handlers,masks:masks,code:code})
+}

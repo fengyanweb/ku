@@ -36,6 +36,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.importPathContext = importPathContext;
 exports.decodeImportPath = decodeImportPath;
 exports.parseImports = parseImports;
+exports.localImportTarget = localImportTarget;
 exports.resolveImportUri = resolveImportUri;
 exports.moduleExports = moduleExports;
 exports.readImportModule = readImportModule;
@@ -134,6 +135,31 @@ function parseImports(document) {
     }
     return imports;
 }
+/** Same base rules as cli.rs::resolve_import_path, for both listing and F12. */
+function localImportTarget(fromPath, importPath, directory = false) {
+    const { project, nextStep } = (0, packageModel_1.discoverProject)(fromPath);
+    // A broken manifest or incomplete install must not silently change the root.
+    if (!project && nextStep)
+        return undefined;
+    if (project) {
+        const components = directory ? importPath.split("/").slice(0, -1) : importPath.split("/");
+        if (path.isAbsolute(importPath) || components.some((part) => part !== "." && part !== ".." && !(0, packageModel_1.portableRelative)(part)))
+            return undefined;
+        (0, packageModel_1.safePackagePath)(project.directory, project.importRoot);
+    }
+    // discoverProject canonicalizes the source directory (/var -> /private/var
+    // on macOS). Compare both sides of the root check in the same namespace.
+    const base = project && !importPath.startsWith("./") && !importPath.startsWith("../")
+        ? project.importRoot : fs.realpathSync(path.dirname(fromPath));
+    let target = path.resolve(base, importPath);
+    if (!directory && !path.extname(target))
+        target += ".ku";
+    if (!directory && path.extname(target).toLowerCase() !== ".ku")
+        return undefined;
+    if (project)
+        (0, packageModel_1.safePackagePath)(project.importRoot, target);
+    return { target, project };
+}
 function resolveImportUri(from, importPath) {
     if (isStdImport(importPath)) {
         return undefined;
@@ -143,24 +169,9 @@ function resolveImportUri(from, importPath) {
         const resolved = (0, packageModel_1.resolvePackageImport)(fromPath, importPath);
         return resolved.filePath ? vscode.Uri.file(resolved.filePath) : undefined;
     }
-    const project = (0, packageModel_1.discoverProject)(fromPath).project;
-    const baseDir = project && !importPath.startsWith("./") && !importPath.startsWith("../") ? project.importRoot : path.dirname(fromPath);
-    let candidate;
-    if (path.isAbsolute(importPath)) {
-        candidate = importPath;
-    }
-    else {
-        candidate = path.resolve(baseDir, importPath);
-    }
-    if (!path.extname(candidate)) {
-        candidate += ".ku";
-    }
     try {
-        if (path.extname(candidate).toLowerCase() !== ".ku" || (project && path.isAbsolute(importPath)))
-            return undefined;
-        if (project)
-            (0, packageModel_1.safePackagePath)(project.importRoot, candidate);
-        return fs.statSync(candidate).isFile() ? vscode.Uri.file(fs.realpathSync(candidate)) : undefined;
+        const candidate = localImportTarget(fromPath, importPath)?.target;
+        return candidate && fs.statSync(candidate).isFile() ? vscode.Uri.file(fs.realpathSync(candidate)) : undefined;
     }
     catch {
         return undefined;
@@ -318,8 +329,8 @@ function defaultModuleName(importPath) {
     if (importPath.startsWith("std.")) {
         return importPath.slice("std.".length);
     }
-    const parsed = path.parse(importPath.replace(/\\/g, "/"));
-    return parsed.name || undefined;
+    // Non-std shorthand is a glob, not a namespace derived from the filename.
+    return undefined;
 }
 function parseImportNames(rawNamed) {
     const inner = rawNamed.slice(1, -1);

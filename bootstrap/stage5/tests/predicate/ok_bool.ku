@@ -1,0 +1,10 @@
+fn Enabled(flag: bool): bool! {
+    return ok(flag)
+}
+
+fn main(): null! {
+    flag = false
+    if (Enabled(true)? == flag) { fail "true equals false" }
+    if (Enabled(false)? != flag) { fail "false differs from false" }
+    return ok(null)
+}

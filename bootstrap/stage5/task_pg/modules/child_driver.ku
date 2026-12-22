@@ -1,0 +1,43 @@
+// The object pass owns its lexical slots. The adapter holds one input slot
+// until the worker consumes it, then a ready Result until drain takes it.
+// Dispatch costs one state per object action, including each contains slice.
+import { Op } from "./numeric.ku"
+import { FrameImage } from "./frame_storage.ku"
+import { FrameSuffix } from "./frame_slots.ku"
+
+fn drive(&id:str,&api:str):str {
+    text="static uint32_t ku_task_frame_"+id.clone()+"_drive(KuTaskFrame_"+id.clone()+" *frame,const KuTaskFrameClockV1 *clock,int cleanup) {\n"
+    text+="  KuTaskAdapterHostV1 *h=(KuTaskAdapterHostV1*)clock->host;\n  uint32_t status=KU_TASK_FRAME_INVALID_STATE;\n  size_t used=0u;\n"
+    text+="  if (cleanup || !h || !h->control || !h->ticket || frame->header.result_initialized) goto done;\n"
+    text+="  while (used<64u) {\n    if (ku_task_control_atomic_load(&h->control->phase)!=KU_TASK_CONTROL_LIVE) goto pause;\n"
+    text+="    ++used;\n    ku_task_driver_compute_close_banks(h->ticket,h->control);\n    uint32_t r;\n    switch (frame->header.state) {\n"
+    text+="  case 0u:;\n    if (frame->header.initialized!=UINT64_C(1) || frame->object.phase) goto done;\n"
+    text+="    r="+api.clone()+"start(&frame->object,h,&frame->s_0);\n    if (r==KU_TASK_DRIVER_PENDING) goto pause;\n    if (r!=KU_TASK_DRIVER_OK) goto done;\n"
+    text+="    frame->header.initialized=0;\n    frame->header.state=1u;\n    break;\n"
+    text+="  case 1u:;\n    if (frame->header.initialized || frame->object.phase!=1u) goto done;\n"
+    text+="    r="+api.clone()+"step(&frame->object,h);\n    if (r==KU_TASK_DRIVER_PENDING) goto pause;\n    if (r!=KU_TASK_DRIVER_OK) goto done;\n"
+    text+="    if (frame->object.phase==2u) frame->header.state=2u;\n    else if (frame->object.phase!=1u) goto done;\n    break;\n"
+    text+="  case 2u:;\n    if (frame->header.initialized || frame->object.phase!=2u) goto done;\n"
+    text+="    r="+api.clone()+"take(&frame->object,h,&frame->result);\n    if (r==KU_TASK_DRIVER_PENDING) goto pause;\n    if (r!=KU_TASK_DRIVER_OK) goto done;\n"
+    text+="    frame->header.result_initialized=1u;\n    frame->header.exit_class=KU_TASK_EXIT_USER_RESULT;\n"
+    text+="    frame->header.status=KU_TASK_FRAME_EXIT_STAGED;\n    status=KU_TASK_FRAME_EXIT_STAGED;\n    goto done;\n"
+    text+="  default: goto done;\n    }\n  }\n  ku_task_driver_note_quantum_yield(h->ticket,h->control,0);\n"
+    text+="pause:\n  frame->header.status=KU_TASK_FRAME_PENDING;\n  status=KU_TASK_FRAME_PENDING;\n"
+    text+="done:\n  frame->header.running=0;\n  if (used) ku_task_driver_compute_report_states(h->ticket,h->control,used);\n  return status;\n}\n"
+    return text
+}
+
+fn ChildImage(&ops:[Op],task:int,owner:int,&result:str):FrameImage! {
+    id=str(owner)
+    api="ku_stage_object_"+str(task)+"_"
+    ty="KuTaskFrame_"+id.clone()
+    tag=FrameSuffix(ops,result)?
+    decl="typedef struct "+ty.clone()+" {\n  KuTaskFrameHeaderV1 header;\n  uint32_t scope_exit_active;\n  uint64_t scope_exit_id,scope_exit_deadline;\n"
+    decl+="  KuString s_0;\n  KuStageObject"+str(task)+" object;\n  KuResult_"+tag+" result;\n} "+ty.clone()+";\n"
+    release="static void ku_stage_release_"+id.clone()+"("+ty+" *frame) {\n  "+api.clone()+"drop(&frame->object);\n"
+    release+="  if (frame->header.initialized & UINT64_C(1)) {\n    ku_string_drop(&frame->s_0);\n    frame->header.initialized &= ~UINT64_C(1);\n  }\n}\n"
+    charge="  if (instance->frame.header.initialized & UINT64_C(1)) {\n    status=ku_task_adapter_string_charge(instance->frame.s_0,&bytes);\n    if (status!=KU_TASK_DRIVER_OK) return status;\n  }\n"
+    charge+="  status="+api.clone()+"charge(&instance->frame.object,&bytes);\n  if (status!=KU_TASK_DRIVER_OK) return status;\n"
+    return ok(FrameImage{owner:owner,states:3,types:["str"],owners:[],decl:decl,cleanup:release,
+        charge:charge,drive:drive(id,api)})
+}

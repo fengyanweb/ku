@@ -1,0 +1,76 @@
+import { Transform, TransformPair, Dropped, Millis } from "@subtitles/api"
+
+fn main(): null! {
+    sample = "1\n00:00:00,200 --> 00:00:01,000\n开场\n\n2\n00:00:01,200 --> 00:00:03,000\n你好，Ku！\nHello, Ku!\n\n3\n00:00:59,900 --> 00:01:01,500\n下一分钟\n\n"
+    hits = Transform(sample.clone(), "search", "Ku", "")?
+    if (hits != "cue 2  00:00:01,200 --> 00:00:03,000\n你好，Ku！\nHello, Ku!\nmatches: 1") fail "multiline search"
+    if (Transform(sample.clone(), "search", "ku", "")? != "matches: 0") fail "case-sensitive search"
+    if (Transform(sample.clone(), "stats", "", "")? != "cues: 3\nlines: 4\ncharacters: 22\nspan_ms: 61300\ncovered_ms: 4200\noverlaps: 0") fail "stats"
+    try {
+        accepted = Transform(sample.clone(), "search", " \t", "")?
+        fail "accepted blank search"
+    } catch (err) {
+        if (!err.message.contains("keyword")) fail err.message
+    }
+    nested = "WEBVTT\n\n00:03.000 --> 00:04.000\n三🙂\n\n00:01.000 --> 00:06.000\n主\nA\n\n00:02.000 --> 00:02.500\n二\n\n00:06.000 --> 00:06.100\n末\n"
+    if (Transform(nested.clone(), "stats", "", "")? != "cues: 4\nlines: 5\ncharacters: 6\nspan_ms: 5100\ncovered_ms: 5100\noverlaps: 2") fail "nested stats"
+    if (Transform(nested, "conflicts", "", "")? != "cue 2 / cue 3  00:00:02.000 --> 00:00:02.500\ncue 2 / cue 1  00:00:03.000 --> 00:00:04.000\noverlaps: 2") fail "nested overlaps"
+    if (Transform("WEBVTT\n\n", "stats", "", "")? != "cues: 0\nlines: 0\ncharacters: 0\nspan_ms: 0\ncovered_ms: 0\noverlaps: 0") fail "empty stats"
+    early = Transform(sample.clone(), "shift", "-1500", "")?
+    if (early != "1\n00:00:00,000 --> 00:00:01,500\n你好，Ku！\nHello, Ku!\n\n2\n00:00:58,400 --> 00:01:00,000\n下一分钟\n\n") fail "shift"
+    if (Dropped(sample.clone(), "-1500")? != 1) fail "dropped count"
+    left = Transform(sample.clone(), "split-left", "00:01:00.000", "")?
+    right = Transform(sample.clone(), "split-right", "00:01:00.000", "")?
+    if (!left.ends_with("00:00:59,900 --> 00:01:00,000\n下一分钟\n\n")) fail "left half"
+    if (right != "1\n00:00:00,000 --> 00:00:01,500\n下一分钟\n\n") fail "right half"
+    vtt = Transform(sample.clone(), "convert", "vtt", "")?
+    if (Transform(vtt, "convert", "srt", "")? != sample) fail "round trip"
+    if (Millis("+1500")? != 1500) fail "milliseconds"
+    first = "1\n00:00:00,000 --> 00:00:01,000\n甲\n\n"
+    second = "1\n00:00:00,000 --> 00:00:01,000\nA\n\n"
+    combined = Transform(first.clone(), "bilingual", "", second.clone())?
+    if (Transform(combined, "extract", "", "")? != "甲\nA\n") fail "bilingual"
+    ordered = Transform(first.clone(), "merge", "0", second)?
+    if (Transform(ordered, "extract", "", "")? != "甲\nA\n") fail "stable merge"
+    try {
+        unused = Transform(first, "bilingual", "", sample.clone())?
+        fail "unexpected alignment"
+    } catch (err) {
+        if (!err.message.contains("count")) fail err.message
+    }
+    spaced = "WEBVTT\n\n00:00.000 --> 00:01.000\n一\n \t \n二\n\n00:01.000 --> 00:02.000\n三\n"
+    kept = Transform(spaced.clone(), "shift", "100", "")?
+    if (Transform(kept, "extract", "", "")? != "一\n \t \n二\n三\n") fail "whitespace line lost"
+    try {
+        rejected = Transform(spaced, "convert", "srt", "")?
+        fail "spacer lost in conversion"
+    } catch (err) {
+        if (!err.message.contains("whitespace-only")) fail err.message
+    }
+    try {
+        rejected = Transform("WEBVTT", "convert", "srt", "")?
+        fail "accepted incomplete header"
+    } catch (err) {
+        if (!err.message.contains("truncated")) fail err.message
+    }
+    try {
+        rejected = TransformPair(sample.clone(), "bilingual", "", "1", "原片.srt", "译文.srt")?
+        fail "accepted truncated translation"
+    } catch (err) {
+        if (!err.message.starts_with("译文.srt: line 1")) fail err.message
+    }
+    try {
+        rejected = TransformPair("1", "merge", "0", sample, "原片.srt", "译文.srt")?
+        fail "accepted truncated source"
+    } catch (err) {
+        if (!err.message.starts_with("原片.srt: line 1")) fail err.message
+    }
+    try {
+        timed = "WEBVTT\n\n00:00.200 --> 00:01.000\n<00:00.500>First line\n"
+        rejected = Transform(timed, "shift", "2000", "")?
+        fail "stale inline timestamp"
+    } catch (err) {
+        if (!err.message.contains("inline WebVTT")) fail err.message
+    }
+    return ok(null)
+}

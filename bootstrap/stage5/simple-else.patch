@@ -1,0 +1,16 @@
+--- a/bootstrap/stage3/body_support.ku
++++ b/bootstrap/stage3/body_support.ku
+@@ -205,7 +205,12 @@
+ fn ReadElsePhase(&token: Token): int! {
+     if (token.kind == "If") { return ok(2) }
+     if (token.kind == "LBrace") { return ok(1) }
+-    RejectAt(token.clone(), "unsupported_statement", "stage-3 else bodies must use braces")?
++    // Phase 2 closes after exactly one statement. The ordinary reader
++    // accounts for it and leaves the following sibling with its parent.
++    if (token.kind != "Eof" && token.kind != "RBrace" && token.kind != "Else"
++        && token.kind != "Semicolon" && token.kind != "Finally" && token.kind != "Catch"
++        && !IsControlStatement(token.kind)) { return ok(2) }
++    RejectAt(token.clone(), "unsupported_statement", "expected one statement or block after else")?
+     return ok(0)
+ }
+ fn CheckStrayClause(&token: Token): null! {

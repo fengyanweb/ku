@@ -1,0 +1,76 @@
+--- a/bootstrap/semantics/struct_projection_c.ku
++++ b/bootstrap/semantics/struct_projection_c.ku
+@@ -316,6 +316,9 @@
+     if (name == "cwd") { return 9 }
+     if (name == "write" || name == "try_write") { return 10 }
+     if (name == "mkdir") { return 11 }
++    if (name == "write_new") { return 12 }
++    if (name == "write_pair") { return 13 }
++    if (name == "read_dir") { return 14 }
+     return 0
+ }
+
+--- a/bootstrap/semantics/type_names.ku
++++ b/bootstrap/semantics/type_names.ku
+@@ -374,11 +374,33 @@
+ fn ProjectionBuiltinResultName(id: int): str {
+     if (id == 3) { return "bytes" }
+     if (id == 4) { return "int" }
+-    if (id == 10 || id == 11) { return "null" }
++    if (id == 10 || id == 11 || id == 12 || id == 13) { return "null" }
+     return "str"
+ }
+
++// Keep ordinary strings borrowed for the whole call. Bytes.get
++// reuses the same view carrier, then supplies its integer index.
++fn ProjectionBuiltinInputs(id: int, input: TypeNameBinding): [TypeNameBinding] {
++    parameters: [TypeNameBinding] = []
++    if (id == 13) {
++        parameters = parameters.push(input.clone())
++        parameters = parameters.push(input.clone())
++    }
++    if (id == 10 || id == 12 || id == 13) { parameters = parameters.push(input.clone()) }
++    if (id != 8 && id != 9) { parameters = parameters.push(input) }
++    return parameters
++}
++
+ fn ProjectionBuiltinLinkFor(id: int): ProjectionBuiltinLink {
++    if (id == 14) {
++        return ProjectionBuiltinLink { name: "read_dir", namespace: "fs", path: "std/fs.ku", symbol: "ku_linked_dep_fs_read_dir" }
++    }
++    if (id == 12) {
++        return ProjectionBuiltinLink { name: "write_new", namespace: "fs", path: "std/fs.ku", symbol: "ku_linked_dep_fs_write_new" }
++    }
++    if (id == 13) {
++        return ProjectionBuiltinLink { name: "write_pair", namespace: "fs", path: "std/fs.ku", symbol: "ku_linked_dep_fs_write_pair" }
++    }
+     if (id == 10) {
+         return ProjectionBuiltinLink { name: "write", namespace: "fs", path: "std/fs.ku", symbol: "ku_linked_dep_fs_write" }
+     }
+--- a/bootstrap/semantics/linked_null_types_c.ku
++++ b/bootstrap/semantics/linked_null_types_c.ku
+@@ -5,7 +5,7 @@
+ import { DeclarationSpan } from "./names.ku"
+ import { ProjectNamespaceModule, ResolveProjectNamespaceFunction, SuppliedModule } from "./imports.ku"
+ import { ProjectBindings } from "./project_bindings.ku"
+-import { IsLinkedNullableIntType, LinkedCopyResult, LinkedNominalReaderPrefix, LinkedNullableReaderParameter, RequireUnitEnum, ResolveTypeName, ProjectionBuiltinLinkFor, ProjectionBuiltinResultName, RetagTypeNameBinding, SameBoundTypeIdentity, TypeNameBinding, UnitEnumTypeName } from "./type_names.ku"
++import { IsLinkedNullableIntType, LinkedCopyResult, LinkedNominalReaderPrefix, LinkedNullableReaderParameter, RequireUnitEnum, ResolveTypeName, ProjectionBuiltinInputs, ProjectionBuiltinLinkFor, ProjectionBuiltinResultName, RetagTypeNameBinding, SameBoundTypeIdentity, TypeNameBinding, UnitEnumTypeName } from "./type_names.ku"
+ import { ExplicitType, RejectLayout, StructLayout } from "./struct_layouts.ku"
+ import { CTypeName, ResolveProjectionDirectFunction, RequireProjectionBuiltin, ProjectionBuiltinLinkId, LinkedBufferResult, LinkedIntArrayCallbackNominal, LinkedIntAppendCallbackNominals } from "./struct_projection_c.ku"
+ import { OwningStructDropReference } from "./nested_struct_c.ku"
+@@ -293,13 +293,11 @@
+     if (id == 4) { input_name = "bytes" }
+     input = RetagTypeNameBinding(LinkedBuiltin(input_name, at.clone()), "StringView")
+     index_type = LinkedBuiltin("int", at.clone())
+-    parameters: [TypeNameBinding] = []
+-    if (id == 10) { parameters = parameters.push(input.clone()) }
+-    if (id != 8 && id != 9) { parameters = parameters.push(input) }
++    parameters = ProjectionBuiltinInputs(id, input)
+     if (id == 2) { parameters = parameters.push(index_type.clone()) }
+     if (id == 2 || id == 4) { parameters = parameters.push(index_type) }
+     binding = LinkedBuiltin(ProjectionBuiltinResultName(id), at)
+-    if (id == 8) { binding.declaration_kind = "OwnedStringArray" }
++    if (id == 8 || id == 14) { binding.declaration_kind = "OwnedStringArray" }
+     return ok(LinkedNullFunction { unit: 0, node: id, symbol: operation.symbol,
+         parameters: parameters, result: binding, returns_result: id != 5 })
+ }

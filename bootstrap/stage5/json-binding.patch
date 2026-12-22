@@ -1,0 +1,65 @@
+--- a/bootstrap/semantics/linked_char_iter_c.ku
++++ b/bootstrap/semantics/linked_char_iter_c.ku
+@@ -183,5 +183,6 @@
+         // A call can produce a new owner, so compare before dropping it.
+         returned = called && LinkedChildKindIs(project, node, 1, "String")
+-        if (first || checked || returned || ProjectionCloneSource(project.supplied[0].named.parsed.arena.nodes,
++        typed = first || checked
++        if (typed || returned || ProjectionCloneSource(project.supplied[0].named.parsed.arena.nodes,
+             project.supplied[0].named.parsed.arena.edges, left_id) != 0) {
+             // A checked value, owned call result or explicit clone has a dedicated temporary.
+@@ -190,7 +191,5 @@
+             right = LowerLinkedNullValue(project, state, left_id, 0)?
+             // Capture a length or scalar read before a later call can move its source.
+-            if (first && called) {
+-                right = HoldLinkedCopyOperand(right, left_id)?
+-            }
++            if (first && called) right = HoldLinkedCopyOperand(right, left_id)?
+             left = right.value
+             rhs = LinkedNullChild(project, 1, node, 1)
+@@ -212,17 +211,24 @@
+             // A cloned operand still uses the existing string-only contract.
+             compare = ""
+-            // Dynamic equality first checks the tag. A wrong tag means
+-            // false, not a failed conversion. Never inspect an inactive
+-            // union member. The left slot stays live through comparison.
+-            if (checked && left.ty.declaration_kind == "LocalJson" && LinkedStringResult(right.value.ty)) {
++            // Both operands are live. Normalize only the comparison descriptors,
++            // retaining evaluation order and the existing tag-before-union checks.
++            other = right.value
++            tagged = checked && left.ty.declaration_kind == "LocalJson"
++            if (first && other.ty.declaration_kind == "LocalJson") {
++                scalar = left
++                left = other
++                other = scalar
++                tagged = true
++            }
++            if (tagged && LinkedStringResult(other.ty)) {
+                 compare = "(" + left.text.clone() + ".tag == KU_LJ_STR && ku_lj_string_equal("
+-                    + left.text + ".as.s, " + right.value.text + "))"
+-            } else if (checked && left.ty.declaration_kind == "LocalJson" && LinkedCopyResult(right.value.ty) && right.value.ty.name == "bool") {
+-                compare = "(" + left.text.clone() + ".tag == KU_LJ_BOOL && " + left.text + ".as.b == (" + right.value.text + "))"
+-            } else if ((checked || first) && LinkedCopyResult(left.ty) && SameLinkedType(left.ty, right.value.ty)) {
+-                compare = "((" + left.text + ") == (" + right.value.text + "))"
++                    + left.text + ".as.s, " + other.text + "))"
++            } else if (tagged && LinkedCopyResult(other.ty) && other.ty.name == "bool") {
++                compare = "(" + left.text.clone() + ".tag == KU_LJ_BOOL && " + left.text + ".as.b == (" + other.text + "))"
++            } else if (typed && LinkedCopyResult(left.ty) && SameLinkedType(left.ty, other.ty)) {
++                compare = "((" + left.text + ") == (" + other.text + "))"
+             } else {
+-                if (!LinkedStringResult(left.ty) || !LinkedStringResult(right.value.ty)) {
+-                    if (!checked && !first) {
++                if (!LinkedStringResult(left.ty) || !LinkedStringResult(other.ty)) {
++                    if (!typed) {
+                         RejectLayout("linked_cloned_comparison", "expected a cloned str and a readonly str", DeclarationSpan(node))?
+                     }
+@@ -230,7 +236,7 @@
+                 }
+                 right.state.uses_string_equal = true
+-                compare = "ku_guard_string_equal(" + left.text + ", " + right.value.text + ")"
++                compare = "ku_guard_string_equal(" + left.text + ", " + other.text + ")"
+             }
+-            if (node.text == "!=") { compare = "!" + compare }
++            if (node.text == "!=") compare = "!" + compare
+             name = "predicate" + str(id)
+             right.state.code += "    const bool " + name.clone() + " = " + compare + ";\n"

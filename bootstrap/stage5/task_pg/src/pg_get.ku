@@ -1,0 +1,68 @@
+import { Op } from "./numeric.ku"
+import { PgParents, PgOuter, PgFunction, UnderPgRegion } from "./pg_tree.ku"
+import { PgServiceFacts } from "./pg_service.ku"
+import { BlockRoot } from "./pg_slots.ku"
+import { GetShape, GetPlain, PgGetShape } from "./get_shape.ku"
+import { GetStep } from "./get_step.ku"
+import { GetFrame } from "./get_frame.ku"
+
+// Checked child invocations belong to a different entry adapter. Do not
+// classify by HTTP route, callback name, SQL, capture name or node number.
+fn getChild(&ops:[Op],proc:int):bool {
+    if (ops[proc].body.len()==0) return false
+    first=ops[proc].body[0]
+    if (!GetPlain(ops[first],"Assign",1)) return false
+    src=ops[first].args[0]
+    return GetPlain(ops[src],"TryUnwrap",1) && GetPlain(ops[ops[src].args[0]],"Await",1)
+}
+
+// Require matching storage in the downstream PG frame. Fields in that
+// frame exist only when their binding participates in the checked block.
+fn getLink(&ops:[Op],&up:[int],&s:PgGetShape,root:int):null! {
+    number=false
+    status=false
+    text=false
+    for i in root {
+        if ((ops[i].kind!="Assign" && ops[i].kind!="Variable") ||
+            (ops[i].text!=ops[s.number].text && ops[i].text!=ops[s.status].text &&
+             ops[i].text!=ops[s.body].text) || !UnderPgRegion(up,root+1,i)) continue
+        parent=PgOuter(up,i)
+        if (ops[i].kind=="Variable" && ops[parent].kind=="Field" && ops[parent].text!="clone") continue
+        if (ops[i].kind=="Variable" && ops[parent].kind=="Call" && ops[parent].args[0]==i) continue
+        target=BlockRoot(ops,up,i)?
+        if (target==s.number) number=true
+        if (target==s.status) status=true
+        if (target==s.body) text=true
+    }
+    if (!number || !status || !text) fail "get missing query block slot"
+    return ok(null)
+}
+
+fn PgGetCode(&ops:[Op]):str! {
+    up=PgParents(ops)?
+    facts=PgServiceFacts(ops)?
+    out=""
+    for proc in ops.len() {
+        if (ops[proc].kind!="AsyncFunction") continue
+        handler=-1
+        for k in facts.len() {
+            if (!facts[k].suspended || facts[k].procedure!=proc) continue
+            if (facts[k].handler<0 || (handler>=0 && handler!=facts[k].handler))
+                fail "get query crosses protected region"
+            handler=facts[k].handler
+        }
+        if (handler<0 || getChild(ops,proc)) continue
+        root=PgOuter(up,handler)
+        branch=PgOuter(up,root)
+        if (branch<0 || PgOuter(up,branch)!=proc || PgFunction(ops,up,root)!=proc ||
+            ops[root].kind!="Try" || ops[root].body.len()!=1 || ops[root].other.len()!=1 ||
+            ops[root].other[0]!=handler || ops[branch].body.len()!=3 || ops[branch].body[2]!=root)
+            fail "get expected guarded query"
+        shape=GetShape(ops,up,proc,branch)?
+        getLink(ops,up,shape,root)?
+        out+=GetFrame(shape)
+        out+=GetStep(ops,shape)?
+        if (out.byte_len()>1048576) fail "get program limit"
+    }
+    return ok(out)
+}

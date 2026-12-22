@@ -1,0 +1,124 @@
+import { Op } from "./numeric.ku"
+import { UnderPgRegion } from "./pg_tree.ku"
+import { ObjectShape, ObjectPlain, ObjectRead, ObjectSlot } from "./object_shape.ku"
+import { ObjectNext, ObjectCase, ObjectAtom, ObjectPredicate, ObjectEffect } from "./object_expressions.ku"
+
+// Slots never alias. A moved or unentered slot is a zero-initialized owner.
+// Unwind only declarations in this region, preserving writes to outer slots.
+fn ObjectUnwind(&s:ObjectShape,region:int):str {
+    drops="        ku_value_drop(&f->scratch);\n"
+    limit=s.task
+    for k in limit {
+        i=s.task-1-k
+        if (s.origins[i]!=i) continue
+        if (region>=0 && !UnderPgRegion(s.up,region+1,i) && !UnderPgRegion(s.up,0-region-1,i)) continue
+        if (s.types[i]=="str") drops+="        ku_string_drop(&"+ObjectSlot(i)+");\n"
+        if (s.types[i]=="KuValue") drops+="        ku_value_drop(&"+ObjectSlot(i)+");\n"
+    }
+    return drops
+}
+
+fn resultCase(&ops:[Op],&s:ObjectShape):str! {
+    call=ops[s.tail].args[0]
+    if (ops[call].kind!="Call" || !ObjectPlain(ops[call],2)) fail "object expected ok(record)"
+    callee=ops[call].args[0]
+    literal=ops[call].args[1]
+    if (ops[callee].kind!="Variable" || !ObjectPlain(ops[callee],0) || ops[callee].text!="ok" ||
+        ops[literal].kind!="StructLiteral" || ops[literal].text!=ops[s.record].text ||
+        !ObjectPlain(ops[literal],ops[s.record].args.len())) fail "object incomplete result"
+    moves:[int]=[]
+    code=""
+    for i in ops[literal].args.clone() {
+        if (ops[i].kind!="StructLiteralField" || !ObjectPlain(ops[i],1)) fail "object invalid result field"
+        member=-1
+        for field in ops[s.record].args.clone() {
+            if (ops[field].text==ops[i].text) member=field
+        }
+        if (member<0) fail "object unknown result field"
+        for other in ops[literal].args.clone() {
+            if (i!=other && ops[i].text==ops[other].text) fail "object duplicate result field"
+        }
+        ty=ops[member].args[0]
+        source=ObjectRead(ops,s,ops[i].args[0],ops[ty].text)?
+        value=ObjectSlot(source)
+        if (ops[ty].text=="str") {
+            for old in moves.clone() {
+                if (old==source) fail "object duplicate string move"
+            }
+            moves=moves.push(source)
+            value="ku_string_move(&"+ObjectSlot(source)+")"
+        }
+        code+="        f->out.value."+ops[member].text.clone()+"="+value+";\n"
+    }
+    return ok(ObjectCase(s.tail,code+"        f->out.ok=true;\n"+ObjectNext(-1)))
+}
+
+fn store(&ops:[Op],&s:ObjectShape,i:int,edge:int,next:int):str! {
+    expr=ops[i].args[0]
+    if (ops[expr].kind=="TryUnwrap") return ObjectEffect(ops,s,i,edge,next)
+    name=ObjectSlot(s.origins[i])
+    if (s.types[i]=="bool") {
+        // Synthetic labels occupy disjoint bands above the 2048 tree bound.
+        yes=i+2048
+        no=i+4096
+        return ok(ObjectCase(i,ObjectNext(expr))+ObjectPredicate(ops,s,expr,yes,no,0)?
+            +ObjectCase(yes,"        "+name.clone()+"=true;\n"+ObjectNext(next))
+            +ObjectCase(no,"        "+name+"=false;\n"+ObjectNext(next)))
+    }
+    code=""
+    if (s.types[i]=="str") code="        ku_string_drop(&"+name.clone()+");\n"
+    exprText=ObjectAtom(ops,s,expr,s.types[i])?
+    return ok(ObjectCase(i,code+"        "+name+"="+exprText+";\n"+ObjectNext(next)))
+}
+
+fn first(&body:[int],end:int):int {
+    if (body.len()>0) return body[0]
+    return end
+}
+
+fn ObjectSequence(&ops:[Op],&s:ObjectShape,&body:[int],edge:int,end:int,depth:int):str! {
+    if (depth>24) fail "object nested region limit"
+    code=""
+    for k in body.len() {
+        i=body[k]
+        next=end
+        if (k+1<body.len()) next=body[k+1]
+        if (i==s.tail) {
+            code+=resultCase(ops,s)?
+        } else if (ops[i].kind=="Assign") {
+            code+=store(ops,s,i,edge,next)?
+        } else if (ops[i].kind=="If") {
+            if (ops[i].args.len()!=1) fail "object invalid branch"
+            condition=ops[i].args[0]
+            leave=i+6144
+            yes=first(ops[i].body,leave)
+            no=first(ops[i].other,leave)
+            code+=ObjectCase(i,ObjectNext(condition))
+            code+=ObjectPredicate(ops,s,condition,yes,no,0)?
+            code+=ObjectSequence(ops,s,ops[i].body,edge,leave,depth+1)?
+            code+=ObjectSequence(ops,s,ops[i].other,edge,leave,depth+1)?
+            code+=ObjectCase(leave,ObjectUnwind(s,i)+ObjectNext(next))
+        } else if (ops[i].kind=="Try") {
+            if (ops[i].args.len()!=0 || ops[i].body.len()!=1 || ops[i].other.len()!=1)
+                fail "object invalid try"
+            region=ops[i].body[0]
+            handler=ops[i].other[0]
+            if (ops[region].kind!="TryBody" || ops[region].args.len()!=0 || ops[region].other.len()!=0 ||
+                ops[handler].kind!="Catch" || ops[handler].args.len()!=1 || ops[handler].body.len()!=1 ||
+                ops[handler].other.len()!=0) fail "object invalid catch"
+            binding=ops[handler].args[0]
+            recover=ops[handler].body[0]
+            if (ops[binding].kind!="CatchBinding" || !ObjectPlain(ops[binding],0) ||
+                ops[recover].kind!="CatchBody" || ops[recover].args.len()!=0 ||
+                ops[recover].other.len()!=0) fail "object invalid catch body"
+            code+=ObjectCase(i,ObjectNext(first(ops[region].body,region)))
+            code+=ObjectSequence(ops,s,ops[region].body,handler,region,depth+1)?
+            code+=ObjectCase(region,ObjectUnwind(s,region)+ObjectNext(next))
+            code+=ObjectCase(handler,ObjectUnwind(s,region)+ObjectNext(first(ops[recover].body,recover)))
+            code+=ObjectSequence(ops,s,ops[recover].body,edge,recover,depth+1)?
+            code+=ObjectCase(recover,ObjectUnwind(s,recover)+ObjectNext(next))
+        } else fail "object unsupported statement"
+        if (code.byte_len()>1048576) fail "object code limit"
+    }
+    return ok(code)
+}

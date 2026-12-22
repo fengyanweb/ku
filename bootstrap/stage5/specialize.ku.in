@@ -1,0 +1,176 @@
+
+// Specialize a closed, single-parameter scalar function only if all direct
+// callers agree and every reference can be accounted for. Keep the original
+// signature when there is insufficient evidence. Never infer a result from
+// a run-time branch, the first caller alone or the spelling of the function.
+fn ScalarLiteralKind(&node: Node): str {
+    if (node.kind == "Int") { return "int" }
+    if (node.kind == "Bool") { return "bool" }
+    if (node.kind == "String") { return "str" }
+    return ""
+}
+
+fn UniqueScalarArgument(&nodes: [Node], &edges: [int], &name: str): str {
+    kind = ""
+    uses = 0
+    calls = 0
+    i = 0
+    while (i < nodes.len()) {
+        if (nodes[i].text == name && nodes[i].kind == "Variable") { uses = uses + 1 }
+        if (nodes[i].text == name && (nodes[i].kind == "Assign" || nodes[i].kind == "Parameter" ||
+            nodes[i].kind == "VarDecl" || nodes[i].kind == "For")) { return "" }
+        if (nodes[i].kind == "Call" && nodes[i].edge_count == 2) {
+            start = nodes[i].first_edge
+            callee = edges[start] - 1
+            if (nodes[callee].kind == "Variable" && nodes[callee].text == name) {
+                arg = edges[start + 1] - 1
+                current = ScalarLiteralKind(nodes[arg])
+                if (current == "" || (kind != "" && kind != current)) { return "" }
+                kind = current
+                calls = calls + 1
+            }
+        }
+        i = i + 1
+    }
+    if (calls != uses) { return "" }
+    return kind
+}
+
+fn AdmitsScalar(&nodes: [Node], &edges: [int], id: int, &variable: str, &bound: str, &selected: str): bool {
+    first = id - 1
+    count = 1
+    union = nodes[first].kind == "TypeUnion"
+    if (union) { count = nodes[first].edge_count }
+    accepted = false
+    i = 0
+    while (i < count) {
+        item = first
+        if (union) { item = edges[nodes[first].first_edge + i] - 1 }
+        if (nodes[item].kind != "TypeName") { return false }
+        ty = nodes[item].text.clone()
+        if (ty == variable) { ty = bound.clone() }
+        if (ty != "int" && ty != "str" && ty != "bool") { return false }
+        if (ty == selected) { accepted = true }
+        i = i + 1
+    }
+    return accepted
+}
+
+// Codes 1..3 denote concrete leaves. -1 is consumed structure, never a
+// source value. Zero retains the original node and its child order.
+fn SelectScalarType(&nodes: [Node], &edges: [int], codes: [int], id: int, &selected: str): [int] {
+    plan = codes
+    if (nodes[id - 1].kind == "TypeUnion") {
+        i = 0
+        limit = nodes[id - 1].edge_count
+        while (i < limit) {
+            child = edges[nodes[id - 1].first_edge + i]
+            plan[child - 1] = 0 - 1
+            i = i + 1
+        }
+    }
+    code = 1
+    if (selected == "str") { code = 2 }
+    if (selected == "bool") { code = 3 }
+    plan[id - 1] = code
+    return plan
+}
+
+fn PlanScalarSignature(&nodes: [Node], &edges: [int], codes: [int], index: int): [int] {
+    plan = codes
+    count = nodes[index].edge_count
+    if (count < 3 || count > 4) { return plan }
+    start = nodes[index].first_edge
+    generic = edges[start]
+    variable = ""
+    if (count == 4) {
+        if (nodes[generic - 1].kind != "TypeParameter") { return plan }
+        variable = nodes[generic - 1].text.clone()
+        if (variable == "int" || variable == "str" || variable == "bool" ||
+            variable == "null" || variable == "float") { return plan }
+        start = start + 1
+    }
+    param = edges[start] - 1
+    if (nodes[param].kind != "Parameter" || nodes[param].edge_count != 1 || nodes[param].int_value != 0) { return plan }
+    input = edges[nodes[param].first_edge]
+    output = edges[start + 1]
+    if (count == 3 && nodes[input - 1].kind != "TypeUnion" && nodes[output - 1].kind != "TypeUnion") { return plan }
+    if (count == 4 && (nodes[input - 1].kind != "TypeName" || nodes[input - 1].text != variable)) { return plan }
+    ret = edges[start + 2] - 1
+    if (nodes[ret].kind != "Return" || nodes[ret].edge_count != 1) { return plan }
+    actual = UniqueScalarArgument(nodes, edges, nodes[index].text)
+    if (actual == "" || !AdmitsScalar(nodes, edges, input, variable, actual, actual)) { return plan }
+    value = edges[nodes[ret].first_edge] - 1
+    result = ScalarLiteralKind(nodes[value])
+    if (nodes[value].kind == "Variable" && nodes[value].text == nodes[param].text) { result = actual.clone() }
+    if (result == "" || !AdmitsScalar(nodes, edges, output, variable, actual, result)) { return plan }
+    if (count == 4) { plan[generic - 1] = 0 - 1 }
+    plan = SelectScalarType(nodes, edges, plan, input, actual)
+    return SelectScalarType(nodes, edges, plan, output, result)
+}
+
+fn ApplyScalarPlan(&nodes: [Node], &edges: [int], &plan: [int]): ParseOutput! {
+    fresh: [Node] = []
+    links: [int] = []
+    mapped: [int] = []
+    i = 0
+    while (i < nodes.len()) {
+        next = 0
+        if (plan[i] >= 0) {
+            node = nodes[i].clone()
+            offset = links.len()
+            j = 0
+            limit = node.edge_count
+            while (j < limit) {
+                child = mapped[edges[node.first_edge + j] - 1]
+                if (child > 0) { links = links.push(child) }
+                j = j + 1
+            }
+            node.first_edge = offset
+            node.edge_count = links.len() - offset
+            if (plan[i] > 0) {
+                node.kind = "TypeName"
+                node.text = "int"
+                if (plan[i] == 2) { node.text = "str" }
+                if (plan[i] == 3) { node.text = "bool" }
+            }
+            fresh = fresh.push(node)
+            next = fresh.len()
+        }
+        mapped = mapped.push(next)
+        i = i + 1
+    }
+    root = fresh.len()
+    return ValidateParseOutput(ParseOutput { arena: Arena { nodes: fresh, edges: links }, root: root })
+}
+
+fn NeedsScalarPlan(&nodes: [Node]): bool {
+    needed = false
+    for i in nodes.len() {
+        if (nodes[i].kind == "TypeParameter" || nodes[i].kind == "TypeUnion") { needed = true }
+        if (nodes[i].kind == "Import") { return false }
+    }
+    return needed
+}
+
+fn SpecializeScalarModule(parsed: ParseOutput): ParseOutput! {
+    if (!NeedsScalarPlan(parsed.arena.nodes)) { return ok(parsed) }
+    root = parsed.root
+    arena = parsed.arena
+    nodes = arena.nodes
+    edges = arena.edges
+    first = nodes[root - 1].first_edge
+    codes: [int] = []
+    i = 0
+    while (i < root) { codes = codes.push(0) i = i + 1 }
+    total = nodes[root - 1].edge_count
+    k = 0
+    while (k < total) {
+        item = edges[first + k] - 1
+        if (nodes[item].kind == "Function") {
+            codes = PlanScalarSignature(nodes, edges, codes, item)
+        }
+        k = k + 1
+    }
+    return ApplyScalarPlan(nodes, edges, codes)
+}

@@ -16,6 +16,7 @@ static KuError __ku_time_error(const char* code, const char* message) {
       ku_string_static((const uint8_t*)code, strlen(code)),
       ku_string_static((const uint8_t*)message, strlen(message)));
 }
+@SYNC_SCALAR_BEGIN@
 static KuTime __ku_time_fail_scalar(const char* static_message) {
   /* Reuse the same-thread static fatal-error transport used by HTTP JSON.
    * The immediately adjacent IR SyncGuard retires owners before the request
@@ -32,7 +33,7 @@ static KuTime __ku_time_from_unix(int64_t seconds) {
 static KuTime __ku_time_from_millis(int64_t millis) {
   /* Same UTC representable range as the locked chrono NaiveDateTime, inclusive.
    * Unlike from_unix, this API validates its calendar representation. */
-  if (millis < -INT64_C(8334601228800000) || millis > INT64_C(8210266876799999))
+  if (@TIME_MILLIS_OUTSIDE_RANGE@)
     return __ku_time_fail_scalar("time/invalid_time: time millis outside supported range");
   return (KuTime){KU_TIME_TAG, millis};
 }
@@ -61,6 +62,7 @@ static int64_t __ku_time_compare(KuTime left, KuTime right) {
   ku_time_validate(left); ku_time_validate(right);
   return left.millis < right.millis ? -1 : left.millis > right.millis ? 1 : 0;
 }
+@SYNC_SCALAR_END@
 static bool __ku_time_is_leap(int64_t year) {
   return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
 }
@@ -95,8 +97,7 @@ static KuResult_int __ku_time_days_error(const char* code, const char* format,
   int len = snprintf(text, sizeof(text), format, (long long)year, (long long)month);
   if (len < 0 || (size_t)len >= sizeof(text)) ku_time_fail("time: error formatting failed");
   KuError error = __ku_time_error(code, "");
-  error.message = ku_string_alloc((size_t)len);
-  if (len) memcpy(error.message.ptr, text, (size_t)len);
+@DAYS_MESSAGE@
   return (KuResult_int){false, 0, error};
 }
 static KuResult_int __ku_time_days_in_month(int64_t year, int64_t month) {

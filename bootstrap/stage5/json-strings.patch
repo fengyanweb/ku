@@ -1,0 +1,35 @@
+--- a/bootstrap/semantics/scalar_program_c.ku
++++ b/bootstrap/semantics/scalar_program_c.ku
+@@ -6,5 +6,5 @@
+ import { Node } from "../stage2/ast.ku"
+ import { DeclarationSpan, TopLevelName } from "./names.ku"
+-import { TypeNameBinding, ScalarReturnType, ProjectionBuiltinLinkFor, RetagTypeNameBinding, StandardJsonView } from "./type_names.ku"
++import { TypeNameBinding, ScalarReturnType, ProjectionBuiltinLinkFor, RetagTypeNameBinding, StandardJsonView, StandardJsonName } from "./type_names.ku"
+ import { LowerIntExpression, ScalarIntImport } from "./scalar_int_calls.ku"
+ import { EmitScalarIntString, ScalarIntClause, ScalarIntFunction, ScalarIntInstruction, ScalarIntParameter } from "./scalar_int_emit.ku"
+@@ -319,5 +319,6 @@
+ // LowerLinkedArguments still checks live bindings and tracks each loan.
+ fn ResolveLinkedChecked(&project: LinkedNullProject, &state: LinkedNullState, &call: Node, &target: Node): LinkedNullFunction! {
+-    if (target.kind == "Field" && target.edge_count == 1 && (target.text == "slice" || target.text == "encode")) {
++    encoding = target.text == "encode" || target.text == "stringify"
++    if (target.kind == "Field" && target.edge_count == 1 && (target.text == "slice" || encoding)) {
+         input = LinkedNullChild(project, 1, target, 0)
+         receiver = LinkedNullNode(project, 1, input)
+@@ -326,5 +327,5 @@
+             && FindLinkedLocalRead(state.local_readers, receiver.text) == 0
+         provider = 0
+-        if (target.text == "encode" && unshadowed && receiver.edge_count == 0 && receiver.text == "json" && call.edge_count == 2) {
++        if (encoding && unshadowed && receiver.edge_count == 0 && receiver.text == "json" && call.edge_count == 2) {
+             argument = LinkedNullNode(project, 1, LinkedNullChild(project, 1, call, 1))
+             source = LinkedNullBinding(state.slots, argument.text)
+@@ -333,4 +334,10 @@
+                 provider = 18
+                 if (state.slots[source - 1].value.ty.declaration_kind == "Builtin") { provider = 20 }
++            } else if (argument.kind == "Call" && StandardJsonName(project.supplied[0].named.names.declarations,
++                project.binding.modules[0].imports, "json")) {
++                // A call may produce an owned temporary (including a field
++                // clone). LowerLinkedArguments validates the actual str
++                // view and keeps the result alive through the encoder.
++                provider = 20
+             }
+         }

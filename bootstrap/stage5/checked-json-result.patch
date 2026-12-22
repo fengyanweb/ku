@@ -1,0 +1,91 @@
+--- a/bootstrap/semantics/linked_null_types_c.ku
++++ b/bootstrap/semantics/linked_null_types_c.ku
+@@ -156,5 +156,5 @@
+     return LinkedNullOwnedArray(binding) || binding.declaration_kind == "Struct" || LinkedBufferResult(binding)
+         || LinkedCopyResult(binding) || LinkedNullIntArrayOwner(binding) || binding.declaration_kind == "OwnedStringArray"
+-        || binding.declaration_kind == "UnitEnum"
++        || binding.declaration_kind == "UnitEnum" || binding.declaration_kind == "LocalJson"
+ }
+
+@@ -268,12 +268,9 @@
+         RejectLayout("linked_dependency_result", "checked dependency requires an explicit null! or owning Result", DeclarationSpan(node))?
+     }
+-    payload_id = LinkedNullChild(project, unit, node, 0)
+-    payload = LinkedNullNode(project, unit, payload_id)
+-    if (payload.kind == "TypeArray") {
+-        return ReadLinkedOwnedArray(project, unit, payload_id, false)
+-    }
+-    result = LinkedNullType(project, unit, payload_id)?
++    // Use the existing non-view binding for owned arrays and KuValue.
++    // The payload whitelist below still excludes callback environments.
++    result = LinkedNullParameterType(project, unit, LinkedNullChild(project, unit, node, 0), false)?
+     if (!LinkedNullHasResultValue(result) && (result.declaration_kind != "Builtin" || result.name != "null")) {
+-        RejectLayout("linked_dependency_result", "expected a checked null, bool, int, string, buffer, record, payload-free enum or supported array", result.span.clone())?
++        RejectLayout("linked_dependency_result", "expected a checked null, bool, int, string, buffer, KuValue, record, payload-free enum or supported array", result.span.clone())?
+     }
+     return ok(result)
+@@ -377,4 +374,5 @@
+
+ fn LinkedCheckedResultCType(&result: TypeNameBinding): str! {
++    if (result.declaration_kind == "LocalJson") return ok("KuLJResult_kuvalue")
+     if (result.declaration_kind == "OwnedStringArray") return ok("KuBootstrapResultStringArray")
+     if (LinkedNullHasResultValue(result)) return ok("KuBootstrapResult_" + LinkedNullCType(result)?)
+@@ -385,4 +383,5 @@
+     if (!LinkedNullHasResultValue(result)) return ok(NullLinkPlanResult())
+     carrier = LinkedCheckedResultCType(result)?
++    if (result.declaration_kind == "LocalJson") return ok(BuiltinLinkPlanType("KuValue", carrier, false))
+     if (LinkedNullOwnedArray(result)) return ok(BoundLinkPlanTypeWithKind(result, unit, carrier, false, "StructArray"))
+     if (result.declaration_kind == "OwnedStringArray" || LinkedNullIntArrayOwner(result)) {
+--- a/bootstrap/semantics/linked_unit.ku
++++ b/bootstrap/semantics/linked_unit.ku
+@@ -218,7 +218,10 @@
+     write_json = body.code.contains("ku_lj_json_encode(") || body.callback_helpers.contains("ku_lj_json_encode(")
+     if (write_json) declarations += "\n#define KU_LJ_WRITE 1"
+-    if (write_json || signature.contains("const KuLJValue*") || body.drops.contains("ku_lj_value_drop(&") || body.callback_helpers.contains("ku_lj_value_drop(&")) {
++    // A bare return (including fail) may have no local owner. A discarded
++    // checked result drops its value immediately rather than in body.drops.
++    if (write_json || signature.contains("const KuLJValue*") || body.drops.contains("ku_lj_value_drop(&") ||
++        body.callback_helpers.contains("ku_lj_value_drop(&") || result.declaration_kind == "LocalJson" ||
++        body.code.contains("    KuLJResult_kuvalue "))
+         declarations += "\n#include \"linked_json.h\"\n"
+-    }
+     checked = !body.plain_value_result
+     return ok(declarations + LinkedOptionalReaderHeader(body.slots, result)? + EmitLinkedNullPrototypes(project, body.links, body.slots, body.local_appends, result, checked)?)
+@@ -229,6 +232,10 @@
+     result = ""
+     if (body.plain_value_result) result = LinkedNullCType(payload)?
+-    else { result = LinkedCheckedResultCType(payload)? }
++    else result = LinkedCheckedResultCType(payload)?
+     keep = LinkedNullResultCleanupReference(body.owning_layouts, payload)
++    // The reader header contains a static parser. A JSON-returning provider
++    // or dependency may only forward a result, without calling that parser.
++    if (payload.declaration_kind == "LocalJson" || header.contains("KuLJResult_kuvalue"))
++        keep += "    (void)ku_lj_json_parse;\n"
+     char_errors = ""
+     if (body.uses_chars) char_errors = ManagedSourceCharactersErrors()
+--- a/bootstrap/semantics/linked_nullable_reader_c.ku
++++ b/bootstrap/semantics/linked_nullable_reader_c.ku
+@@ -6,5 +6,5 @@
+ import { LinkedMemberUnavailable, LinkedNullDropC, LinkedViewArgument, MoveLinkedNullSlot, RecordLinkedMemberMove, RequireLinkedMove } from "./linked_member_ownership.ku"
+ import { AddLinkedNullSlot, CloneLinkedStringSlot, LinkedCallableSlot, RegisterLinkedNullType, ValidateLinkedPayload } from "./linked_parameters_c.ku"
+-import { LinkedBuiltin, LinkedIntResult, LinkedNullCType, LinkedNullChild, LinkedNullHasResultValue, LinkedNullNode, LinkedNullParameterType, LinkedNullProject, LinkedNullType, LinkedStringResult, LowerLinkedContextualArgument, ReadLinkedResult, SameLinkedType } from "./linked_null_types_c.ku"
++import { LinkedBuiltin, LinkedIntResult, LinkedNullCType, LinkedNullChild, LinkedNullHasResultValue, LinkedNullNode, LinkedNullParameterType, LinkedNullProject, LinkedStringResult, LowerLinkedContextualArgument, ReadLinkedResult, SameLinkedType } from "./linked_null_types_c.ku"
+ import { LinkedCheckedCall, LinkedLocalAppendIndex, LinkedNullBinding, LinkedNullExpression, LinkedNullFunction, LinkedNullRegion, LinkedNullSlot, LinkedRecordFields, LinkedNullState, LinkedNullValue } from "./link_plan_c.ku"
+ import { RestoreLinkedThunkFrame } from "./link_plan_json_c.ku"
+@@ -383,5 +383,5 @@
+ fn CheckLinkedLocalInitializer(&project: LinkedNullProject, &statement: Node, &ty: TypeNameBinding): null! {
+     if (statement.edge_count == 2) {
+-        declared = LinkedNullType(project, 1, LinkedNullChild(project, 1, statement, 0))?
++        declared = LinkedNullParameterType(project, 1, LinkedNullChild(project, 1, statement, 0), false)?
+         if (!SameLinkedType(declared, ty)) {
+             RejectLayout("linked_local_type", "initializer must match the declared local type", ty.span.clone())?
+--- a/bootstrap/semantics/linked_statement_c.ku
++++ b/bootstrap/semantics/linked_statement_c.ku
+@@ -226,5 +226,6 @@
+     plain_catch = node.edge_count == 3 && result.declaration_kind == "Builtin" && result.name == "null"
+     if (!allowed || state.catch_slot != 0 || (state.plain_value_result && !plain_catch) ||
+-        !(LinkedCopyResult(result) || LinkedStringResult(result) || !LinkedNullHasResultValue(result))) {
++        !(LinkedCopyResult(result) || LinkedStringResult(result) || result.declaration_kind == "LocalJson" ||
++          !LinkedNullHasResultValue(result))) {
+         RejectLayout("unsupported_linked_finally", "expected a checked primitive try/finally outside loops or active handlers", DeclarationSpan(node))?
+     }

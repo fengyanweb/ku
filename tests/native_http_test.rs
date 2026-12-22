@@ -3136,6 +3136,63 @@ fn native_cooperative_handler_timeout_returns_504_and_server_stays_up() {
 }
 
 #[test]
+fn native_elapsed_overflow_unwinds_handler_and_allows_next_request() {
+    let _guard = HTTP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let source = r#"
+import {http,time} from "std"
+fn Elapsed(seconds: int): int {
+    return time.elapsed(time.from_unix(seconds))
+}
+fn Overflow(): HttpResponse {
+    owner = "owned-" + "payload"
+    millis = Elapsed(-9223372036854775)
+    return http.text(owner + str(millis))
+}
+fn Healthy(): HttpResponse {
+    if (Elapsed(0) > 0) return http.text("clean-worker")
+    return http.text("bad-clock")
+}
+fn main(): null! {
+    app = http.server({max_connections:4,max_active_requests:1,max_pending_requests:2})
+    app.get("/overflow",Overflow)
+    app.get("/ok",Healthy)
+    app.listen("__ADDRESS__")?
+    return ok(null)
+}
+"#;
+    let address = unused_local_address();
+    let Some(mut server) = spawn_finite_native_server("elapsed-recovery", source, &address, 4)
+    else {
+        return;
+    };
+    let watchdog = server.arm_kill_watchdog(RUN_TIMEOUT);
+    for _ in 0..2 {
+        // The timestamp fits i64 milliseconds. Only the elapsed subtraction
+        // overflows, after both the outer owner and the helper frame are live.
+        let failed = http_response(
+            &address,
+            "GET /overflow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            Duration::from_secs(3),
+        );
+        assert_status(&failed, "HTTP/1.1 500 Internal Server Error");
+        assert_eq!(
+            failed.split_once("\r\n\r\n").expect("HTTP headers").1,
+            "Internal Server Error"
+        );
+        let recovered = http_response(
+            &address,
+            "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            Duration::from_secs(3),
+        );
+        assert_status(&recovered, "HTTP/1.1 200 OK");
+        assert!(recovered.ends_with("clean-worker"));
+    }
+    assert!(watchdog
+        .wait_for_natural_exit(Duration::from_secs(5))
+        .success());
+}
+
+#[test]
 fn native_calendar_errors_retire_request_and_allow_next_request() {
     if env::var_os("KU_NATIVE_CALENDAR_PACK").is_none() {
         eprintln!("calendar HTTP execution requires the matching private calendar pack");

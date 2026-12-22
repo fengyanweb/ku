@@ -12,6 +12,8 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$OutputRoot,
 
+    [switch]$NativeHost,
+
     [Parameter(DontShow = $true)]
     [switch]$SelfTest
 )
@@ -42,6 +44,9 @@ $kuTlsProjectToolchainChannels = [regex]::Matches($kuTlsProjectToolchainSections
 if ($kuTlsProjectToolchainChannels.Count -ne 1 -or [regex]::Matches($kuTlsProjectToolchainSections[0].Groups[1].Value, '(?m)^\s*channel\s*=').Count -ne 1) { throw 'Project toolchain requires one exact stable channel' }
 $kuTlsReleaseToolchain = $kuTlsProjectToolchainChannels[0].Groups[1].Value
 if ($kuTlsReleaseConfiguration.schema -cne 'ku-release-toolchain-v1' -or $kuTlsReleaseConfiguration.toolchain -cne $kuTlsReleaseToolchain) { throw 'Release toolchain must match rust-toolchain.toml' }
+# Packaging runs natively. Pin both the version and the host without changing
+# rustup's machine-wide selection. Preserve the existing cross-build default.
+$kuTlsRustSelector = if ($NativeHost) { "$kuTlsReleaseToolchain-$Target" } else { $kuTlsReleaseToolchain }
 # Every publisher migration must pass the exact native-static-libs and archive
 # validation below; changing this version never relabels an existing archive.
 
@@ -1412,7 +1417,7 @@ try {
 
     $kuTlsRustc = Invoke-KuTlsBoundedProcess `
         "rustc" `
-        @("+$kuTlsReleaseToolchain", "--version") `
+        @("+$kuTlsRustSelector", "--version") `
         $kuTlsRepositoryRoot `
         $kuTlsBuildRoot `
         "rustc-version" `
@@ -1425,7 +1430,7 @@ try {
     $kuTlsCargo = Invoke-KuTlsBoundedProcess `
         "cargo" `
         @(
-            "+$kuTlsReleaseToolchain",
+            "+$kuTlsRustSelector",
             "rustc",
             "--locked",
             "--release",
@@ -1521,7 +1526,7 @@ fn main() {
     $kuTlsValidatorBinary = Join-Path $kuTlsBuildRoot $(if ($IsWindows) { "validate_tls_archive.exe" } else { "validate_tls_archive" })
     $kuTlsValidatorBuild = Invoke-KuTlsBoundedProcess `
         "rustc" `
-        @("+$kuTlsReleaseToolchain", "--edition=2021", "-C", "panic=abort", "-o", $kuTlsValidatorBinary, $kuTlsValidatorSource) `
+        @("+$kuTlsRustSelector", "--edition=2021", "-C", "panic=abort", "-o", $kuTlsValidatorBinary, $kuTlsValidatorSource) `
         $kuTlsBuildRoot `
         $kuTlsBuildRoot `
         "archive-validator-build" `

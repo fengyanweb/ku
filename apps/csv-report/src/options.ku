@@ -1,0 +1,124 @@
+import { ParseDecimal } from "@stats/decimal"
+
+struct Options {
+    columns: [int]
+    whereCol: int
+    expected: str
+    minCol: int
+    low: float
+    maxCol: int
+    high: float
+    value: int
+    group: int
+    sort: int
+    descending: bool
+    asJson: bool
+    path: str
+}
+
+fn Metrics(): [str] {
+    return ["group", "count", "missing", "sum", "mean", "min", "max", "median", "p95", "variance", "stddev"]
+}
+
+fn column(&header: [str], &name: str): int! {
+    for i in header.len() {
+        if (header[i] == name) return ok(i)
+    }
+    fail "unknown column: " + name
+}
+
+// Arguments include the input file in position zero.
+fn Parse(&header: [str], &args: [str]): Options! {
+    if (header.len() > 1024) fail "more than 1024 columns"
+    known = {}
+    for i in header.len() {
+        name = header[i].clone()
+        if (name.trim() == "") fail "blank header at column " + str(i + 1)
+        if (known.get_or(name, 0) == 1) fail "duplicate header: " + name
+        known[name] = 1
+    }
+    columns: [int] = []
+    selected = {}
+    whereCol = -1
+    expected = ""
+    minCol = -1
+    low = 0.0
+    maxCol = -1
+    high = 0.0
+    value = -1
+    group = -1
+    sortName = ""
+    descending = false
+    asJson = false
+    path = ""
+    seen = {}
+    i = 1
+    while (i < args.len()) {
+        flag = args[i].clone()
+        i += 1
+        if (flag != "--select" && seen.get_or(flag, 0) == 1) fail "duplicate option: " + flag
+        seen[flag] = 1
+        if (flag == "--desc") {
+            descending = true
+            continue
+        }
+        if (i == args.len()) fail "missing argument for " + flag
+        arg = args[i].clone()
+        i += 1
+        if (flag == "--format") {
+            if (arg != "json" && arg != "csv") fail "expected csv or json"
+            asJson = arg == "json"
+        } else if (flag == "-o") {
+            if (arg == "") fail "empty output path"
+            path = arg
+        } else if (flag == "--select") {
+            if (selected.get_or(arg, 0) == 1) fail "duplicate selection"
+            selected[arg] = 1
+            columns = columns.push(column(header, arg)?)
+        } else if (flag == "--value") {
+            value = column(header, arg)?
+        } else if (flag == "--group") {
+            group = column(header, arg)?
+        } else if (flag == "--sort") {
+            if (arg == "") fail "empty sort column"
+            sortName = arg
+        } else if (flag == "--where" || flag == "--min" || flag == "--max") {
+            if (i == args.len()) fail "missing condition for " + flag
+            index = column(header, arg)?
+            if (flag == "--where") {
+                whereCol = index
+                expected = args[i].clone()
+            } else if (flag == "--min") {
+                minCol = index
+                low = ParseDecimal(args[i].clone())?
+            } else {
+                maxCol = index
+                high = ParseDecimal(args[i].clone())?
+            }
+            i += 1
+        } else {
+            fail "unknown option: " + flag
+        }
+    }
+    if (minCol >= 0 && minCol == maxCol && low > high) fail "minimum exceeds maximum"
+    if (descending && sortName == "") fail "--desc requires --sort"
+    if (group >= 0 && value < 0) fail "--group requires --value"
+    if (value >= 0 && columns.len() != 0) fail "use --value or --select"
+    sort = -1
+    if (value < 0) {
+        if (sortName != "") sort = column(header, sortName)?
+        if (columns.len() == 0) {
+            for j in header.len() columns = columns.push(j)
+        }
+    } else if (sortName != "") {
+        names = Metrics()
+        sort = column(names, sortName)?
+        if (sort == 0) fail "sort summaries by a numeric metric"
+    }
+    return ok(Options {
+        columns: columns, whereCol: whereCol, expected: expected,
+        minCol: minCol, low: low, maxCol: maxCol, high: high,
+        value: value, group: group, sort: sort, descending: descending,
+        asJson: asJson, path: path
+    })
+}

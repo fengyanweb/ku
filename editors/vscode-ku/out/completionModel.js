@@ -4,6 +4,7 @@ exports.namespaceMembers = exports.stdFunctions = exports.stdRootModules = expor
 exports.stdImportPathLabels = stdImportPathLabels;
 exports.memberCompletionLabels = memberCompletionLabels;
 exports.globalCompletionLabels = globalCompletionLabels;
+const metadataModel_1 = require("./metadataModel");
 exports.keywords = [
     "async",
     "await",
@@ -33,8 +34,8 @@ exports.keywords = [
     "null",
 ];
 exports.types = ["int", "float", "bool", "str", "null", "HttpRequest", "HttpResponse"];
-exports.builtins = ["len", "str", "ok", "err", "println"];
-exports.stdModules = ["std.fs", "std.http", "std.string", "std.array", "std.object", "std.json", "std.config", "std.time", "std.task", "std.pg", "std.redis", "std.mysql", "std.bytes", "std.net", "std.lexer", "std.parser", "std.zstd", "std.gzip", "std.deflate"];
+exports.builtins = ["len", "str", "ok", "err", "println", "input"];
+exports.stdModules = ["std.fs", "std.http", "std.string", "std.array", "std.object", "std.json", "std.config", "std.time", "std.task", "std.pg", "std.redis", "std.mysql", "std.bytes", "std.net", "std.lexer", "std.parser", "std.zstd", "std.gzip", "std.deflate", "std.cli", "std.math"];
 exports.stdRootModules = exports.stdModules.map((module) => module.slice(4));
 exports.stdFunctions = [
     "fs.read",
@@ -42,7 +43,23 @@ exports.stdFunctions = [
     "fs.write",
     "fs.try_write",
     "fs.exists",
+    "fs.is_file",
+    "fs.is_dir",
+    "fs.size",
+    "fs.modified_unix",
+    "fs.temp_file",
+    "fs.temp_dir",
+    "fs.remove_file",
+    "fs.remove_empty_dir",
+    "fs.copy_new",
+    "fs.move_new",
     "fs.read_dir",
+    "fs.cwd",
+    "fs.mkdir",
+    "fs.write_new",
+    "fs.write_pair",
+    "cli.args",
+    "cli.env",
     "lexer.scan",
     "parser.parse",
     "http.get",
@@ -60,11 +77,18 @@ exports.stdFunctions = [
     "string.len",
     "string.byte_len",
     "string.chars",
+    "string.split",
+    "string.lines",
+    "string.index_of",
+    "string.parse_int",
+    "string.parse_float",
+    ...(0, metadataModel_1.moduleMembers)("math").map(member => `math.${member.name}`),
     "string.trim",
     "string.lower",
     "string.upper",
     "string.slice",
     "array.len",
+    "array.join",
     "array.try_get",
     "array.push",
     "array.concat",
@@ -122,7 +146,8 @@ exports.stdFunctions = [
     "deflate.decompress",
 ];
 exports.namespaceMembers = {
-    fs: ["read", "try_read", "write", "try_write", "exists", "read_dir"],
+    fs: exports.stdFunctions.filter(name => name.startsWith("fs.")).map(name => name.slice(3)),
+    cli: ["args", "env"],
     lexer: ["scan"],
     parser: ["parse"],
     http: ["get", "post", "request", "client", "text", "html", "json", "empty", "redirect", "status", "statusText", "code", "service", "server"],
@@ -161,8 +186,9 @@ exports.namespaceMembers = {
         "gatewayTimeout",
     ],
     code: ["SUCCESS", "CREATED", "ACCEPTED", "NO_CONTENT", "BAD_REQUEST", "UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND", "VALIDATION_FAILED", "INTERNAL_ERROR"],
-    string: ["len", "byte_len", "chars", "contains", "starts_with", "ends_with", "trim", "lower", "upper", "replace", "slice"],
-    array: ["len", "try_get", "push", "concat", "first", "last", "is_empty"],
+    string: (0, metadataModel_1.moduleMembers)("string").map(member => member.name),
+    math: (0, metadataModel_1.moduleMembers)("math").map(member => member.name),
+    array: ["len", "try_get", "push", "concat", "first", "last", "is_empty", "join"],
     object: ["get_or"],
     json: ["encode", "decode", "parse", "try_parse", "stringify"],
     config: ["env", "env_file", "yaml"],
@@ -200,7 +226,7 @@ exports.namespaceMembers = {
     gzip: ["compress", "decompress"],
     deflate: ["compress", "decompress"],
     err: ["domain", "code", "message"],
-    text: ["len", "byte_len", "chars", "contains", "starts_with", "ends_with", "trim", "lower", "upper", "replace", "slice"],
+    text: (0, metadataModel_1.moduleMembers)("string").map(member => member.name),
     values: ["len", "try_get", "push", "concat", "map", "first", "last", "is_empty"],
     items: ["len", "try_get", "push", "concat", "map", "first", "last", "is_empty"],
     nums: ["len", "try_get", "push", "concat", "map", "first", "last", "is_empty"],

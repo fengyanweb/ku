@@ -1,0 +1,256 @@
+import { HttpJsonCode } from "./http_json.ku"
+// The driver passes a validated, unmerged ProductTree and a zero-based
+// ExprStmt index. This produces ONE provider, never a whole-service proof.
+// Other routes must be lowered separately. Keep registration in source order.
+import { Op, TextLiteral } from "./numeric.ku"
+import { HttpHandlerScope, HttpTextFact, HttpLeafResponse } from "./http_response.ku"
+
+fn methodOf(&ops:[Op],call:int,&binding:str):str! {
+    if (ops[call].kind!="Call" || ops[call].args.len()==0) fail "http route expected call"
+    selector=ops[call].args[0]
+    if (ops[selector].kind!="Field" || ops[selector].args.len()!=1) fail "http route expected method"
+    receiver=ops[selector].args[0]
+    if (ops[receiver].kind!="Variable" || ops[receiver].args.len()!=0 ||
+        ops[receiver].text!=binding) fail "http route wrong receiver"
+    return ok(ops[selector].text.clone())
+}
+
+// Only a direct, unaliased constructor followed by route calls. The
+// control-flow compiler still owns all other statements and the listener.
+fn boundRoute(&ops:[Op],site:int):str! {
+    top=ops.len()-1
+    if (site<0 || site>=top || ops.len()>2048 || ops[top].kind!="Program") fail "http route invalid site"
+    entry=-1
+    for i in ops[top].args.clone() {
+        if (ops[i].kind=="Function" && ops[i].text=="main") {
+            if (entry>=0) fail "http route duplicate entry"
+            entry=i
+        }
+    }
+    if (entry<0 || ops[entry].body.len()<2) fail "http route expected entry"
+    for p in ops[entry].args.clone() {
+        if (ops[p].kind=="Parameter") fail "http route unexpected entry parameter"
+    }
+    init=ops[entry].body[0]
+    if (ops[init].kind!="Assign" || ops[init].args.len()!=1) fail "http route requires fresh server"
+    binding=ops[init].text.clone()
+    if (binding=="" || binding=="http") fail "http route invalid server name"
+    creator=ops[init].args[0]
+    name=methodOf(ops,creator,"http")?
+    if ((name!="service" && name!="server") || ops[creator].args.len()>2 ||
+        (ops[creator].args.len()==2 && ops[ops[creator].args[1]].kind!="ObjectLiteral"))
+        fail "http route requires default options or a literal config object"
+    for j in ops[entry].body.len()-1 {
+        current=ops[entry].body[j+1]
+        if (ops[current].kind!="ExprStmt" || ops[current].args.len()!=1) fail "http route non-linear prefix"
+        call=ops[current].args[0]
+        method=methodOf(ops,call,binding)?
+        if ((method!="get" && method!="post") || ops[call].args.len()!=3) fail "http route unsupported registration"
+        path=ops[call].args[1]
+        if (ops[path].kind!="String" || ops[path].text.byte_len()>8192) fail "http route expected bounded path"
+        arg=ops[call].args[2]
+        if (ops[arg].kind!="Variable" && ops[arg].kind!="FunctionExpr") fail "http route expected handler"
+        if (current==site) {
+            if (method=="get") return ok("GET")
+            return ok("POST")
+        }
+    }
+    fail "http route detached registration"
+}
+
+fn handlerFor(&ops:[Op],call:int):int! {
+    arg=ops[call].args[2]
+    if (ops[arg].kind=="FunctionExpr") return ok(arg)
+    selector=ops[call].args[0]
+    if (ops[arg].text==ops[ops[selector].args[0]].text) fail "http route local handler shadowed"
+    found=-1
+    for n in ops[ops.len()-1].args.clone() {
+        if (ops[n].kind=="Import") {
+            for k in ops[n].args.clone() {
+                if (ops[k].text==ops[arg].text) fail "http route imported handler"
+                for alias in ops[k].args.clone() {
+                    if (ops[alias].text==ops[arg].text) fail "http route ambiguous handler"
+                }
+            }
+        } else if (ops[n].text==ops[arg].text) {
+            if (ops[n].kind!="Function" || found>=0) fail "http route expected distinct sync function"
+            found=n
+        }
+    }
+    if (found<0) fail "http route missing handler"
+    return ok(found)
+}
+
+fn requestArity(&ops:[Op],owner:int):int! {
+    arity=0
+    for p in ops[owner].args.clone() {
+        if (ops[p].kind!="Parameter") continue
+        if (arity!=0 || ops[p].text=="http" || ops[p].args.len()>1) fail "http route unexpected parameter"
+        if (ops[p].args.len()==0) {
+            if (ops[owner].kind!="FunctionExpr" || ops[p].value!=0) fail "http route missing request type"
+        } else {
+            t=ops[p].args[0]
+            if (ops[t].kind!="TypeName" || ops[t].text!="HttpRequest" || ops[t].args.len()!=0)
+                fail "http route incompatible request"
+        }
+        if (ops[p].value<0 || ops[p].value>1) fail "http route invalid passing mode"
+        arity=1+ops[p].value
+    }
+    return ok(arity)
+}
+
+fn bodyClone(&ops:[Op],owner:int,expr:int):bool {
+    if (ops[expr].kind!="Call" || ops[expr].args.len()!=1) return false
+    selector=ops[expr].args[0]
+    if (ops[selector].kind!="Field" || ops[selector].text!="clone" || ops[selector].args.len()!=1) return false
+    field=ops[selector].args[0]
+    if (ops[field].kind!="Field" || ops[field].text!="body" || ops[field].args.len()!=1) return false
+    receiver=ops[field].args[0]
+    if (ops[receiver].kind!="Variable" || ops[receiver].args.len()!=0) return false
+    for p in ops[owner].args.clone() {
+        if (ops[p].kind=="Parameter" && ops[p].text==ops[receiver].text) return true
+    }
+    return false
+}
+
+// Never splice Ku strings or names directly into C. A source-level body
+// clone uses the existing runtime. The worker retains ownership of a View,
+// whereas an owned request must be dropped even along the timeout edge.
+fn leafCode(site:int,arity:int,status:int,&mime:str,&body:str,copy:bool,&verb:str,&path:str,&generated:str):str! {
+    suffix=str(site)
+    fnName="ku_sync_leaf_"+suffix.clone()
+    params="void* env"
+    if (arity==1) params+=", KuStruct___ku_http_request req"
+    if (arity==2) params+=", const KuStruct___ku_http_request* req"
+    src="#if !defined(KU_HTTP_RESPONSE_HAS_HEADER_MAP) || !KU_HTTP_RESPONSE_HAS_HEADER_MAP\n#error full HTTP response ABI required\n#endif\n"
+    src+="static KuStruct___ku_http_response "+fnName.clone()+"("+params+") {\n"
+    src+="    (void)env;\n    if (++__ku_call_depth > KU_MAX_CALL_DEPTH) { fprintf(stderr, \"maximum call depth exceeded: %d\\n\", KU_MAX_CALL_DEPTH); exit(1); }\n"
+    if (arity==2) src+="    (void)req;\n"
+    src+="    KuStruct___ku_http_response response = {0};\n    int expired = __ku_handler_timeout_poll();\n"
+    src+="    if (expired) __ku_handler_timeout_enter();\n    else {\n"
+    if (generated!="") src+=generated.clone()
+    else src+="        response.status = "+str(status)+";\n"
+    if (mime!="") {
+        src+=TextLiteral(0,mime)?
+        src+="        response.content_type = ku_string_static(ku_const_0, sizeof(ku_const_0)-1);\n"
+        if (copy) {
+            if (arity==1) src+="        response.body = ku_string_clone(req.body);\n"
+            else if (arity==2) src+="        response.body = ku_string_clone(req->body);\n"
+            else fail "http route missing request"
+        } else {
+            src+=TextLiteral(1,body)?
+            src+="        response.body = ku_string_static(ku_const_1, sizeof(ku_const_1)-1);\n"
+        }
+    }
+    src+="    }\n"
+    if (arity==1) src+="    ku_drop_struct___ku_http_request(&req);\n"
+    src+="    if (expired) __ku_handler_timeout_leave();\n    --__ku_call_depth;\n    return response;\n}\n"
+    src+="static void ku_register_leaf_"+suffix+"(KuHttpServer* app) {\n"
+    src+=TextLiteral(2,verb)?
+    src+=TextLiteral(3,path)?
+    args="app,ku_string_static(ku_const_2,sizeof(ku_const_2)-1),ku_string_static(ku_const_3,sizeof(ku_const_3)-1),"
+    if (arity==2) src+="    ku_http_server_add_view_route("+args+"(KuHttpViewInvoke){.response="+fnName+"},NULL,0);\n"
+    else if (arity==1) src+="    ku_stage_http_register_owned("+args+fnName+");\n"
+    else if (arity==0) src+="    ku_stage_http_register_plain("+args+fnName+");\n"
+    else fail "http route unknown invocation ABI"
+    return ok(src+"}\n")
+}
+
+fn HttpLeafProvider(&ops:[Op],site:int):str! {
+    verb=boundRoute(ops,site)?
+    return simpleProvider(ops,site,verb)
+}
+
+fn simpleProvider(&ops:[Op],site:int,&verb:str):str! {
+    registration=ops[site].args[0]
+    path=ops[registration].args[1]
+    handler=handlerFor(ops,registration)?
+    if (ops[handler].body.len()!=1 || ops[handler].other.len()!=0) fail "http route expected leaf"
+    ret=ops[handler].body[0]
+    if (ops[ret].kind!="Return" || ops[ret].args.len()!=1) fail "http route expected return"
+    if (HttpHandlerScope(ops,ret)?!=handler) fail "http route invalid scope"
+    arity=requestArity(ops,handler)?
+    call=ops[ret].args[0]
+    method=methodOf(ops,call,"http")?
+    status=204
+    body=""
+    mime=""
+    copy=false
+    count=ops[call].args.len()
+    if (method=="json") {
+        generated=HttpJsonCode(ops,handler,call,arity)?
+        return leafCode(site,arity,0,"","",false,verb,ops[path].text,generated)
+    }
+    if (method=="empty") {
+        if (count>2) fail "http route expected optional status"
+        if (count==2) {
+            n=ops[call].args[1]
+            if (ops[n].kind!="Int") fail "http route requires literal status"
+            status=ops[n].value
+        }
+    } else {
+        if ((method!="text" && method!="html") || count<2 || count>3) fail "http route unsupported response"
+        expr=ops[call].args[count-1]
+        facts:[HttpTextFact]=[]
+        if (ops[expr].kind=="String") {
+            body=ops[expr].text.clone()
+            if (body.byte_len()>65536) fail "http route body literal limit"
+        } else {
+            if (arity==0 || !bodyClone(ops,handler,expr)) fail "http route requires owned body"
+            facts=facts.push(HttpTextFact{node:expr,type_name:"str",owned:true})
+            copy=true
+        }
+        spec=HttpLeafResponse(ops,ret,facts,method=="html")?
+        status=spec.constant_status
+        mime=spec.content_type
+    }
+    if (status<100 || status>599) fail "http route expected status 100..599"
+    return leafCode(site,arity,status,mime,body,copy,verb,ops[path].text,"")
+}
+
+// Configured entries verify the receiver against the current main binding.
+// Validate the shape and verb again before resolving the handler and
+// reusing the same registration code as the default server.
+fn HttpRouteOwner(&ops:[Op],site:int):int! {
+    if (site<0 || site>=ops.len() || ops.len()>2048 || ops[ops.len()-1].kind!="Program")
+        fail "http configured invalid site"
+    if (ops[site].kind!="ExprStmt" || ops[site].args.len()!=1) fail "http configured expected statement"
+    registration=ops[site].args[0]
+    if (ops[registration].kind!="Call" || ops[registration].args.len()!=3) fail "http configured expected route"
+    selector=ops[registration].args[0]
+    if (ops[selector].kind!="Field" || ops[selector].args.len()!=1 ||
+        (ops[selector].text!="get" && ops[selector].text!="post")) fail "http configured expected method"
+    receiver=ops[selector].args[0]
+    if (ops[receiver].kind!="Variable" || ops[receiver].text=="http") fail "http configured invalid receiver"
+    path=ops[registration].args[1]
+    if (ops[path].kind!="String" || ops[path].text.byte_len()>8192) fail "http configured expected bounded path"
+    callee=ops[registration].args[2]
+    if (ops[callee].kind!="Variable" && ops[callee].kind!="FunctionExpr") fail "http configured expected handler"
+    return handlerFor(ops,registration)
+}
+
+fn HttpRouteArity(&ops:[Op],owner:int):int! {
+    return requestArity(ops,owner)
+}
+
+fn verifyVerb(&ops:[Op],site:int,&verb:str):null! {
+    selector=ops[ops[site].args[0]].args[0]
+    if ((verb=="POST" && ops[selector].text=="post") || (verb=="GET" && ops[selector].text=="get"))
+        return ok(null)
+    fail "http configured verb mismatch"
+}
+
+fn HttpRouteLeaf(&ops:[Op],site:int,&verb:str):str! {
+    HttpRouteOwner(ops,site)?
+    verifyVerb(ops,site,verb)?
+    return simpleProvider(ops,site,verb)
+}
+
+fn HttpRouteChecked(&ops:[Op],site:int,&verb:str,&generated:str):str! {
+    handler=HttpRouteOwner(ops,site)?
+    verifyVerb(ops,site,verb)?
+    arity=requestArity(ops,handler)?
+    path=ops[ops[site].args[0]].args[1]
+    if (generated=="") fail "http configured missing response"
+    return leafCode(site,arity,0,"","",false,verb,ops[path].text,generated)
+}

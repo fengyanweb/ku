@@ -1,0 +1,67 @@
+--- a/bootstrap/semantics/linked_parameters_c.ku
++++ b/bootstrap/semantics/linked_parameters_c.ku
+@@ -377,35 +377,39 @@
+         direct = drops == ""
+     }
+-    if (arrays && !CanCloneManagedRecord(next.layouts, layout)) {
++    if (direct) {
++        next.code += "    " + value.text.clone() + " = " + text + ";\n"
++    } else if (arrays && !CanCloneManagedRecord(next.layouts, layout)) {
+         fields = LinkedRecordFields(next.layouts, next.owning_layouts, value.ty)?
+-        count = fields.len()
+-        index = 0
+-        while (index < count) {
++        // The fresh slot is zero-initialized and registered for cleanup.
++        // On failure, release only the fields already copied into it.
++        for index in fields.len() {
+             field = fields[index].resolved.clone()
+             suffix = ".f" + str(index)
+             origin = text.clone() + suffix.clone()
+             target = value.text.clone() + suffix
+-            integer_array = field.declaration_kind == "BuiltinArray" && field.name == "int"
+-            if (!integer_array && !LinkedCopyResult(field)) {
+-                RejectLayout("linked_nested_array_clone", "record snapshot requires immediate [int] or Copy int and bool fields", field.span.clone())?
++            if (LinkedStringResult(field)) {
++                next.uses_clone = true
++                next.uses_struct_view = true
++                next.code += "    { KuProjectionString part = " + origin + ";\n"
++                    + "        if ((part.len && !part.ptr) || part.storage > KU_PROJECTION_STRING_OWNED || (part.storage == KU_PROJECTION_STRING_OWNED && part.len > part.capacity)) { invalid_struct_view = true; goto cleanup; }\n"
++                    + "        if (!ku_linked_clone_string(part, &" + target + ")) { out_of_memory = true; goto cleanup; }\n    }\n"
++            } else {
++                integer_array = field.declaration_kind == "BuiltinArray" && field.name == "int"
++                if (!integer_array && !LinkedCopyResult(field))
++                    RejectLayout("linked_nested_array_clone", "record snapshot requires immediate [int], str, int or bool fields", field.span.clone())?
++                next = RegisterLinkedNullType(project, next, field)?
++                if (integer_array) {
++                    next.uses_int_snapshot = true
++                    next.code += LinkedIntSnapshotCall(origin, target, "t" + str(id) + "_" + str(index))
++                } else {
++                    next.code += "    " + target + " = " + origin + ";\n"
++                }
+             }
+-            next = RegisterLinkedNullType(project, next, field)?
+-            if (integer_array) {
+-                next.uses_int_snapshot = true
+-                next.code += LinkedIntSnapshotCall(origin, target, "t" + str(id) + "_" + str(index))
+-            } else {
+-                next.code += "    " + target + " = " + origin + ";\n"
+-            }
+-            index = index + 1
+-        }
+-        return ok(LinkedNullExpression { state: next, value: value })
+-    }
+-    if (direct) {
+-        next.code += "    " + value.text.clone() + " = " + text + ";\n"
+-        return ok(LinkedNullExpression { state: next, value: value })
+-    }
+-    next = RegisterLinkedElementClone(next, layout)
+-    if (arrays) next.uses_struct_view = true
+-    next.code += LinkedRecordCloneCall(layout, arrays, text, value.text)
++        }
++    } else {
++        next = RegisterLinkedElementClone(next, layout)
++        if (arrays) next.uses_struct_view = true
++        next.code += LinkedRecordCloneCall(layout, arrays, text, value.text)
++    }
+     return ok(LinkedNullExpression { state: next, value: value })
+ }

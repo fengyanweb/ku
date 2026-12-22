@@ -1,0 +1,184 @@
+// A layout describes one source region. Store the first definitions, not
+// source spellings, across lexical blocks. All indices are zero based.
+import { Op } from "./numeric.ku"
+import { PgDefinition } from "./pg_tree.ku"
+import { BlockRoot } from "./pg_slots.ku"
+
+struct PgGetShape {
+    proc:int
+    number:int
+    valid:int
+    status:int
+    body:int
+    readyStatus:int
+    readyBody:int
+    key:int
+    compare:str
+    limit:int
+    equal:bool
+}
+
+fn GetPlain(&op:Op,&kind:str,count:int):bool {
+    return op.kind==kind && op.args.len()==count && op.body.len()==0 && op.other.len()==0
+}
+
+fn GetStore(&ops:[Op],i:int):int! {
+    if (!GetPlain(ops[i],"Assign",1) || ops[i].text=="") fail "get expected local assignment"
+    return ok(ops[i].args[0])
+}
+
+fn getVar(&ops:[Op],&up:[int],i:int,target:int):null! {
+    if (!GetPlain(ops[i],"Variable",0) || PgDefinition(ops,up,i)!=target)
+        fail "get variable binding mismatch"
+    return ok(null)
+}
+
+fn getCall(&ops:[Op],node:int,&method:str,count:int):int! {
+    if (!GetPlain(ops[node],"Call",count+1)) fail "get expected method call"
+    field=ops[node].args[0]
+    if (!GetPlain(ops[field],"Field",1) || ops[field].text!=method) fail "get unexpected method"
+    return ok(ops[field].args[0])
+}
+
+fn getChecked(&ops:[Op],i:int):int! {
+    source=GetStore(ops,i)?
+    if (!GetPlain(ops[source],"TryUnwrap",1)) fail "get expected checked result"
+    return ok(ops[source].args[0])
+}
+
+fn getNamespace(&ops:[Op],&up:[int],i:int):null! {
+    if (!GetPlain(ops[i],"Variable",0) || PgDefinition(ops,up,i)>=0) fail "get shadowed JSON namespace"
+    seen=false
+    for d in ops[ops.len()-1].args.clone() {
+        if (ops[d].kind!="Import") continue
+        for n in ops[d].args.clone() {
+            if (ops[n].text!=ops[i].text) continue
+            direct=ops[d].text=="std.json" && GetPlain(ops[n],"ImportNamespace",0)
+            named=ops[d].text=="std" && ops[i].text=="json" && GetPlain(ops[n],"ImportName",0)
+            if (seen || (!direct && !named)) fail "get ambiguous JSON import"
+            seen=true
+        }
+    }
+    if (!seen) fail "get missing JSON import"
+    return ok(null)
+}
+
+fn getNormalization(&ops:[Op],&up:[int],node:int,integer:int,text:int):bool! {
+    if (!GetPlain(ops[node],"Binary",2) || (ops[node].text!="==" && ops[node].text!="!="))
+        fail "get expected canonical text comparison"
+    call=ops[node].args[0]
+    other=ops[node].args[1]
+    if (ops[call].kind=="Variable") {
+        call=ops[node].args[1]
+        other=ops[node].args[0]
+    }
+    if (!GetPlain(ops[call],"Call",2)) fail "get expected integer formatting"
+    callee=ops[call].args[0]
+    if (!GetPlain(ops[callee],"Variable",0) || ops[callee].text!="str" || PgDefinition(ops,up,callee)>=0)
+        fail "get expected builtin str"
+    getVar(ops,up,ops[call].args[1],integer)?
+    getVar(ops,up,other,text)?
+    return ok(ops[node].text=="==")
+}
+
+fn getPath(&ops:[Op],&up:[int],request:int,text:int):int! {
+    call=GetStore(ops,text)?
+    key=getCall(ops,call,"clone",0)?
+    if (!GetPlain(ops[key],"Field",1) || ops[key].text=="") fail "get expected parameter key"
+    map=ops[key].args[0]
+    if (!GetPlain(ops[map],"Field",1) || ops[map].text!="params") fail "get expected request parameters"
+    getVar(ops,up,ops[map].args[0],request)?
+    return ok(key)
+}
+
+fn getTry(&ops:[Op],i:int):int! {
+    if (ops[i].kind!="Try" || ops[i].body.len()!=1 || ops[i].other.len()!=1 || ops[i].args.len()!=0)
+        fail "get expected protected conversion"
+    region=ops[i].body[0]
+    handler=ops[i].other[0]
+    if (ops[region].kind!="TryBody" || ops[region].body.len()!=4 || ops[region].args.len()!=0 ||
+        ops[region].other.len()!=0) fail "get unsupported conversion sequence"
+    if (ops[handler].kind!="Catch" || ops[handler].body.len()!=1 || ops[handler].args.len()!=1 ||
+        ops[handler].other.len()!=0 || !GetPlain(ops[ops[handler].args[0]],"CatchBinding",0) ||
+        !GetPlain(ops[ops[handler].body[0]],"CatchBody",0)) fail "get expected empty catch"
+    return ok(region)
+}
+
+fn getPair(&ops:[Op],a:int,b:int):int! {
+    left=GetStore(ops,a)?
+    right=GetStore(ops,b)?
+    if (GetPlain(ops[left],"Int",0) && ops[left].value>=0) return ok(a)
+    if (GetPlain(ops[right],"Int",0) && ops[right].value>=0) return ok(b)
+    fail "get expected integer initializer"
+}
+
+fn otherSlot(a:int,b:int,i:int):int {
+    if (a==i) return b
+    return a
+}
+
+fn GetShape(&ops:[Op],&up:[int],proc:int,branch:int):PgGetShape! {
+    if (ops[proc].args.len()!=2 || ops[proc].body.len()<6 || ops[proc].body[5]!=branch)
+        fail "get unsupported pre-query sequence"
+    input=ops[proc].args[0]
+    result=ops[proc].args[1]
+    if (!GetPlain(ops[input],"Parameter",1) || ops[input].value!=0 ||
+        !GetPlain(ops[result],"TypeResult",1)) fail "get expected checked request handler"
+    req=ops[input].args[0]
+    res=ops[result].args[0]
+    if (!GetPlain(ops[req],"TypeName",0) || ops[req].text!="HttpRequest" ||
+        !GetPlain(ops[res],"TypeName",0) || ops[res].text!="HttpResponse")
+        fail "get expected HTTP handler types"
+    pre=ops[proc].body.clone()
+    number=getPair(ops,pre[0],pre[1])?
+    valid=otherSlot(pre[0],pre[1],number)
+    flag=GetStore(ops,valid)?
+    if (!GetPlain(ops[flag],"Bool",0) || (ops[flag].text!="false" && ops[flag].text!="true"))
+        fail "get expected boolean initializer"
+    region=getTry(ops,pre[2])?
+    text=ops[region].body[0]
+    decoded=ops[region].body[1]
+    integer=ops[region].body[2]
+    test=ops[region].body[3]
+    if (PgDefinition(ops,up,text)>=0 || PgDefinition(ops,up,decoded)>=0 ||
+        PgDefinition(ops,up,integer)!=number || PgDefinition(ops,up,test)!=valid)
+        fail "get conversion binding mismatch"
+    field=getPath(ops,up,input,text)?
+    parse=getChecked(ops,decoded)?
+    ns=getCall(ops,parse,"decode",1)?
+    getNamespace(ops,up,ns)?
+    source=getCall(ops,ops[parse].args[1],"clone",0)?
+    getVar(ops,up,source,text)?
+    read=getChecked(ops,integer)?
+    value=getCall(ops,read,"as_int",0)?
+    getVar(ops,up,value,decoded)?
+    guard=GetStore(ops,test)?
+    if (ops[guard].kind!="Binary" || ops[guard].text!="&&" || ops[guard].args.len()!=1 ||
+        ops[guard].body.len()!=1 || ops[guard].other.len()!=0) fail "get expected short circuit"
+    cmp=ops[guard].args[0]
+    if (!GetPlain(ops[cmp],"Binary",2)) fail "get invalid numeric guard"
+    op=ops[cmp].text.clone()
+    if (op!=">" && op!=">=" && op!="<" && op!="<=" && op!="==" && op!="!=")
+        fail "get expected integer comparison"
+    bound=ops[cmp].args[1]
+    if (!GetPlain(ops[bound],"Int",0) || ops[bound].value<0) fail "get expected integer threshold"
+    getVar(ops,up,ops[cmp].args[0],integer)?
+    equal=getNormalization(ops,up,ops[guard].body[0],integer,text)?
+    status=getPair(ops,pre[3],pre[4])?
+    body=otherSlot(pre[3],pre[4],status)
+    if (ops[branch].kind!="If" || ops[branch].args.len()!=1 || ops[branch].body.len()!=3 ||
+        ops[branch].other.len()!=0) fail "get expected query branch"
+    getVar(ops,up,ops[branch].args[0],valid)?
+    a=ops[branch].body[0]
+    b=ops[branch].body[1]
+    before=getPair(ops,a,b)?
+    fallback=otherSlot(a,b,before)
+    if (!GetPlain(ops[ops[body].args[0]],"String",0) ||
+        !GetPlain(ops[ops[fallback].args[0]],"String",0)) fail "get expected response text"
+    if (BlockRoot(ops,up,number)?!=number || BlockRoot(ops,up,valid)?!=valid ||
+        BlockRoot(ops,up,status)?!=status || BlockRoot(ops,up,body)?!=body ||
+        BlockRoot(ops,up,before)?!=status || BlockRoot(ops,up,fallback)?!=body)
+        fail "get conflicting response bindings"
+    return ok(PgGetShape{proc:proc,number:number,valid:valid,status:status,body:body,
+        readyStatus:before,readyBody:fallback,key:field,compare:op,limit:ops[bound].value,equal:equal})
+}

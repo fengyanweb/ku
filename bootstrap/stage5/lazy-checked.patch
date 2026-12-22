@@ -1,0 +1,53 @@
+--- a/bootstrap/semantics/project_manifest.ku
++++ b/bootstrap/semantics/project_manifest.ku
+@@ -4,5 +4,5 @@
+ import { LinkedChildKindIs } from "./link_plan_json_c.ku"
+ import { RequireLinkedMutableBinding, RequireLinkedMutableName } from "./call_contracts.ku"
+-import { LinkedNullBinding, LinkedNullIntArrayOwner, LinkedNullOwnedArray, LinkedNullExpression, LinkedNullState, LinkedReadonlyExpression } from "./link_plan_c.ku"
++import { LinkedNullBinding, LinkedNullIntArrayOwner, LinkedNullOwnedArray, LinkedNullExpression, LinkedNullState, LinkedReadonlyExpression, PreserveLinkedOwners } from "./link_plan_c.ku"
+ import { LinkedBuiltin, LinkedIntResult, LinkedNullChild, LinkedNullNode, LinkedNullProject, LinkedStringResult } from "./linked_null_types_c.ku"
+ import { LinkedMemberUnavailable, RequireLinkedMove } from "./linked_member_ownership.ku"
+@@ -260,18 +260,15 @@
+ fn DictionaryPredicate(&project: LinkedNullProject, state: LinkedNullState, id: int, depth: int): LinkedNullExpression! {
+     if (depth >= 32) { return LowerLinkedNullRead(project, state, id, depth) }
+-    if (project.supplied[0].named.parsed.arena.nodes[id - 1].kind != "Binary") {
+-        if (depth > 0) { return LowerLinkedNullRead(project, state, id, depth) }
+-        return LowerLinkedPredicate(project, state, id)
+-    }
+     node = LinkedNullNode(project, 1, id)
++    if (node.kind != "Binary") {
++        if (depth == 0) { return LowerLinkedPredicate(project, state, id) }
++        if (node.kind != "TryUnwrap") { return LowerLinkedNullRead(project, state, id, depth) }
++        before = state.slots.clone()
++        tested = LowerLinkedPredicate(project, state, id)?
++        PreserveLinkedOwners(before, tested.state.slots, node)?
++        return ok(tested)
++    }
+     if (node.edge_count == 2 && (node.text == "||" || node.text == "&&")) {
+-        // Keep the scalar reader for functions that have no local dictionary.
+-        if (depth == 0) {
+-            found_map = false
+-            for i in state.slots.len() {
+-                if (state.slots[i].value.ty.declaration_kind == "LocalIntMap") { found_map = true }
+-            }
+-            if (!found_map) { return LowerLinkedPredicate(project, state, id) }
+-        }
++        // A guard can contain a checked operand even without a dictionary.
+         // Same lazy evaluation as readLinkedBinary: emit the entire RHS in
+         // the taken branch, including any key, fallback or bounds checks.
+@@ -298,6 +295,13 @@
+     else { found = dictionaryLookup(project, state, source) }
+     if (found == 0) {
+-        if (depth > 0) { return LowerLinkedNullRead(project, state, id, depth) }
+-        return LowerLinkedPredicate(project, state, id)
++        if (depth == 0) { return LowerLinkedPredicate(project, state, id) }
++        if (!checked) { return LowerLinkedNullRead(project, state, id, depth) }
++        // Compare while both temporaries are alive. An enclosing logical
++        // predicate can skip this path, so outer owners and individual
++        // member moves must agree with the state on the skipped edge.
++        before = state.slots.clone()
++        tested = LowerLinkedPredicate(project, state, id)?
++        PreserveLinkedOwners(before, tested.state.slots, node)?
++        return ok(tested)
+     }
+     payload = dictionaryRead(project, state, found, checked)?

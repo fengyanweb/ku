@@ -1,0 +1,171 @@
+// Map each write to the original lexical binding. All indices are zero-based
+// ProductTree positions. Only checked, owned-input record tasks enter this pass.
+import { Op } from "./numeric.ku"
+import { Identifier } from "./common.ku"
+import { PgParents, PgOuter, PgVisible, PgDefines, UnderPgRegion } from "./pg_tree.ku"
+
+struct ObjectShape {
+    task:int
+    input:int
+    record:int
+    tail:int
+    up:[int]
+    origins:[int]
+    types:[str]
+}
+
+fn ObjectPlain(&op:Op,n:int):bool {
+    return op.args.len()==n && op.body.len()==0 && op.other.len()==0
+}
+
+fn memberName(&name:str):null! {
+    Identifier(name)?
+    reserved=" auto break case char const continue default do double else enum extern float for goto if "
+        +"inline int long register restrict return short signed sizeof static struct switch typedef union "
+        +"unsigned void volatile while _Alignas _Alignof _Atomic _Bool _Complex _Generic _Imaginary "
+        +"_Noreturn _Static_assert _Thread_local bool true false NULL "
+    if (reserved.contains(" "+name.clone()+" ")) fail "object reserved record member"
+    return ok(null)
+}
+
+fn checkSignature(&ops:[Op],&up:[int],task:int):int! {
+    root=ops.len()-1
+    if (task<0 || task>=root || PgOuter(up,task)!=root || ops[task].kind!="AsyncFunction" ||
+        ops[task].args.len()!=2 || ops[task].other.len()!=0 || ops[task].body.len()<2)
+        fail "object expected a top-level asynchronous record task"
+    Identifier(ops[task].text)?
+    input=ops[task].args[0]
+    result=ops[task].args[1]
+    if (ops[input].kind!="Parameter" || ops[input].value!=0 || !ObjectPlain(ops[input],1))
+        fail "object expected one owned string"
+    arg=ops[input].args[0]
+    if (ops[arg].kind!="TypeName" || ops[arg].text!="str" || !ObjectPlain(ops[arg],0))
+        fail "object expected one owned string"
+    if (ops[result].kind!="TypeResult" || !ObjectPlain(ops[result],1)) fail "object expected checked result"
+    ty=ops[result].args[0]
+    if (ops[ty].kind!="TypeName" || !ObjectPlain(ops[ty],0)) fail "object expected record"
+    memberName(ops[ty].text)?
+    record=-1
+    imported=false
+    for i in ops[root].args.clone() {
+        if (ops[i].kind=="Import") {
+            for k in ops[i].args.clone() {
+                if (ops[k].text=="ok" || ops[k].text==ops[ty].text || ops[k].text==ops[task].text)
+                    fail "object conflicting import"
+                if (ops[k].text!="json") continue
+                direct=ops[i].text=="std.json" && ops[k].kind=="ImportNamespace"
+                group=ops[i].text=="std" && ops[k].kind=="ImportName"
+                if (imported || (!direct && !group) || !ObjectPlain(ops[k],0)) fail "object conflicting JSON import"
+                imported=true
+            }
+            continue
+        }
+        if (ops[i].text=="json" || ops[i].text=="ok" || (i!=task && ops[i].text==ops[task].text))
+            fail "object shadowed declaration"
+        if (ops[i].text!=ops[ty].text) continue
+        if (record>=0 || ops[i].kind!="Struct" || i>=task || ops[i].args.len()==0 ||
+            ops[i].args.len()>64 || !ObjectPlain(ops[i],ops[i].args.len())) fail "object invalid result declaration"
+        record=i
+    }
+    if (!imported) fail "object missing JSON import"
+    if (record<0) fail "object unknown result declaration"
+    for field in ops[record].args.clone() {
+        if (ops[field].kind!="StructField" || !ObjectPlain(ops[field],1)) fail "object invalid member"
+        memberName(ops[field].text)?
+        for j in ops[record].args.clone() {
+            if (j!=field && ops[j].text==ops[field].text) fail "object duplicate member"
+        }
+        k=ops[field].args[0]
+        if (ops[k].kind!="TypeName" || !ObjectPlain(ops[k],0) ||
+            (ops[k].text!="str" && ops[k].text!="bool" && ops[k].text!="int"))
+            fail "object unsupported member type"
+    }
+    return ok(record)
+}
+
+// Only these effects can introduce a managed temporary. The emission pass
+// validates the exact arity, receiver type, force and handler for each use.
+fn assignType(&ops:[Op],i:int):str! {
+    if (!ObjectPlain(ops[i],1)) fail "object invalid assignment"
+    j=ops[i].args[0]
+    if (ops[j].kind=="String") return ok("str")
+    if (ops[j].kind=="Int") return ok("int")
+    if (ops[j].kind=="Bool" || ops[j].kind=="Unary" || ops[j].kind=="Binary") return ok("bool")
+    checked=ops[j].kind=="TryUnwrap"
+    if (checked) {
+        if (!ObjectPlain(ops[j],1)) fail "object invalid checked expression"
+        j=ops[j].args[0]
+        if (ops[j].kind=="Index") return ok("KuValue")
+    }
+    if (ops[j].kind=="Call" && ops[j].args.len()>0) {
+        field=ops[j].args[0]
+        if (ops[field].kind=="Field") {
+            if (checked && ops[field].text=="decode") return ok("KuValue")
+            if (checked && ops[field].text=="as_str") return ok("str")
+            if (checked && ops[field].text=="as_int") return ok("int")
+            if (!checked && ops[field].text=="byte_len") return ok("int")
+            if (!checked && ops[field].text=="contains") return ok("bool")
+        }
+    }
+    fail "object unsupported RHS or missing propagation"
+}
+
+fn ObjectLayout(&ops:[Op],task:int):ObjectShape! {
+    up=PgParents(ops)?
+    record=checkSignature(ops,up,task)?
+    input=ops[task].args[0]
+    tail=ops[task].body[ops[task].body.len()-1]
+    if (ops[tail].kind!="Return" || !ObjectPlain(ops[tail],1)) fail "object expected final return"
+    origins:[int]=[]
+    types:[str]=[]
+    count=0
+    for i in ops.len() {
+        origin=-1
+        ty=""
+        if (i>=input && i<task && UnderPgRegion(up,task+1,i)) {
+            if (PgDefines(ops[i])) {
+                Identifier(ops[i].text)?
+                if (ops[i].text=="json" || ops[i].text=="ok" || ops[i].text==ops[record].text)
+                    fail "object shadowed binding"
+            }
+            if (i==input) {
+                origin=i
+                ty="str"
+            } else if (ops[i].kind=="Assign") {
+                origin=i
+                ty=assignType(ops,i)?
+                for j in i {
+                    if (origins[j]!=j || ops[j].text!=ops[i].text || !PgVisible(up,j,i)) continue
+                    if (ty!=types[j]) fail "object assignment type mismatch"
+                    if (ty=="KuValue" || j==input) fail "object cannot replace JSON owner or input"
+                    origin=j
+                    break
+                }
+            }
+            if (origin==i) count+=1
+            if (count>64) fail "object frame slot limit"
+        }
+        origins=origins.push(origin)
+        types=types.push(ty)
+    }
+    for i in ops.len() {
+        if (ops[i].kind!="CatchBinding" || !UnderPgRegion(up,task+1,i)) continue
+        for j in ops.len() {
+            if (ops[j].text==ops[i].text && (ops[j].kind=="Assign" || ops[j].kind=="Variable" ||
+                j==input) && UnderPgRegion(up,task+1,j)) fail "object catch binding must be unused"
+        }
+    }
+    return ok(ObjectShape{task:task,input:input,tail:tail,record:record,up:up,origins:origins,types:types})
+}
+
+fn ObjectRead(&ops:[Op],&s:ObjectShape,i:int,&ty:str):int! {
+    if (ops[i].kind!="Variable" || !ObjectPlain(ops[i],0)) fail "object expected local"
+    for j in i {
+        if (s.origins[j]!=j || ops[j].text!=ops[i].text || !PgVisible(s.up,j,i)) continue
+        if (s.types[j]!=ty) fail "object operand type mismatch"
+        return ok(j)
+    }
+    fail "object unresolved local"
+}
+
+fn ObjectSlot(i:int):str { return "f->s"+str(i) }

@@ -1,0 +1,82 @@
+// CSV records with a fixed comma delimiter. Preserve field whitespace,
+// quoted line breaks and literal double quotes. Do not coerce numeric text.
+struct CsvRow {
+    fields: [str]
+}
+
+fn ReadCsv(text: str): [CsvRow]! {
+    if (text.byte_len() > 1000000) fail "CSV exceeds 1000000 bytes"
+    data = text.chars()
+    rows: [CsvRow] = []
+    fields: [str] = []
+    field = ""
+    quoted = false
+    closed = false
+    i = 0
+    count = 0
+    while (i < data.len()) {
+        ch = data[i].clone()
+        i += 1
+        if (quoted) {
+            if (ch != "\"") {
+                field += ch
+            } else if (i < data.len() && data[i] == "\"") {
+                field += "\""
+                i += 1
+            } else {
+                quoted = false
+                closed = true
+            }
+            continue
+        }
+        if (ch == "," || ch == "\n" || ch == "\r") {
+            count += 1
+            if (count > 65536) fail "CSV exceeds 65536 fields"
+            fields = fields.push(field)
+            field = ""
+            closed = false
+            if (ch != ",") {
+                if (ch == "\r" && i < data.len() && data[i] == "\n") i += 1
+                rows = rows.push(CsvRow { fields: fields })
+                fields = []
+            }
+        } else if (closed) {
+            fail "unexpected text after closing quote at character " + str(i)
+        } else if (ch == "\"") {
+            if (field.byte_len() != 0) fail "quote in unquoted field at character " + str(i)
+            quoted = true
+        } else {
+            field += ch
+        }
+    }
+    if (quoted) fail "unterminated quoted field"
+    if (closed || field.byte_len() != 0 || fields.len() != 0) {
+        if (count == 65536) fail "CSV exceeds 65536 fields"
+        fields = fields.push(field)
+        rows = rows.push(CsvRow { fields: fields })
+    }
+    return ok(rows)
+}
+
+fn WriteCsv(&rows: [CsvRow]): str! {
+    output = ""
+    count = 0
+    for i in rows.len() {
+        if (rows[i].fields.len() == 0) fail "empty record has no CSV representation"
+        for j in rows[i].fields.len() {
+            count += 1
+            if (count > 65536) fail "CSV exceeds 65536 fields"
+            if (j != 0) output += ","
+            if (rows[i].fields[j].byte_len() > 1000000 - output.byte_len()) fail "CSV exceeds 1000000 bytes"
+            field = rows[i].fields[j].clone()
+            if (field.contains(",") || field.contains("\"") || field.contains("\n") || field.contains("\r") || field == "") {
+                field = "\"" + field.replace("\"", "\"\"") + "\""
+            }
+            if (field.byte_len() > 1000000 - output.byte_len()) fail "CSV exceeds 1000000 bytes"
+            output += field
+        }
+        if (output.byte_len() > 999998) fail "CSV exceeds 1000000 bytes"
+        output += "\r\n"
+    }
+    return ok(output)
+}

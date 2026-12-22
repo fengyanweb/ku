@@ -1,0 +1,134 @@
+// The entry owns registration order, application binding and module coverage.
+// The linker must resolve info.call, verify (str,...) -> str! and emit one
+// checked bridge with signature KuResult_str bridge(KuString,...). It takes
+// ownership on all outcomes. The generated C never contains a source name.
+import { Op, TextLiteral } from "./numeric.ku"
+import { Identifier } from "./common.ku"
+import { HttpHandlerScope } from "./http_response.ku"
+import { HttpJsonCall, HttpJsonLiteral } from "./http_json_sources.ku"
+import { HttpRouteOwner, HttpRouteArity, HttpRouteChecked } from "./http_service.ku"
+import { HandlerTarget, HandlerFlow } from "./http_handler_check.ku"
+
+struct HttpHandlerInfo {
+    handler:int
+    target:int
+    call:int
+    name:str
+    argc:int
+}
+
+struct HandlerInput {
+    info:HttpHandlerInfo
+    args:str
+    prepare:str
+    release:str
+    success:int
+    failure:int
+}
+
+fn forwardCall(&ops:[Op],handler:int):int! {
+    if (ops[handler].kind!="Function" || ops[handler].body.len()!=1 || ops[handler].other.len()!=0)
+        fail "handler expected named synchronous dispatcher"
+    ret=ops[handler].body[0]
+    if (ops[ret].kind!="Return" || ops[ret].args.len()!=1) fail "handler expected forwarding return"
+    scope=HttpHandlerScope(ops,ret)?
+    if (scope!=handler) fail "handler invalid return scope"
+    return ok(ops[ret].args[0])
+}
+
+fn staticString(id:int):str {
+    name="ku_const_"+str(id)
+    return "ku_string_static("+name.clone()+",sizeof("+name+")-1)"
+}
+
+// Evaluate each argument in source order, with no hidden copies. The map
+// helper owns its result. A field may only be detached by an explicit clone.
+fn inputArg(&ops:[Op],expr:int,&name:str,&prefix:str,&slot:str):str! {
+    if (ops[expr].kind=="String") {
+        literal=HttpJsonLiteral(expr,ops[expr].text)?
+        return ok("KuString "+slot.clone()+";\n{\n"+literal+slot.clone()+"="+staticString(expr)+";\n}\n")
+    }
+    if (ops[expr].kind!="Call") fail "handler expected owned request string"
+    value=HttpJsonCall(ops,expr,name,prefix,"argument")?
+    if (value.kind!="str") fail "handler expected text argument"
+    return ok("KuString "+slot.clone()+";\n{\nKuValue argument;\n"+value.code
+        +slot.clone()+"=ku_map_string(argument);\n}\n")
+}
+
+fn prepareCall(&ops:[Op],site:int):HandlerInput! {
+    handler=HttpRouteOwner(ops,site)?
+    arity=HttpRouteArity(ops,handler)?
+    if (arity!=1 && arity!=2) fail "handler expected one request"
+    request=ops[ops[handler].args[0]].text.clone()
+    prefix="req."
+    if (arity==2) prefix="req->"
+    forward=forwardCall(ops,handler)?
+    target=HandlerTarget(ops,handler,forward)?
+    flow=HandlerFlow(ops,target,forward)?
+    prepare=""
+    release=""
+    names={}
+    for i in flow.parameters.len() {
+        param=flow.parameters[i]
+        key=ops[param].text.clone()
+        slot="arg_"+str(i)
+        source=ops[forward].args[i+1]
+        input=inputArg(ops,source,request,prefix,slot)?
+        prepare+=input
+        release+="ku_string_drop(&"+slot+");\n"
+        ordinal=i+1
+        names[key]=ordinal
+    }
+    checked=flow.checked
+    argc=ops[checked].args.len()-1
+    action=ops[ops[checked].args[0]].text.clone()
+    moved={}
+    args=""
+    for k in argc {
+        actual=ops[checked].args[k+1]
+        if (k>0) args+=","
+        if (ops[actual].kind=="String") {
+            prepare+=HttpJsonLiteral(actual,ops[actual].text)?
+            args+=staticString(actual)
+        } else {
+            if (ops[actual].kind!="Variable") fail "handler expected owned parameter or literal"
+            variable=ops[actual].text.clone()
+            index=names.get_or(variable,0).as_int()?
+            if (index==0) fail "handler unresolved forwarded value"
+            if (moved.get_or(variable,0)!=0) fail "handler use of moved parameter"
+            moved[variable]=1
+            args+="ku_string_move(&arg_"+str(index-1)+")"
+        }
+    }
+    info=HttpHandlerInfo{handler:handler,target:target,call:checked,name:action,argc:argc}
+    return ok(HandlerInput{info:info,args:args,prepare:prepare,release:release,
+        success:flow.success,failure:flow.failure})
+}
+
+fn HttpHandlerPlan(&ops:[Op],site:int):HttpHandlerInfo! {
+    plan=prepareCall(ops,site)?
+    return ok(plan.info)
+}
+
+// The ordinary outer leaf retains its own timeout/depth guard and disposes
+// of its request. Inline only the forwarding body, preserving its additional
+// function boundary. A timed-out result is dropped, never turned into a 4xx.
+fn HttpHandlerProvider(&ops:[Op],site:int,&verb:str,&symbol:str):str! {
+    Identifier(symbol)?
+    parts=prepareCall(ops,site)?
+    mime=TextLiteral(0,"text/plain; charset=utf-8")?
+    code=parts.prepare
+    code+="if (++__ku_call_depth > KU_MAX_CALL_DEPTH) { fprintf(stderr,\"maximum call depth exceeded: %d\\n\",KU_MAX_CALL_DEPTH); exit(1); }\n"
+    code+="int blocked=__ku_handler_timeout_poll();\nif (blocked) __ku_handler_timeout_enter();\nelse {\n"
+    code+="KuResult_str checked="+symbol.clone()+"("+parts.args+");\n"
+    code+="KuSyncExitSignal signal=__ku_sync_take();\n"
+    code+="if (signal.kind==KU_SYNC_EXIT_NONE) blocked=__ku_handler_timeout_poll();\n"
+    code+="if (blocked) __ku_handler_timeout_enter();\nelse if (signal.kind==KU_SYNC_EXIT_NONE) {\n"
+    code+=mime+"response.content_type="+staticString(0)+";\n"
+    code+="if (checked.ok) {\nresponse.status="+str(parts.success)+";\n"
+    code+="response.body=ku_string_move(&checked.value);\n} else {\n"
+    code+="response.status="+str(parts.failure)+";\nresponse.body=ku_string_clone(checked.error.message);\n}\n}\n"
+    code+="ku_result_drop_str(&checked);\n__ku_sync_publish(signal);\n}\n"+parts.release
+    code+="if (blocked) __ku_handler_timeout_leave();\n--__ku_call_depth;\n"
+    return HttpRouteChecked(ops,site,verb,code)
+}

@@ -1,0 +1,107 @@
+--- a/bootstrap/semantics/linked_null_read_c.ku
++++ b/bootstrap/semantics/linked_null_read_c.ku
+@@ -120,7 +120,7 @@
+ fn readLinkedMethod(&project: LinkedNullProject, state: LinkedNullState, &call: Node, &target: Node, id: int, depth: int): LinkedNullExpression! {
+     next = state
+     at = DeclarationSpan(call)
+-    if (target.text == "is_file" || target.text == "is_dir") {
++    if (target.text == "is_file" || target.text == "is_dir" || target.text == "exists") {
+         callee = ResolveLinkedCall(project, next, call, target, false)?
+         if (callee.unit == 0) {
+             return readLinkedReadonlyCall(project, next, call, callee, id, depth)
+--- a/bootstrap/semantics/linked_null_types_c.ku
++++ b/bootstrap/semantics/linked_null_types_c.ku
+@@ -5,9 +5,9 @@
+ import { DeclarationSpan } from "./names.ku"
+ import { ProjectNamespaceModule, ResolveProjectNamespaceFunction, SuppliedModule } from "./imports.ku"
+ import { ProjectBindings } from "./project_bindings.ku"
+-import { IsLinkedNullableIntType, LinkedCopyResult, LinkedNominalReaderPrefix, LinkedNullableReaderParameter, RequireUnitEnum, ResolveTypeName, ProjectionBuiltinInputs, ProjectionBuiltinLinkFor, ProjectionBuiltinResultName, RetagTypeNameBinding, SameBoundTypeIdentity, TypeNameBinding, UnitEnumTypeName } from "./type_names.ku"
++import { IsLinkedNullableIntType, LinkedCopyResult, LinkedNominalReaderPrefix, LinkedNullableReaderParameter, RequireUnitEnum, ResolveTypeName, ProjectionBuiltinInputs, ProjectionBuiltinLinkFor, RetagTypeNameBinding, SameBoundTypeIdentity, TypeNameBinding, UnitEnumTypeName } from "./type_names.ku"
+ import { ExplicitType, RejectLayout, StructLayout } from "./struct_layouts.ku"
+-import { CTypeName, ResolveProjectionDirectFunction, RequireProjectionBuiltin, ProjectionBuiltinLinkId, LinkedBufferResult, LinkedIntArrayCallbackNominal, LinkedIntAppendCallbackNominals } from "./struct_projection_c.ku"
++import { CTypeName, ResolveProjectionDirectFunction, RequireProjectionBuiltin, ProjectionBuiltinLinkId, ProjectionBuiltinResultName, LinkedBufferResult, LinkedIntArrayCallbackNominal, LinkedIntAppendCallbackNominals } from "./struct_projection_c.ku"
+ import { OwningStructDropReference } from "./nested_struct_c.ku"
+ import { BoundLinkPlanType, BoundLinkPlanTypeWithKind, BuiltinLinkPlanType, IntArrayLinkPlanType, LinkedNullExpression, LinkedNullFunction, LinkedNullOwnedArray, LinkedNullIntArrayOwner, LinkedNullSlot, LinkedNullState, LinkedReadonlyExpression, LinkPlanType, LinkedViewPointee, NullLinkPlanResult, PreserveLinkedOwners, ReadLinkedNullBinding, RememberLinkedCall, StrArrayViewLinkPlanType } from "./link_plan_c.ku"
+
+@@ -302,7 +302,7 @@
+     binding = LinkedBuiltin(ProjectionBuiltinResultName(id), at)
+     if (id == 8 || id == 14) { binding.declaration_kind = "OwnedStringArray" }
+     return ok(LinkedNullFunction { unit: 0, node: id, symbol: operation.symbol,
+-        parameters: parameters, result: binding, returns_result: id != 5 && id != 15 && id != 16 && id != 17 })
++        parameters: parameters, result: binding, returns_result: id != 5 && id != 15 && id != 16 && id != 17 && id != 19 })
+ }
+
+ fn LinkedNullDependency(&project: LinkedNullProject, from_unit: int, &target: Node, checked: bool): LinkedNullFunction! {
+--- a/bootstrap/semantics/scalar_result_null.ku
++++ b/bootstrap/semantics/scalar_result_null.ku
+@@ -390,7 +390,7 @@
+     }
+     // Keep the formal checker's ban on forwarding a borrowed owner to
+     // operations outside the no-escape list. An explicit clone owns its result.
+-    if (callee.unit == 0 && ((callee.node >= 2 && callee.node <= 4) || callee.node == 16 || callee.node == 17)) {
++    if (callee.unit == 0 && ((callee.node >= 2 && callee.node <= 4) || callee.node == 16 || callee.node == 17 || callee.node == 19)) {
+         input = LinkedNullChild(project, 1, call, 1)
+         root = ProjectionPlaceRoot(project.supplied[0].named.parsed.arena.nodes,
+                                    project.supplied[0].named.parsed.arena.edges, input)
+--- a/bootstrap/semantics/struct_layouts.ku
++++ b/bootstrap/semantics/struct_layouts.ku
+@@ -50,7 +50,7 @@
+ }
+
+ fn RejectLinkedBuiltinBorrow(id: int, at: Span): null! {
+-    if (id == 16 || id == 17) {
++    if (id == 16 || id == 17 || id == 19) {
+         return RejectLayout("linked_fs_borrow", "filesystem query requires an owned path; clone the View explicitly", at)
+     }
+     if (id == 2) {
+--- a/bootstrap/semantics/struct_projection_c.ku
++++ b/bootstrap/semantics/struct_projection_c.ku
+@@ -304,12 +304,21 @@
+         + "    return out;\n}\n"
+ }
+
++fn ProjectionBuiltinResultName(id: int): str {
++    if (id == 16 || id == 17 || id == 19) { return "bool" }
++    if (id == 3) { return "bytes" }
++    if (id == 4) { return "int" }
++    if (id >= 10 && id <= 13) { return "null" }
++    return "str"
++}
++
+ fn ProjectionBuiltinLinkId(&name: str, checked: bool): int {
+     if (!checked) {
+         if (name == "trim") { return 5 }
+         if (name == "lower") { return 15 }
+         if (name == "is_file") { return 16 }
+         if (name == "is_dir") { return 17 }
++        if (name == "exists") { return 19 }
+         return 0
+     }
+     if (name == "read" || name == "try_read") { return 1 }
+--- a/bootstrap/semantics/type_names.ku
++++ b/bootstrap/semantics/type_names.ku
+@@ -371,14 +371,6 @@
+     symbol: str
+ }
+
+-fn ProjectionBuiltinResultName(id: int): str {
+-    if (id == 16 || id == 17) { return "bool" }
+-    if (id == 3) { return "bytes" }
+-    if (id == 4) { return "int" }
+-    if (id == 10 || id == 11 || id == 12 || id == 13) { return "null" }
+-    return "str"
+-}
+-
+ // Keep ordinary strings borrowed for the whole call. Bytes.get
+ // reuses the same view carrier, then supplies its integer index.
+ fn ProjectionBuiltinInputs(id: int, input: TypeNameBinding): [TypeNameBinding] {
+@@ -407,6 +399,9 @@
+     if (id == 17) {
+         return ProjectionBuiltinLink { name: "is_dir", namespace: "fs", path: "std/fs.ku", symbol: "ku_linked_dep_fs_is_dir" }
+     }
++    if (id == 19) {
++        return ProjectionBuiltinLink { name: "exists", namespace: "fs", path: "std/fs.ku", symbol: "ku_linked_dep_fs_exists" }
++    }
+     if (id == 15) {
+         return ProjectionBuiltinLink { name: "lower", namespace: "string", path: "std/string.ku", symbol: "ku_linked_dep_string_lower" }
+     }

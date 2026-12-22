@@ -1,0 +1,118 @@
+--- a/bootstrap/stage3/statement_links.ku
++++ b/bootstrap/stage3/statement_links.ku
+@@ -23,6 +23,8 @@
+     condition: int
+     next: int
+     work: int
++    // A live condition with a completed statement opens an If frame
++    // with that then arm. Without a condition the statement is complete.
+     inline_statement: int
+ }
+
+@@ -137,9 +139,14 @@
+     }
+     opener = WindowToken(tokens, start, last)
+     // Nested inline controls are rejected above, so the else can only bind
+-    // to this if. The existing braced control stack remains unchanged.
++    // to this if. Leave compound alternatives to the bounded frame reader.
+     if (following.kind == "Else") {
+         alternate = WindowToken(tokens, parsed.cursor + 1, last)
++        if (opener.kind == "If" && (alternate.kind == "If" || alternate.kind == "LBrace")) {
++            next_work = NextBodyWork(parsed.work, 1, following.clone())?
++            return ok(ControlBodyStart { binding: "", condition: condition, next: parsed.cursor + 1,
++                                         work: next_work, inline_statement: parsed.node })
++        }
+         if (opener.kind != "If" || alternate.kind == "Eof" || IsControlStatement(alternate.kind)
+             || alternate.kind == "LBrace" || alternate.kind == "Else") {
+             RejectAt(alternate.clone(), "unsupported_statement", "expected one simple statement after else")?
+--- a/bootstrap/stage3/statements.ku
++++ b/bootstrap/stage3/statements.ku
+@@ -141,11 +141,10 @@
+                 if (current.phase == 1) { cursor = cursor + 1 }
+             } else if (HasTryContinuation(tokens, cursor, last_index, current)) {
+                 clause = ReadTryClauseHeader(tokens, cursor, last_index)?
+-                width = clause.width
+-                parse_steps = NextBodyWork(parse_steps, width, WindowToken(tokens, cursor, last_index))?
+-                current = ContinueTry(tokens, last_index, current, block_end, cursor, width, clause.token,
++                parse_steps = NextBodyWork(parse_steps, clause.width, WindowToken(tokens, cursor, last_index))?
++                current = ContinueTry(tokens, last_index, current, block_end, cursor, clause.width, clause.token,
+                                       AppendStatementList.clone(), AddNode.clone())?
+-                cursor = cursor + width
++                cursor = cursor + clause.width
+             } else {
+                 allow_semicolon = current.kind != "Try" && !inline_end
+                 closing_frames = true
+@@ -178,9 +177,8 @@
+                     control_depth = control_depth - 1
+                     if (control_depth > 0) {
+                         // Every nested open appends exactly one parent frame.
+-                        frame = control_frames[frame_top - 1].clone()
+-                        frame_top = frame.previous
+-                        current = frame
++                        current = control_frames[frame_top - 1].clone()
++                        frame_top = current.previous
+                     }
+                     RecordStatement(statement)?
+                     // A completed nested If is the whole else arm. It and
+@@ -193,12 +191,8 @@
+                 if (allow_semicolon) { cursor = AfterOptionalSemicolon(tokens, cursor, last_index) }
+             }
+         } else {
+-            CheckStrayClause(token.clone())?
+-            if (statement_count >= 128) {
+-                RejectStatementLimit(token.clone())?
+-            }
++            statement_count = NextStatementCount(token.clone(), statement_count)?
+             statement_start_index = cursor
+-            statement_count = statement_count + 1
+             control_kind = token.kind.clone()
+             function_start = cursor
+             declared_type = 0
+@@ -237,20 +231,27 @@
+                                                  statement_count, control_depth > 0 && current.phase == 2,
+                                                  parse_expression.clone(), AddArena.clone(), AddNode.clone(), ReadNode.clone(), ReadSpan.clone())?
+                 }
+-                if (opened.inline_statement != 0) {
+-                    statement_count = statement_count + 1
++                cursor = opened.next
++                parse_steps = opened.work
++                if (opened.inline_statement != 0 && opened.condition == 0) {
++                    // Every child after the condition is a simple statement.
++                    statement_count = statement_count + arena_nodes[opened.inline_statement - 1].edge_count - 1
+                     RecordStatement(opened.inline_statement)?
+                 } else {
+                     if (control_depth > 0) {
+-                        parent_frame = current.clone()
+-                        control_frames = control_frames.push(parent_frame)
++                        control_frames = control_frames.push(current.clone())
+                         frame_top = control_frames.len()
+                     }
+                     current = NewControlFrame(control_kind, opened.binding, statement_start_index, opened.condition, frame_top)
+                     control_depth = control_depth + 1
+-                }
+-                cursor = opened.next
+-                parse_steps = opened.work
++                    if (opened.inline_statement != 0) {
++                        // Link the then statement to its own frame in phase 0.
++                        statement_count = statement_count + 1
++                        RecordStatement(opened.inline_statement)?
++                        current.phase = ReadElsePhase(WindowToken(tokens, cursor, last_index))?
++                        if (current.phase == 1) { cursor = cursor + 1 }
++                    }
++                }
+             }
+         }
+     }
+@@ -259,6 +260,12 @@
+     }
+     statements = AppendStatementList([], root_top, root_count, body_open.clone())?
+     return FinishFunctionBodyOutput(arena_nodes.clone(), arena_edges.clone(), parse_steps, body_open, function_end, statements)
++}
++
++fn NextStatementCount(token: Token, count: int): int! {
++    CheckStrayClause(token.clone())?
++    if (count >= 128) { RejectStatementLimit(token)? }
++    return ok(count + 1)
+ }
+
+ fn HasUnopenedElse(&tokens: [Token], next: int, last: int, &frame: ControlFrame): bool {

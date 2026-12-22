@@ -1,0 +1,88 @@
+// Subtitle time is an elapsed duration. Never use floating point or a calendar.
+fn digit(&c: str): int {
+    if (c == "0") return 0
+    if (c == "1") return 1
+    if (c == "2") return 2
+    if (c == "3") return 3
+    if (c == "4") return 4
+    if (c == "5") return 5
+    if (c == "6") return 6
+    if (c == "7") return 7
+    if (c == "8") return 8
+    if (c == "9") return 9
+    return -1
+}
+
+fn Decimal(value: str): int! {
+    // Accumulate a negative number so that INT64_MIN is representable too.
+    if (value == "" || value.byte_len() > 20) fail "expected signed integer milliseconds"
+    digits = value.chars()
+    negative = digits[0] == "-"
+    i = 0
+    if (negative || digits[0] == "+") i = 1
+    if (i == digits.len()) fail "missing digits"
+    total = 0
+    while (i < digits.len()) {
+        d = digit(digits[i])
+        if (d < 0) fail "expected signed integer milliseconds"
+        if (total < -922337203685477580 || (total == -922337203685477580 && (d > 8 || (!negative && d == 8)))) {
+            fail "integer milliseconds out of range"
+        }
+        total = total * 10 - d
+        i += 1
+    }
+    if (negative) return ok(total)
+    return ok(-total)
+}
+
+fn Clock(value: str, vtt: bool, line: int): int! {
+    prefix = "line " + str(line) + ": "
+    if (value.byte_len() > 32) fail prefix + "timestamp too long"
+    digits = value.chars()
+    pieces: [int] = []
+    firstWidth = 0
+    group = 0
+    size = 0
+    for i in digits.len() {
+        ch = digits[i].clone()
+        if (ch == ":" || ch == "," || ch == ".") {
+            if (size < 2 || (size != 2 && pieces.len() != 0)) fail prefix + "expected two digits for minutes and seconds"
+            if (pieces.len() == 0) firstWidth = size
+            if (ch == ":") {
+                if (pieces.len() > 1) fail prefix + "too many clock fields"
+            } else {
+                if ((vtt && ch != ".") || (!vtt && ch != ",")) fail prefix + "invalid millisecond separator"
+                if (digits.len() - i != 4 || pieces.len() > 2 || pieces.len() < 1) fail prefix + "invalid timestamp"
+                if (pieces.len() == 1) {
+                    if (!vtt || firstWidth != 2 || pieces[0] >= 60) fail prefix + "missing hours or invalid minutes"
+                    pieces = [0, pieces[0]]
+                }
+            }
+            pieces = pieces.push(group)
+            size = 0
+            group = 0
+        } else {
+            d = digit(ch)
+            if (d < 0 || size >= 13) fail prefix + "invalid timestamp"
+            group = group * 10 + d
+            size += 1
+        }
+    }
+    if (pieces.len() != 3 || size != 3 || pieces[1] >= 60 || pieces[2] >= 60) fail prefix + "invalid timestamp"
+    rem = (pieces[1] * 60 + pieces[2]) * 1000 + group
+    // floor(INT64_MAX / 3600000) and INT64_MAX % 3600000.
+    if (pieces[0] > 2562047788015 || (pieces[0] == 2562047788015 && rem > 775807)) fail prefix + "timestamp overflow"
+    return ok(pieces[0] * 3600000 + rem)
+}
+
+fn pair(value: int): str {
+    if (value < 10) return "0" + str(value)
+    return str(value)
+}
+
+fn Stamp(ms: int, vtt: bool): str {
+    hms = pair(ms / 3600000) + ":" + pair(ms / 60000 % 60) + ":" + pair(ms / 1000 % 60)
+    if (vtt) hms += "."
+    else hms += ","
+    return hms + str(ms / 100 % 10) + pair(ms % 100)
+}

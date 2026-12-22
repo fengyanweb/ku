@@ -1,0 +1,157 @@
+// Closed synchronous text dispatcher. Every statement in both local
+// functions must be covered. Module linking checks the external str! signature.
+import { Op, Immutable } from "./numeric.ku"
+import { HttpHandlerScope, HttpTextFact, HttpTextReturn } from "./http_response.ku"
+
+struct HandlerTextFlow {
+    checked:int
+    success:int
+    failure:int
+    parameters:[int]
+}
+
+fn directName(&ops:[Op],node:int):str! {
+    if (ops[node].kind!="Call" || ops[node].args.len()==0) fail "handler expected direct function call"
+    id=ops[node].args[0]
+    if (ops[id].kind!="Variable" || ops[id].args.len()!=0 || ops[id].text=="")
+        fail "handler expected function name"
+    return ok(ops[id].text.clone())
+}
+
+fn HandlerTarget(&ops:[Op],owner:int,forward:int):int! {
+    name=directName(ops,forward)?
+    if (name=="http" || name=="main" || name==ops[owner].text) fail "handler invalid forward target"
+    for p in ops[owner].args.clone() {
+        if (ops[p].kind=="Parameter" && ops[p].text==name) fail "handler shadowed function"
+    }
+    found=-1
+    for n in ops[ops.len()-1].args.clone() {
+        if (ops[n].kind=="Import") {
+            for item in ops[n].args.clone() {
+                if (ops[item].text==name) fail "handler imported forward target"
+                for alias in ops[item].args.clone() {
+                    if (ops[alias].text==name) fail "handler ambiguous forward target"
+                }
+            }
+        } else if (ops[n].text==name) {
+            if (ops[n].kind!="Function" || found>=0) fail "handler ambiguous forward target"
+            found=n
+        }
+    }
+    if (found<0) fail "handler missing forward target"
+    return ok(found)
+}
+
+fn importedCall(&ops:[Op],call:int):null! {
+    name=directName(ops,call)?
+    if (name=="http") fail "handler invalid external name"
+    found=false
+    for top in ops[ops.len()-1].args.clone() {
+        if (ops[top].kind!="Import") {
+            if (ops[top].text==name) fail "handler ambiguous external binding"
+            continue
+        }
+        for item in ops[top].args.clone() {
+            for alias in ops[item].args.clone() {
+                if (ops[alias].text==name) fail "handler ambiguous external alias"
+            }
+            if (ops[item].text!=name) continue
+            if (found || ops[item].kind!="ImportName" || ops[item].args.len()!=0 ||
+                ops[top].text=="std" || ops[top].text.starts_with("std.")) fail "handler invalid external binding"
+            found=true
+        }
+    }
+    if (!found) fail "handler unresolved external call"
+    return ok(null)
+}
+
+fn parametersOf(&ops:[Op],target:int,forward:int,&slot:str,&external:str):[int]! {
+    params:[int]=[]
+    if (slot==external) fail "handler result shadows callee"
+    for arg in ops[target].args.clone() {
+        if (ops[arg].kind!="Parameter") {
+            if (ops[arg].kind!="TypeName" || ops[arg].text!="HttpResponse" || ops[arg].args.len()!=0)
+                fail "handler expected HttpResponse"
+            continue
+        }
+        if (ops[arg].value!=0 || ops[arg].args.len()!=1) fail "handler expected owned str parameter"
+        ty=ops[arg].args[0]
+        if (ops[ty].kind!="TypeName" || ops[ty].text!="str" || ops[ty].args.len()!=0)
+            fail "handler expected owned str parameter"
+        name=ops[arg].text.clone()
+        if (name==slot || name==external || name=="http") fail "handler shadowed parameter"
+        for index in params.len() {
+            if (ops[params[index]].text==name) fail "handler duplicate parameter"
+        }
+        params=params.push(arg)
+    }
+    if (params.len()+1!=ops[forward].args.len()) fail "handler argument count mismatch"
+    return ok(params)
+}
+
+fn destination(&ops:[Op],initial:int):str! {
+    if (ops[initial].kind!="Assign" || ops[initial].args.len()!=1 || ops[initial].text=="" ||
+        ops[initial].text=="http" || Immutable(ops[initial])) fail "handler expected mutable result"
+    literal=ops[initial].args[0]
+    if (ops[literal].kind!="String") fail "handler expected literal initialization"
+    return ok(ops[initial].text.clone())
+}
+
+fn transfer(&ops:[Op],body:int,&slot:str):int! {
+    if (ops[body].kind!="TryBody" || ops[body].body.len()!=1) fail "handler expected single checked assignment"
+    update=ops[body].body[0]
+    if (ops[update].kind!="Assign" || ops[update].text!=slot || ops[update].args.len()!=1)
+        fail "handler expected assignment to output"
+    attempt=ops[update].args[0]
+    if (ops[attempt].kind!="TryUnwrap" || ops[attempt].args.len()!=1) fail "handler expected checked propagation"
+    call=ops[attempt].args[0]
+    importedCall(ops,call)?
+    return ok(call)
+}
+
+fn catchStatus(&ops:[Op],block:int):int! {
+    if (ops[block].kind!="Catch" || ops[block].args.len()!=1 || ops[block].body.len()!=1)
+        fail "handler expected catch"
+    label=ops[block].args[0]
+    tree=ops[block].body[0]
+    if (ops[label].kind!="CatchBinding" || ops[label].text=="http" ||
+        ops[tree].kind!="CatchBody" || ops[tree].body.len()!=1) fail "handler expected named catch"
+    facts:[HttpTextFact]=[]
+    ret=ops[tree].body[0]
+    spec=HttpTextReturn(ops,ret,facts)?
+    if (spec.constant_status==0 || spec.storage!="clone") fail "handler expected owned catch message"
+    clone=spec.body_node
+    field=ops[ops[clone].args[0]].args[0]
+    if (ops[field].kind!="Field" || ops[field].text!="message" || ops[field].args.len()!=1 ||
+        ops[ops[field].args[0]].text!=ops[label].text) fail "handler expected catch binding message"
+    return ok(spec.constant_status)
+}
+
+fn successStatus(&ops:[Op],ret:int,&slot:str):int! {
+    if (ops[ret].kind!="Return" || ops[ret].args.len()!=1) fail "handler expected success return"
+    call=ops[ret].args[0]
+    if (ops[call].kind!="Call" || ops[call].args.len()<2) fail "handler expected text response"
+    last=ops[call].args.len()-1
+    result=ops[call].args[last]
+    if (ops[result].kind!="Variable" || ops[result].text!=slot) fail "handler expected checked output"
+    // The only predecessor assigning slot on this edge is the checked
+    // call. The catch always returns, so it cannot supply a stale owner.
+    facts=[HttpTextFact{node:result,type_name:"str",owned:true}]
+    spec=HttpTextReturn(ops,ret,facts)?
+    if (spec.constant_status==0 || spec.storage!="owned") fail "handler expected constant success status"
+    return ok(spec.constant_status)
+}
+
+fn HandlerFlow(&ops:[Op],target:int,forward:int):HandlerTextFlow! {
+    if (ops[target].body.len()!=3 || ops[target].other.len()!=0) fail "handler expected init, try and return"
+    slot=destination(ops,ops[target].body[0])?
+    region=ops[target].body[1]
+    if (ops[region].kind!="Try" || ops[region].args.len()!=0 ||
+        ops[region].body.len()!=1 || ops[region].other.len()!=1) fail "handler expected try/catch"
+    call=transfer(ops,ops[region].body[0],slot)?
+    external=directName(ops,call)?
+    params=parametersOf(ops,target,forward,slot,external)?
+    failure=catchStatus(ops,ops[region].other[0])?
+    success=successStatus(ops,ops[target].body[2],slot)?
+    return ok(HandlerTextFlow{checked:call,success:success,failure:failure,parameters:params})
+}

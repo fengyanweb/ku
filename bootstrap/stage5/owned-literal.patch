@@ -1,0 +1,279 @@
+--- a/bootstrap/semantics/scalar_program_c.ku
++++ b/bootstrap/semantics/scalar_program_c.ku
+@@ -2,5 +2,5 @@
+ import { EmitLinkedArrayIndexGuard } from "./guarded_string_parts.ku"
+ import { LinkedBuiltinNameAvailable } from "./link_plan_json_c.ku"
+-import { LinkedViewArgument, LinkedMemberUnavailable } from "./linked_member_ownership.ku"
++import { RequireLinkedMove, LinkedViewArgument, LinkedMemberUnavailable } from "./linked_member_ownership.ku"
+ import { Span } from "../stage2/span.ku"
+ import { Node } from "../stage2/ast.ku"
+@@ -9,8 +9,8 @@
+ import { LowerIntExpression, ScalarIntImport } from "./scalar_int_calls.ku"
+ import { EmitScalarIntString, ScalarIntClause, ScalarIntFunction, ScalarIntInstruction, ScalarIntParameter } from "./scalar_int_emit.ku"
+-import { LowerScalarBool, RejectScalarInt } from "./scalar_int_operands.ku"
++import { ProgramOutputArgument, LowerScalarBool, RejectScalarInt } from "./scalar_int_operands.ku"
+ import { LowerNullResultExit, ResolveLinkedCall } from "./scalar_result_null.ku"
+ import { LinkedLocalAppendIndex, LinkedNullOwner, LinkedNullFunction, LinkedNullValue, RememberLinkedCall, LinkedNullBinding, LinkedNullState, LinkedNullArrayHeader, LinkedNullExpression, LinkedNullReadableArray, LinkedReadonlyExpression } from "./link_plan_c.ku"
+-import { LinkedBuiltinSignature, LinkedNullArrayElement, LinkedNullChild, LinkedNullNode, LinkedNullProject, LinkedBuiltin, LinkedStringResult } from "./linked_null_types_c.ku"
++import { SameLinkedType, LinkedBuiltinSignature, LinkedNullArrayElement, LinkedNullChild, LinkedNullNode, LinkedNullProject, LinkedBuiltin, LinkedStringResult } from "./linked_null_types_c.ku"
+ import { RejectLayout, RejectLinkedBuiltinBorrow } from "./struct_layouts.ku"
+ import { ProjectionStringLength, ProjectionPlaceRoot } from "./struct_projection_c.ku"
+@@ -35,18 +35,4 @@
+     RejectLayout("linked_array_length", "len requires a str or a supported array", at)?
+     return ok(value)
+-}
+-
+-fn programOutputArgument(&nodes: [Node], &edges: [int], &statement: Node, builtin: bool): int! {
+-    if (builtin && statement.kind == "ExprStmt" && statement.edge_count == 1) {
+-        call = nodes[edges[statement.first_edge] - 1].clone()
+-        if (call.kind == "Call" && call.edge_count == 2) {
+-            callee = nodes[edges[call.first_edge] - 1].clone()
+-            if (callee.kind == "Variable" && callee.edge_count == 0 && callee.text == "println") {
+-                return ok(edges[call.first_edge + 1])
+-            }
+-        }
+-    }
+-    RejectScalarInt("unsupported_program_statement", "expected a scalar println, if, return or fail, found " + statement.kind.clone(), DeclarationSpan(statement))?
+-    return ok(0)
+ }
+
+@@ -121,5 +107,5 @@
+             exits = true
+         } else {
+-            argument = programOutputArgument(nodes, edges, statement, can_print)?
++            argument = ProgramOutputArgument(nodes, edges, statement, can_print)?
+             instructions = LowerIntExpression(nodes, edges, declarations, bindings, parameters, imports, base, argument)?
+             instructions = instructions.push(ScalarIntInstruction { operation: "println", result_node: statement_id,
+@@ -183,5 +169,5 @@
+         statement_id = edges[cursor]
+         statement = nodes[statement_id - 1].clone()
+-        argument = programOutputArgument(nodes, edges, statement, can_print)?
++        argument = ProgramOutputArgument(nodes, edges, statement, can_print)?
+         for step in LowerIntExpression(nodes, edges, declarations, bindings, parameters, imports, 0, argument)? {
+             instructions = instructions.push(step)
+@@ -380,7 +366,7 @@
+ // Inspect only the left spine of + without emitting or consuming an
+ // operand. A clone or checked value is a candidate, not a proof: the
+-// contextual builder still requires an independently owned str at every
++// array builder still requires an independent owner of the same type at every
+ // position. The readonly int path has no checked or int-clone operation.
+-fn LinkedStringElements(&project: LinkedNullProject, &state: LinkedNullState, &literal: Node): bool {
++fn LinkedOwnedElements(&project: LinkedNullProject, &state: LinkedNullState, &literal: Node): bool {
+     first = LinkedNullNode(project, 1, LinkedNullChild(project, 1, literal, 0))
+     for depth in 32 {
+@@ -393,11 +379,16 @@
+             return first.kind == "Field" && first.text == "clone"
+         }
+-        return first.kind == "String" || first.kind == "TryUnwrap"
++        return first.kind == "StructLiteral" || first.kind == "String" || first.kind == "TryUnwrap"
+     }
+     slot = LinkedNullBinding(state.slots, first.text)
+-    return slot > 0 && LinkedStringResult(state.slots[slot - 1].value.ty)
+-}
+-
+-fn StringElementsType(&literal: Node): TypeNameBinding {
+-    return RetagTypeNameBinding(LinkedBuiltin("str", DeclarationSpan(literal)), "OwnedStringArray")
+-}
++    return slot > 0 && (LinkedStringResult(state.slots[slot - 1].value.ty) || state.slots[slot - 1].value.ty.declaration_kind == "Struct")
++}
++
++fn RequireArrayOwner(&state: LinkedNullState, &element: LinkedNullValue, &expected: TypeNameBinding): null! {
++    if (!SameLinkedType(element.ty, expected) || element.borrowed ||
++        (expected.declaration_kind == "Struct" && element.slot == 0) || element.member_path != "") {
++        RejectLayout("linked_record_array_literal", "expected an element of the declared type with independent ownership", element.ty.span.clone())?
++    }
++    if (element.slot > 0) { RequireLinkedMove(state, element)? }
++    return ok(null)
++}
+--- a/bootstrap/semantics/scalar_int_operands.ku
++++ b/bootstrap/semantics/scalar_int_operands.ku
+@@ -350,2 +350,28 @@
+         length: length, escaped: escaped })
+ }
++
++fn ProgramOutputArgument(&nodes: [Node], &edges: [int], &statement: Node, builtin: bool): int! {
++    if (builtin && statement.kind == "ExprStmt" && statement.edge_count == 1) {
++        call = nodes[edges[statement.first_edge] - 1].clone()
++        if (call.kind == "Call" && call.edge_count == 2) {
++            callee = nodes[edges[call.first_edge] - 1].clone()
++            if (callee.kind == "Variable" && callee.edge_count == 0 && callee.text == "println") {
++                return ok(edges[call.first_edge + 1])
++            }
++        }
++    }
++    RejectScalarInt("unsupported_program_statement", "expected a scalar println, if, return or fail, found " + statement.kind.clone(), DeclarationSpan(statement))?
++    return ok(0)
++}
++
++fn ArrayStorageType(value: TypeNameBinding, infer: bool): TypeNameBinding! {
++    if (infer && value.declaration_kind != "Struct" && !(value.declaration_kind == "Builtin" && value.name == "str")) {
++        RejectLayout("linked_record_array_literal", "expected an owned record or str", value.span.clone())?
++    }
++    ty = value
++    if (ty.declaration_kind == "StructArray" || ty.declaration_kind == "OwnedStructArray" || ty.declaration_kind == "Struct") {
++        ty.declaration_kind = "OwnedStructArray"
++    } else if (ty.name == "str") { ty.declaration_kind = "OwnedStringArray" }
++    else { ty.declaration_kind = "OwnedIntArray" }
++    return ok(ty)
++}
+--- a/bootstrap/semantics/struct_array_c.ku
++++ b/bootstrap/semantics/struct_array_c.ku
+@@ -70,6 +70,4 @@
+ }
+
+-fn EmitStructArrayHeader(&element: str, &array: str): str { return ProjectionArrayHeader(element, array) }
+-
+ fn EmitStructArrayResultHeader(&array: str): str {
+     return "typedef struct { bool ok; " + array.clone() + " value; KuBootstrapError error; } KuBootstrapResult_" + array.clone() + ";\n"
+@@ -88,5 +86,5 @@
+ fn EmitLinkedStringArrayPrelude(&validated: [TypeNameBinding], needs_header: bool): str {
+     source = ""
+-    if (needs_header) { source += EmitStructArrayHeader("KuProjectionString", "KuGuardStringArray") }
++    if (needs_header) { source += ProjectionArrayHeader("KuProjectionString", "KuGuardStringArray") }
+     index = 0
+     while (index < validated.len()) {
+@@ -181,5 +179,5 @@
+     text = "#include <stddef.h>\n#include <stdlib.h>\n"
+     if (owned.len() != 0) { text += "#include <string.h>\n" }
+-    text += EmitStructArrayHeader(element, array)
++    text += ProjectionArrayHeader(element, array)
+     text += StructArrayStatuses()
+     text += emitOwnedStructElement(element, prefix, owned, false) + emitArrayBoundary(element, array, prefix) + emitArrayTransfer(element, array, prefix)
+@@ -254,5 +252,5 @@
+             if (carrier.declaration_kind == "BuiltinArray" && carrier.name == "int") { element = "int64_t" }
+             array_type = BoundArrayCType(carrier)
+-            if (!ContainsType(defined, array_type)) { source += EmitStructArrayHeader(element, array_type) }
++            if (!ContainsType(defined, array_type)) { source += ProjectionArrayHeader(element, array_type) }
+             validation = BoundArrayTypePosition(validated, carrier)
+             if (validation > 0) {
+--- a/bootstrap/semantics/linked_null_values_c.ku
++++ b/bootstrap/semantics/linked_null_values_c.ku
+@@ -1,9 +1,10 @@
++import { ArrayStorageType } from "./scalar_int_operands.ku"
+ import { LinkedCheckedSource, LinkedJsonArgument, EmitLinkedJson } from "./scalar_string_replace.ku"
+-import { LinkedReadMethod, ResolveLinkedChecked, LinkedStringElements, StringElementsType } from "./scalar_program_c.ku"
++import { LinkedReadMethod, ResolveLinkedChecked, LinkedOwnedElements, RequireArrayOwner } from "./scalar_program_c.ku"
+ import { LinkedCharacterSource, LinkedStringReplaceApplies, LowerLinkedStringReplace, MaterializeLinkedCharacters } from "./struct_string_calls.ku"
+ import { AppendLinkedArrayElement, EmitLinkedClone, PrepareLinkedScopedCallbackArgument } from "./linked_array_fields_c.ku"
+ import { CheckLinkedScopedCallback, EmitLinkedPlainInvocation, EmitLinkedScopedCallbackCall, IsLinkedBuiltinLenCall, LinkedScopedCallbackFunction, PublishLinkedCheckedValue, LinkedNullResultType } from "./link_plan_json_c.ku"
+ import { CheckedAppendFault, CheckedAppendFaultHandoff, CheckedAppendInvocation, CheckedLinkedCallbackExpression } from "./guarded_string_parts.ku"
+-import { LinkedViewArgument, MatchesLinkedFieldValue, MoveLinkedNullSlot, RequireLinkedMove } from "./linked_member_ownership.ku"
++import { LinkedViewArgument, MatchesLinkedFieldValue, MoveLinkedNullSlot } from "./linked_member_ownership.ku"
+ import { Node } from "../stage2/ast.ku"
+ import { FindLinkedLocalRead } from "./call_contracts.ku"
+@@ -16,5 +17,5 @@
+ import { AppendLinkedCheckedInvocation, IsLinkedScopedCallback, LinkedCheckedCall, LinkedDirectCallExpression, LinkedScalarArrayLayout, LinkedNullArguments, LinkedLocalAppendIndex, RememberLinkedCall, LinkedNullBinding, LinkedNullExpression, LinkedNullFunction, LinkedNullOwnedArray, LinkedNullOwner, LinkedNullState, LinkedNullValue, LinkedReadonlyExpression } from "./link_plan_c.ku"
+ import { LinkedCheckedResultCType, LinkedIntResult, LinkedNullArrayElement, LinkedNullCType, LinkedNullChild, LinkedNullHasResultValue, LinkedNullLiteralType,
+-         LinkedNullNode, LinkedNullProject, LinkedNullView, LowerLinkedContextualArgument, LowerLinkedNullLeaf, SameLinkedType } from "./linked_null_types_c.ku"
++         LinkedBuiltin, LinkedNullNode, LinkedNullProject, LinkedNullView, LowerLinkedContextualArgument, LowerLinkedNullLeaf, SameLinkedType } from "./linked_null_types_c.ku"
+ import { ReadLinkedLocalArrayItem, EmitLinkedAddition, LowerLinkedIntArrayLiteral, LowerLinkedNullRead } from "./linked_null_read_c.ku"
+ import { AddLinkedNullSlot, CheckLinkedLocalAppendArguments, ForwardLinkedCallback, LinkedCallableSlot, IsLinkedIntConversion, LowerLinkedIntString, RegisterLinkedNullType, RestoreLinkedConcatPrefix, ValidateLinkedPayload } from "./linked_parameters_c.ku"
+@@ -42,6 +43,5 @@
+     fault_relays = ""
+     loans: [LinkedNullValue] = []
+-    index = 0
+-    while (index < callee.parameters.len()) {
++    for index in callee.parameters.len() {
+         argument_id = LinkedCallArgument(project, call, callee, index)
+         if (args != "") { args += ", " }
+@@ -73,5 +73,5 @@
+                 ty = argument.value.ty.clone()
+                 pending = AddLinkedNullSlot(project, argument.state, "", "p" + str(id) + "_" + str(index), ty, false)?
+-                pending.state.code = pending.state.code + "    " + pending.value.text.clone() + " = " + argument.value.text.clone() + ";\n"
++                pending.state.code += "    " + pending.value.text.clone() + " = " + argument.value.text.clone() + ";\n"
+                 next = MoveLinkedNullSlot(pending.state, argument.value)?
+                 args += pending.value.text.clone()
+@@ -81,5 +81,4 @@
+             }
+         }
+-        index = index + 1
+     }
+     // Evaluating a later argument may move an earlier lent binding. The
+@@ -254,5 +253,6 @@
+     record = target.declaration_kind == "StructArray" || LinkedNullOwnedArray(target)
+     scalar = LinkedScalarArrayLayout(target)
+-    if (depth >= 32 || (!record && !scalar)) {
++    infer = target.declaration_kind == "Builtin" && target.name == ""
++    if (depth >= 32 || (!record && !scalar && !infer)) {
+         return LowerLinkedNullValue(project, state, id, depth)
+     }
+@@ -261,25 +261,31 @@
+         return LowerLinkedNullValue(project, state, id, depth)
+     }
+-    ty = target.clone()
+-    ty.declaration_kind = "OwnedIntArray"
+-    if (record) { ty.declaration_kind = "OwnedStructArray" }
+-    else if (target.name == "str") { ty.declaration_kind = "OwnedStringArray" }
+-    output = AddLinkedNullSlot(project, state, "", "t" + str(id), ty.clone(), false)?
+-    array = output.value
+-    next = output.state
+-    next.slots[array.slot - 1].live = true
+-    expected = LinkedNullArrayElement(ty)
+-    index = 0
+-    while (index < literal.edge_count) {
++    // An inferred literal has no contextual element type. Delay declaring its
++    // array until the first initializer has been lowered, exactly once.
++    next = state
++    slot = 0
++    if (!infer) {
++        output = AddLinkedNullSlot(project, next, "", "t" + str(id), ArrayStorageType(target.clone(), false)?, false)?
++        slot = output.value.slot
++        next = output.state
++        next.slots[slot - 1].live = true
++    }
++    n = literal.edge_count
++    for index in n {
+         value = LowerLinkedNullValue(project, next, LinkedNullChild(project, 1, literal, index), depth + 1)?
+         element = value.value
+-        if (!SameLinkedType(element.ty, expected) || element.borrowed || (record && element.slot == 0) || element.member_path != "") {
+-            RejectLayout("linked_record_array_literal", "expected an element of the declared type with independent ownership", element.ty.span.clone())?
+-        }
+-        if (!record && element.slot > 0) { RequireLinkedMove(value.state, element)? }
+-        next = AppendLinkedArrayElement(value.state, array, element)
+-        index = index + 1
+-    }
+-    return ok(LinkedNullExpression { state: next, value: array })
++        next = value.state
++        if (slot == 0) {
++            init = AddLinkedNullSlot(project, next, "", "t" + str(id), ArrayStorageType(element.ty.clone(), true)?, false)?
++            slot = init.value.slot
++            next = init.state
++            next.slots[slot - 1].live = true
++        }
++        array = next.slots[slot - 1].value.clone()
++        RequireArrayOwner(next, element, LinkedNullArrayElement(array.ty.clone()))?
++        next = AppendLinkedArrayElement(next, array, element)
++    }
++    bound = next.slots[slot - 1].value.clone()
++    return ok(LinkedNullExpression { state: next, value: bound })
+ }
+
+@@ -292,6 +298,6 @@
+     next = output.state
+     seen: [int] = []
+-    index = 0
+-    while (index < node.edge_count) {
++    n = node.edge_count
++    for index in n {
+         field = LinkedNullNode(project, 1, LinkedNullChild(project, 1, node, index))
+         ordinal = FieldIndex(fields, field.text)
+@@ -305,9 +311,8 @@
+             RejectLayout("linked_literal_field_type", "field value differs from the bound struct field type", value.value.ty.span.clone())?
+         }
+-        value.state.code = value.state.code + "    " + target.clone() + ".f" + str(ordinal - 1) + " = " + value.value.text.clone() + ";\n"
++        value.state.code += "    " + target.clone() + ".f" + str(ordinal - 1) + " = " + value.value.text.clone() + ";\n"
+         owner = value.value.clone()
+         next = MoveLinkedNullSlot(value.state, owner)?
+         seen = seen.push(ordinal)
+-        index = index + 1
+     }
+     if (seen.len() != fields.len()) {
+@@ -328,6 +333,6 @@
+     if (node.kind == "StructLiteral") { return lowerLinkedLiteral(project, state, node, id, depth) }
+     if (node.kind == "Array" && node.edge_count > 0) {
+-        if (LinkedStringElements(project, state, node)) {
+-            return LowerLinkedExpectedValue(project, state, StringElementsType(node), id, depth)
++        if (LinkedOwnedElements(project, state, node)) {
++            return LowerLinkedExpectedValue(project, state, LinkedBuiltin("", at), id, depth)
+         }
+         return LowerLinkedIntArrayLiteral(project, state, node, id, "")

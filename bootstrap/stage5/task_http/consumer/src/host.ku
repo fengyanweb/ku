@@ -1,0 +1,132 @@
+import { fs, bytes, string } from "std"
+
+// All native calls are synchronous, using the normal Ku C interop ABI.
+fn Executable(): str! {
+    return __ku_interop_str("self", "Executable")
+}
+
+fn Real(&path: str): str! {
+    try {
+        return ok(__ku_interop_str("self", "Real", path)?)
+    } catch (issue) {
+        fail "cannot resolve path " + path.clone() + ": " + issue.message
+    }
+}
+
+fn Missing(&path: str): bool! {
+    status = __ku_interop_int("self", "Missing", path)?
+    return ok(status == 1)
+}
+
+fn Publish(&src: str, &dest: str): null! {
+    status = __ku_interop_int("self", "Publish", src, dest)?
+    if (status != 0) {
+        fail "cannot publish C directory without replacing " + dest.clone()
+    }
+    return ok(null)
+}
+
+// Pack by byte length. The native bridge accepts scalars and strings, so
+// argv boundaries remain explicit even for whitespace and shell punctuation.
+fn spawn(&args: [str], &cwd: str, &output: str, seconds: int, strict: int): null! {
+    packed = ""
+    for i in args.len() {
+        packed += str(args[i].byte_len()) + ":" + args[i].clone()
+    }
+    message = __ku_interop_str("self", "Run", packed, cwd, output, seconds, strict)?
+    if (message != "") fail message
+    return ok(null)
+}
+
+fn Run(&args: [str], &cwd: str, &output: str, seconds: int): null! {
+    return spawn(args, cwd, output, seconds, 0)
+}
+
+// The exact compiler closure rejects diagnostics even on a zero exit.
+fn StrictRun(&args: [str], &cwd: str, &output: str, seconds: int): null! {
+    return spawn(args, cwd, output, seconds, 1)
+}
+
+// Read whole JSONL rows in bounded chunks. The complete IR can be larger
+// than the 1 MB limit on individual Ku fs/JSON operations.
+fn Lines(&path: str, offset: int): str! {
+    return __ku_interop_str("self", "Lines", path, offset)
+}
+
+fn Append(&path: str, &data: str): null! {
+    status = __ku_interop_int("self", "Append", path, data)?
+    if (status != 0) fail "failed to append IR data"
+    return ok(null)
+}
+
+fn Sha256(&text: str): str! {
+    return __ku_interop_str("self", "Sha256", text, text.byte_len())
+}
+
+fn Unlink(&path: str): null! {
+    status = __ku_interop_int("self", "Unlink", path)?
+    if (status != 0) fail "cannot remove temporary entry"
+    return ok(null)
+}
+
+fn FileDigest(&path: str): str! {
+    return __ku_interop_str("self", "FileDigest", path)
+}
+
+// Only a producer explicitly verified against both legacy modes may combine
+// them. A copied wrapper or previous-generation executable gets its own check.
+fn PairAvailable(&producer: str): bool! {
+    proof = producer.clone() + ".pair-v1"
+    if (!fs.is_file(proof.clone()) || !fs.is_file(producer.clone())) return ok(false)
+    expected = fs.read(proof)?
+    fingerprint = FileDigest(producer)?
+    actual = fingerprint + "\n"
+    return ok(expected == actual)
+}
+
+// fs.read validated UTF-8. string.slice uses scalar indices, not byte offsets.
+// A single compact JSON line ends at the first LF. Preserve its LF and every
+// following C byte, including embedded blank lines and the final newline.
+fn pairBoundary(&payload: str, hasPlan: bool): int! {
+    data = bytes.from_str(payload.clone())?
+    boundary = 0
+    scalars = 0
+    content = false
+    for i in data.len() {
+        x = data.get(i)?
+        if (x == 0) fail "unexpected NUL in compiler output"
+        if (hasPlan && boundary == 0) {
+            if (x < 128 || x >= 192) scalars += 1
+            if (x == 10) boundary = scalars
+        } else if (x != 32 && (x < 9 || x > 13)) {
+            content = true
+        }
+    }
+    if ((hasPlan && boundary <= 1) || !content) fail "missing plan or C in compiler output"
+    return ok(boundary)
+}
+
+fn EmitPair(&producer: str, &cwd: str, &manifest: str, &symbol: str,
+    &plan: str, &code: str, seconds: int): null! {
+    capture = code.clone() + ".pair"
+    StrictRun([producer.clone(), "emit-unit-pair", manifest.clone(), symbol.clone()], cwd, capture, seconds)?
+    payload = ""
+    try {
+        payload = fs.read(capture.clone())?
+    } catch (issue) {
+        // A valid pair may exceed the per-file Ku limit even when each legacy
+        // output fits. No other I/O error or compiler failure selects a retry.
+        if (issue.domain != "fs" || issue.code != "file_too_large") fail issue.message
+        fs.remove_file(capture)?
+        StrictRun([producer.clone(), "emit-unit-plan", manifest.clone(), symbol.clone()], cwd, plan, seconds)?
+        StrictRun([producer.clone(), "emit-unit", manifest.clone(), symbol.clone()], cwd, code, seconds)?
+        pairBoundary(fs.read(code.clone())?, false)?
+        return ok(null)
+    }
+    fs.remove_file(capture)?
+    end = pairBoundary(payload, true)?
+    size = payload.len()
+    fs.write_new(plan.clone(), string.slice(payload.clone(), 0, end)?)?
+    fs.write_new(code.clone(), string.slice(payload, end, size)?)?
+    return ok(null)
+}

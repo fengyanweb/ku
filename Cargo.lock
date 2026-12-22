@@ -454,7 +454,7 @@ dependencies = [
 
 [[package]]
 name = "ku"
-version = "0.0.21"
+version = "0.0.22"
 dependencies = [
  "cc",
  "chrono",
@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "ku-web"
-version = "0.0.20"
+version = "0.0.22"
 dependencies = [
  "ku",
  "serde_json",

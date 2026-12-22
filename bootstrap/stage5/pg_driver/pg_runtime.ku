@@ -1,0 +1,120 @@
+// Optional closed-project async PostgreSQL service. The checker of the
+// elected module validates its complete tree before emitting any C.
+import { fs } from "std"
+import { Op } from "./numeric.ku"
+import { ProductTree } from "./products_read.ku"
+import { Unit, ParseUnit } from "./plan.ku"
+import { HttpRouteIds } from "./http_entry.ku"
+import { Parent } from "./common.ku"
+import { StrictRun, FileDigest } from "./host.ku"
+import { TaskSourceDigest, ReadTaskSource } from "./task_runtime.ku"
+import { PgInventory, PgLibrary, VerifyPgInstall, CheckPgHeaders } from "./pg_install.ku"
+
+fn pgRoot(&ops:[Op]):int! {
+    if (ops.len()==0) return ok(-1)
+    pg=false
+    http=false
+    root=-1
+    for node in ops[ops.len()-1].args.clone() {
+        if (ops[node].kind=="Import") {
+            if (ops[node].text=="std.pg") pg=true
+            // Select only direct std names. The generator validates the
+            // complete import set and rejects duplicates and shadowing.
+            if (ops[node].text=="std") {
+                for item in ops[node].args.clone() {
+                    if (ops[item].kind=="ImportName" && ops[item].args.len()==0) {
+                        if (ops[item].text=="pg") pg=true
+                        if (ops[item].text=="http") http=true
+                    }
+                }
+            }
+            if (ops[node].text=="std.http") http=true
+        }
+        if (ops[node].kind=="Function" && ops[node].text=="main") {
+            if (root>=0) fail "duplicate service entry"
+            root=node
+        }
+    }
+    if (!pg || !http) return ok(-1)
+    for i in ops.len() {
+        if (ops[i].kind!="Call" || ops[i].args.len()!=2) continue
+        m=ops[i].args[0]
+        if (ops[m].kind!="Field" || ops[m].text!="client" || ops[m].args.len()!=1) continue
+        base=ops[m].args[0]
+        if (ops[base].kind=="Variable" && ops[base].text=="pg") return ok(root)
+    }
+    return ok(-1)
+}
+
+fn pgStatements(&ops:[Op]):str! {
+    ids:[int]=[]
+    for i in ops.len() {
+        if (ops[i].kind!="ExprStmt" || ops[i].args.len()!=1) continue
+        call=ops[i].args[0]
+        if (ops[call].kind!="Call" || ops[call].args.len()!=3) continue
+        method=ops[call].args[0]
+        if (ops[method].kind=="Field" && (ops[method].text=="get" || ops[method].text=="post"))
+            ids=ids.push(i+1)
+    }
+    if (ids.len()==0) fail "PG service needs bound routes"
+    return HttpRouteIds(ids)
+}
+
+fn pgTranslation(&base:str,&work:str,&file:str):str! {
+    VerifyPgInstall(base)?
+    job=work.clone()+"/pg-run"
+    fs.mkdir(job.clone())?
+    fs.mkdir(job.clone()+"/runtime")?
+    for name in PgInventory() {
+        fs.copy_new(base.clone()+"/runtime/"+name.clone(),job.clone()+"/runtime/"+name)?
+    }
+    CheckPgHeaders(job.clone()+"/runtime")?
+    input=job.clone()+"/declared.ir"
+    before=FileDigest(file)?
+    fs.move_new(file.clone(),input.clone())?
+    output=work.clone()+"/task-generated.c"
+    StrictRun([base.clone()+"/generator"],job,output,60)?
+    VerifyPgInstall(base)?
+    if (FileDigest(input)?!=before) fail "PG declaration tree changed"
+    fs.move_new(input,work.clone()+"/http-flow")?
+    code=ReadTaskSource(output)?
+    digest=TaskSourceDigest(output,code)?
+    if (digest.byte_len()!=64 || !code.starts_with("#include <pg-base.h>\n") ||
+        !code.contains("\n#include <pg-bridge.h>\n") || !code.contains("\nint main(void) {"))
+        fail "invalid PG service translation"
+    return ok(code)
+}
+
+fn PgServiceUnits(&file:str,&path:str,&source:str,&core:str,&work:str):[Unit]! {
+    none:[Unit]=[]
+    if (fs.is_file(source.clone()+"/.ku-interop.json")) return ok(none)
+    ops=ProductTree(file,true,true)?
+    root=pgRoot(ops)?
+    if (root<0) return ok(none)
+    base=Parent(core)?+"/runtime/task-pg"
+    code=pgTranslation(base,work,file)?
+    plan="{\"schema\":\"ku-bootstrap-link-plan-v1\",\"mode\":\"http-task-pg\",\"export\":{\"source_path\":"
+        +json.encode(path.clone())?+",\"node\":"+str(root+1)+",\"source_name\":\"main\",\"symbol\":\"ku_stage_task_entry\","
+        +"\"signature\":{\"parameters\":[],\"result\":{\"kind\":\"Builtin\",\"source_name\":\"null\","
+        +"\"source_path\":null,\"node\":0,\"c_type\":\"uint8_t\",\"passing\":\"value\"},\"returns_result\":false}},\"dependencies\":[]}"
+    unit=ParseUnit(plan,code)?
+    for name in PgInventory() {
+        if (name.ends_with(".h")) unit.headers=unit.headers.push(base.clone()+"/runtime/"+name)
+    }
+    fs.write_new(work.clone()+"/http-ir",pgStatements(ops)?)?
+    return ok([unit])
+}
+
+fn CompilePgService(&core:str,&dest:str,&unit:str,&cc:str,&output:str):null! {
+    base=Parent(core)?+"/runtime/task-pg"
+    VerifyPgInstall(base)?
+    headers=dest.clone()+"/include"
+    CheckPgHeaders(headers)?
+    program=dest.clone()+"/program"
+    StrictRun([cc.clone(),"-std=c11","-O2","-pthread","-Wall","-Wextra","-Werror","-pedantic-errors",
+        "-isystem",headers.clone(),unit.clone(),PgLibrary(),"-lm","-o",program.clone()],fs.cwd()?,dest.clone()+"/pg-link.stdout",120)?
+    VerifyPgInstall(base)?
+    CheckPgHeaders(headers)?
+    fs.move_new(program,output.clone())?
+    return ok(null)
+}

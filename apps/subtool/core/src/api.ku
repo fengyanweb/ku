@@ -1,0 +1,296 @@
+// Shared by both front ends. No paths, clocks, global state or I/O in this package.
+import { Decimal, Clock, Stamp } from "./clock.ku"
+import { Read, Cue, Document } from "./reader.ku"
+
+fn Millis(value: str): int! {
+    return Decimal(value)
+}
+
+fn Dropped(text: str, arg: str): int! {
+    delta = Decimal(arg)?
+    if (delta >= 0) return ok(0)
+    doc = Read(text)?
+    return ok(dropCount(doc, delta))
+}
+
+fn dropCount(&doc: Document, delta: int): int {
+    count = 0
+    for i in doc.cues.len() {
+        if (doc.cues[i].stop + delta <= 0) count += 1
+    }
+    return count
+}
+
+fn header(vtt: bool): str {
+    if (vtt) return "WEBVTT\n\n"
+    return ""
+}
+
+fn checkConversion(&cue: Cue, number: int): null! {
+    if (cue.hasSpacer) fail "cue " + str(number) + ": SRT cannot preserve a whitespace-only WebVTT text line"
+    if (cue.identifier != "" || cue.settings != "") {
+        fail "cue " + str(number) + ": SRT cannot preserve WebVTT identifiers or settings"
+    }
+    if ((cue.body.contains("<") && cue.body.contains(">")) || (cue.body.contains("&") && cue.body.contains(";")) || cue.body.contains("{\\")) {
+        fail "cue " + str(number) + ": cannot guarantee lossless conversion of markup, styling or entities"
+    }
+    return ok(null)
+}
+
+fn block(&cue: Cue, number: int, start: int, stop: int, vtt: bool): str {
+    item = ""
+    if (!vtt) {
+        item = str(number) + "\n"
+    } else if (cue.identifier != "") {
+        item = cue.identifier + "\n"
+    }
+    item += Stamp(start, vtt)
+    item += " --> "
+    item += Stamp(stop, vtt)
+    if (cue.settings != "") item += " " + cue.settings
+    item += "\n"
+    item += cue.body.clone()
+    item += "\n\n"
+    return item
+}
+
+// WebVTT karaoke timestamps are absolute. Copying them when moving or
+// clipping a cue could silently move the highlighted text outside its cue.
+fn checkRetiming(&cue: Cue, number: int): null! {
+    if (!cue.body.contains("<") || !cue.body.contains(":")) return ok(null)
+    chars = cue.body.clone().chars()
+    for i in chars.len() {
+        if (chars[i] != "<") continue
+        j = i + 1
+        while (j < chars.len() && "0123456789".contains(chars[j])) j += 1
+        if (j >= i + 3 && j < chars.len() && chars[j] == ":") {
+            fail "cue " + str(number) + ": cannot retime inline WebVTT timestamps"
+        }
+    }
+    return ok(null)
+}
+
+fn outOfRange(&cue: Cue, delta: int): bool {
+    return delta > 0 && cue.stop > 9223372036854775807 - delta
+}
+
+// Bottom-up stable merge sort of indices. Ties pick the left entry, retaining
+// source priority and the original order even for unsorted subtitle tracks.
+fn ordered(&cues: [Cue]): [int] {
+    n = cues.len()
+    order: [int] = []
+    for i in n order = order.push(i)
+    width = 1
+    while (width < n) {
+        target: [int] = []
+        pos = 0
+        while (pos < n) {
+            mid = pos + width
+            if (mid > n) mid = n
+            end = mid + width
+            if (end > n) end = n
+            l = pos
+            r = mid
+            while (l < mid || r < end) {
+                item = 0
+                if (r >= end || (l < mid && cues[order[l]].start <= cues[order[r]].start)) {
+                    item = order[l]
+                    l += 1
+                } else {
+                    item = order[r]
+                    r += 1
+                }
+                target = target.push(item)
+            }
+            pos = end
+        }
+        order = target
+        width = width * 2
+    }
+    return order
+}
+
+fn merged(&first: Document, &second: Document, delta: int): str! {
+    cues = first.cues.clone()
+    for i in second.cues.len() {
+        cue = second.cues[i].clone()
+        if (first.vtt != second.vtt) checkConversion(cue, i + 1)?
+        if (second.vtt && delta != 0) checkRetiming(cue, i + 1)?
+        if (outOfRange(cue, delta)) fail "second cue " + str(i + 1) + ": offset overflow"
+        cue.start += delta
+        cue.stop += delta
+        if (cue.start < 0) fail "second cue " + str(i + 1) + ": negative start; shift the second track first"
+        cues = cues.push(cue)
+    }
+    order = ordered(cues)
+    output = header(first.vtt)
+    for i in order.len() {
+        index = order[i]
+        output += block(cues[index], i + 1, cues[index].start, cues[index].stop, first.vtt)
+    }
+    return ok(output)
+}
+
+fn bilingual(&first: Document, &second: Document): str! {
+    if (first.cues.len() != second.cues.len()) fail "bilingual: different cue counts"
+    output = header(first.vtt)
+    for i in first.cues.len() {
+        cue = first.cues[i].clone()
+        if (cue.start != second.cues[i].start || cue.stop != second.cues[i].stop) {
+            fail "bilingual: cue " + str(i + 1) + " has different time ranges"
+        }
+        if (first.vtt != second.vtt) checkConversion(second.cues[i], i + 1)?
+        if (cue.identifier != second.cues[i].identifier || cue.settings != second.cues[i].settings) {
+            fail "bilingual: cue " + str(i + 1) + " has incompatible identifiers or settings"
+        }
+        cue.body += "\n"
+        cue.body += second.cues[i].body.clone()
+        output += block(cue, i + 1, cue.start, cue.stop, first.vtt)
+    }
+    return ok(output)
+}
+
+fn readNamed(text: str, label: str): Document! {
+    try {
+        doc = Read(text)?
+        return ok(doc)
+    } catch (err) {
+        fail label + ": " + err.message
+    }
+}
+
+// Label each parse independently. Pair-level alignment errors belong to both.
+fn TransformPair(text: str, job: str, arg: str, other: str, left: str, right: str): str! {
+    first = readNamed(text, left)?
+    second = readNamed(other, right)?
+    if (job == "bilingual") return bilingual(first, second)
+    if (job == "merge") return merged(first, second, Decimal(arg)?)
+    fail "unknown subtitle pair operation"
+}
+
+// Input format comes from the data, never the file name. Only convert changes
+// the format. Split uses half-open intervals [start, stop).
+fn Transform(text: str, job: str, arg: str, other: str): str! {
+    if (job == "merge" || job == "bilingual") return TransformPair(text, job, arg, other, "first input", "second input")
+    doc = Read(text)?
+    return render(doc, job, arg)
+}
+
+fn search(&doc: Document, &keyword: str): str! {
+    if (keyword.trim() == "") fail "expected a non-blank search keyword"
+    output = ""
+    count = 0
+    for i in doc.cues.len() {
+        if (!doc.cues[i].body.contains(keyword)) continue
+        count += 1
+        output += "cue " + str(i + 1) + "  " + Stamp(doc.cues[i].start, doc.vtt)
+        output += " --> " + Stamp(doc.cues[i].stop, doc.vtt) + "\n"
+        output += doc.cues[i].body.clone()
+        output += "\n"
+    }
+    return ok(output + "matches: " + str(count))
+}
+
+// Stable time order for the sweep, source order for cue numbers. The active
+// cue with the latest end catches nested overlaps that adjacent checks miss.
+// Keep one witness per incoming cue, never generate a quadratic pair list.
+fn timeline(&doc: Document, details: bool): str {
+    order = ordered(doc.cues)
+    first = 0
+    end = 0
+    active = 0
+    covered = 0
+    overlaps = 0
+    lines = 0
+    characters = 0
+    output = ""
+    for i in order.len() {
+        index = order[i]
+        start = doc.cues[index].start
+        stop = doc.cues[index].stop
+        if (i == 0) first = start
+        if (start < end) {
+            overlaps += 1
+            if (details && overlaps <= 50) {
+                until = stop
+                if (end < until) until = end
+                output += "cue " + str(active + 1) + " / cue " + str(index + 1) + "  "
+                output += Stamp(start, doc.vtt) + " --> " + Stamp(until, doc.vtt) + "\n"
+            }
+            start = end
+        }
+        if (stop > end) {
+            covered += stop - start
+            end = stop
+            active = index
+        }
+        if (!details) {
+            count = doc.cues[index].body.lines().len()
+            lines += count
+            characters += doc.cues[index].body.len() - (count - 1)
+        }
+    }
+    if (details) {
+        if (overlaps > 50) output += "additional conflicts: " + str(overlaps - 50) + "\n"
+    } else {
+        output = "cues: " + str(order.len()) + "\nlines: " + str(lines) + "\ncharacters: " + str(characters)
+        output += "\nspan_ms: " + str(end - first) + "\ncovered_ms: " + str(covered) + "\n"
+    }
+    return output + "overlaps: " + str(overlaps)
+}
+
+// Iterating a borrowed document keeps each cue lookup a view. Indexing
+// through an owned document here can snapshot the entire array per cue.
+fn render(&doc: Document, job: str, arg: str): str! {
+    n = doc.cues.len()
+    if (job == "search") return search(doc, arg)
+    if (job == "stats" || job == "conflicts") return ok(timeline(doc, job == "conflicts"))
+    if (job == "check") {
+        format = "SRT"
+        if (doc.vtt) format = "WebVTT"
+        return ok(format + ": " + str(n) + " cues")
+    }
+    if (job == "extract") {
+        result = ""
+        for i in n {
+            result += doc.cues[i].body.clone()
+            result += "\n"
+        }
+        return ok(result)
+    }
+    vtt = doc.vtt
+    delta = 0
+    cut = 0
+    if (job == "convert") {
+        if (arg != "srt" && arg != "vtt") fail "expected --to srt or --to vtt"
+        vtt = arg == "vtt"
+    } else if (job == "shift") {
+        delta = Decimal(arg)?
+    } else if (job == "split-left" || job == "split-right") {
+        cut = Clock(arg, true, 1)?
+    } else {
+        fail "unknown subtitle operation"
+    }
+    output = header(vtt)
+    number = 0
+    for i in n {
+        if (doc.vtt != vtt) checkConversion(doc.cues[i], i + 1)?
+        if (outOfRange(doc.cues[i], delta)) fail "cue " + str(i + 1) + ": offset overflow"
+        start = doc.cues[i].start + delta
+        stop = doc.cues[i].stop + delta
+        if (job == "split-left" && stop > cut) stop = cut
+        if (job == "split-right") {
+            start -= cut
+            stop -= cut
+        }
+        if (start < 0) start = 0
+        if (stop > start) {
+            if (doc.vtt && (start != doc.cues[i].start || stop != doc.cues[i].stop)) {
+                checkRetiming(doc.cues[i], i + 1)?
+            }
+            number += 1
+            output += block(doc.cues[i], number, start, stop, vtt)
+        }
+    }
+    return ok(output)
+}

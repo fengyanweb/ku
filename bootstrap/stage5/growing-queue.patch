@@ -1,0 +1,96 @@
+--- a/bootstrap/semantics/linked_statement_c.ku
++++ b/bootstrap/semantics/linked_statement_c.ku
+@@ -1,2 +1,3 @@
++import { LinkedGrowingQueue } from "./linked_queue.ku"
+ import { CompoundRange, AdvancingRange, ContractingRange } from "./scalar_int_calls.ku"
+ import { FindLinkedLocalRead } from "./call_contracts.ku"
+@@ -134,7 +135,8 @@
+     id = LinkedNullChild(project, 1, statement, 0)
+     guard = LinkedNullNode(project, 1, id)
+-    if (CompoundRange(project.supplied[0].named.parsed.arena, statement, guard,
++    queue = LinkedGrowingQueue(project, state, statement, guard)
++    if (queue || CompoundRange(project.supplied[0].named.parsed.arena, statement, guard,
+                       state.local_appends.len() + state.local_callbacks.len())) {
+-        return LinkedWhileCondition { conjunction: id, local: "", advances: false }
++        return LinkedWhileCondition { conjunction: id, local: "", advances: queue }
+     }
+     // Keep counted loops on their original path. A conditional loop
+@@ -145,11 +147,11 @@
+         a = LinkedLiveIntBinding(state, left)
+         b = LinkedLiveIntBinding(state, right)
+-        if (a > 0 && b > 0 && a != b && AdvancingRange(project.supplied[0].named.parsed.arena.nodes,
+-            project.supplied[0].named.parsed.arena.edges, statement, left.text, right.text)) {
+-            return LinkedWhileCondition { conjunction: id, local: "", advances: true }
+-        }
+-        if (a > 0 && b > 0 && a != b && ContractingRange(project.supplied[0].named.parsed.arena.nodes,
+-            project.supplied[0].named.parsed.arena.edges, statement, left.text, right.text)) {
+-            return LinkedWhileCondition { conjunction: id, local: "", advances: false }
++        if (a > 0 && b > 0 && a != b) {
++            advanced = AdvancingRange(project.supplied[0].named.parsed.arena.nodes,
++            project.supplied[0].named.parsed.arena.edges, statement, left.text, right.text)
++            if (advanced || ContractingRange(project.supplied[0].named.parsed.arena.nodes,
++                project.supplied[0].named.parsed.arena.edges, statement, left.text, right.text)) {
++                return LinkedWhileCondition { conjunction: id, local: "", advances: advanced }
++            }
+         }
+     }
+--- a/bootstrap/semantics/link_plan_json_c.ku
++++ b/bootstrap/semantics/link_plan_json_c.ku
+@@ -347,15 +347,11 @@
+ }
+
+-fn linkedBooleanWhileSlotText(&slot: LinkedNullSlot): str {
+-    if (slot.parameter || !slot.live || slot.value.borrowed || slot.moved_members.len() != 0 ||
+-        slot.value.ty.declaration_kind != "Builtin" || slot.value.ty.name != "bool") { return "" }
+-    return slot.value.text.clone()
+-}
+-
+ fn LinkedBooleanWhileCondition(&state: LinkedNullState, &guard: Node): str {
+     if (guard.kind != "Variable" || guard.edge_count != 0) { return "" }
+     index = LinkedNullBinding(state.slots, guard.text)
+     if (index == 0) { return "" }
+-    return linkedBooleanWhileSlotText(state.slots[index - 1])
++    if (state.slots[index - 1].parameter || !state.slots[index - 1].live || state.slots[index - 1].value.borrowed || state.slots[index - 1].moved_members.len() != 0 ||
++        state.slots[index - 1].value.ty.declaration_kind != "Builtin" || state.slots[index - 1].value.ty.name != "bool") { return "" }
++    return state.slots[index - 1].value.text.clone()
+ }
+
+--- a/bootstrap/semantics/struct_array_c.ku
++++ b/bootstrap/semantics/struct_array_c.ku
+@@ -18,8 +18,4 @@
+ }
+
+-fn collectOwnedFields(&layouts: [StructLayout], index: int, &prefix: str, paths: [str]): [str] {
+-    return CollectOwnedMemberPaths(layouts, index, prefix, paths, false)
+-}
+-
+ fn EmitTryCloneString(&symbol: str): str {
+     return EmitProjectionCloneString(symbol)
+@@ -66,5 +62,5 @@
+ fn EmitOwnedStructOperations(&layouts: [StructLayout], root: int, &prefix: str, private_drop: bool): str {
+     element = CTypeName(layouts[root - 1].module_index, layouts[root - 1].node)
+-    owned = collectOwnedFields(layouts, root, "", [])
++    owned = CollectOwnedMemberPaths(layouts, root, "", [], false)
+     return emitOwnedStructElement(element, prefix, owned, private_drop)
+ }
+@@ -80,5 +76,5 @@
+ fn EmitOwnedStructArrayDrop(&layouts: [StructLayout], root: int, &array: str, &prefix: str): str {
+     element = CTypeName(layouts[root - 1].module_index, layouts[root - 1].node)
+-    fields = collectOwnedFields(layouts, root, "", [])
++    fields = CollectOwnedMemberPaths(layouts, root, "", [], false)
+     return emitOwnedElementDrop(element, prefix, fields, true) + EmitStructArrayDropUsing(array, prefix, prefix.clone() + "_element_drop", true)
+ }
+@@ -176,5 +172,5 @@
+     array = "KuArray_" + element.clone()
+     prefix = "ku_owned_array_" + element.clone()
+-    owned = collectOwnedFields(layouts, root, "", [])
++    owned = CollectOwnedMemberPaths(layouts, root, "", [], false)
+     text = "#include <stddef.h>\n#include <stdlib.h>\n"
+     if (owned.len() != 0) { text += "#include <string.h>\n" }
+@@ -371,5 +367,5 @@
+     }
+     empty_paths: [str] = []
+-    owned_paths = collectOwnedFields(layouts, index, "", empty_paths)
++    owned_paths = CollectOwnedMemberPaths(layouts, index, "", empty_paths, false)
+     if (owned_paths.len() == 0) { return 0 }
+     return index

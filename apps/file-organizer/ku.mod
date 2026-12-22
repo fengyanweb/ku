@@ -1,0 +1,6 @@
+name = "file-organizer"
+version = "0.1.0"
+root = "src"
+main = "main.ku"
+dep.kit = "0.1.0"
+dep.kit.source = "path:vendor/kit"

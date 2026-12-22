@@ -1,0 +1,153 @@
+// DEV04. Run with tests/support/dev05_examples.py and its tab-separated input.
+// Each row carries an ID, title, signed time adjustment, tags and optional owner.
+import {fs, json} from "std"
+
+// Small-input single-scalar splitter, using the same loop as apps/kit/src/text.ku.
+fn fields(&text: str, &separator: str): [str] {
+    characters = text.clone().chars()
+    parts: [str] = []
+    value = ""
+    for i in characters.len() {
+        if (characters[i] == separator) {
+            parts = parts.push(value)
+            value = ""
+        } else {
+            value += characters[i].clone()
+        }
+    }
+    return parts.push(value)
+}
+
+fn lines(&text: str): [str] {
+    normalized = text.clone().replace("\r\n", "\n")
+    raw = fields(normalized, "\n")
+    rows: [str] = []
+    for i in raw.len() {
+        if (i + 1 == raw.len() && raw[i] == "") break
+        rows = rows.push(raw[i].clone())
+    }
+    return rows
+}
+
+fn join_parts(&values: [str], &separator: str): str {
+    result = ""
+    for i in values.len() {
+        if (i != 0) result += separator.clone()
+        result += values[i].clone()
+    }
+    return result
+}
+
+// 01. UTF-8 upload quota.
+fn upload_bytes(path: str): int! {
+    content = fs.read(path)?
+    return ok(content.byte_len())
+}
+
+// 02. Refresh timestamp. The old launcher has to export stat(2) first.
+fn modified(path: str): int! {
+    original = fs.read(path + ".mtime")?
+    number = json.decode(original)?
+    return ok(number.as_int()?)
+}
+
+// 03. Count records without counting a final newline as an empty record.
+fn row_count(&text: str): int {
+    rows = lines(text)
+    return rows.len()
+}
+
+// 04. Validate TSV width, including an empty final owner field.
+fn columns(&line: str): int {
+    row = fields(line, "\t")
+    return row.len()
+}
+
+// 05. Report the first section marker as a Unicode scalar offset.
+fn section_marker(&title: str): int {
+    chars = title.clone().chars()
+    for i in chars.len() {
+        if (i + 1 < chars.len() && chars[i] == ":" && chars[i + 1] == ":") return i
+    }
+    return -1
+}
+
+// 06. Parse a canonical signed decimal minute count.
+fn minutes(&value: str): int! {
+    decoded = json.decode(value.clone())?
+    number = decoded.as_int()?
+    if (str(number) != value) fail "expected canonical minutes"
+    return ok(number)
+}
+
+// 07. Render all nonempty labels in their original order.
+fn labels(&tags: str): str {
+    values = fields(tags, ",")
+    kept: [str] = []
+    for i in values.len() {
+        if (values[i].trim() != "") kept = kept.push(values[i].trim())
+    }
+    return join_parts(kept, " / ")
+}
+
+// 08. Build a review queue of unassigned IDs.
+fn unassigned(&rows: [str]): str! {
+    ids: [str] = []
+    for i in rows.len() {
+        row = fields(rows[i], "\t")
+        if (row.len() != 5) fail "expected five columns"
+        if (row[4] == "") ids = ids.push(row[0].clone())
+    }
+    return ok(join_parts(ids, ","))
+}
+
+// 09. Aggregate signed adjustments, including corrections.
+fn net_minutes(&rows: [str]): int! {
+    total = 0
+    for i in rows.len() {
+        row = fields(rows[i], "\t")
+        if (row.len() != 5) fail "expected five columns"
+        amount = minutes(row[2])?
+        if (amount < -1440 || amount > 1440) fail "adjustment exceeds one day"
+        total += amount
+    }
+    return ok(total)
+}
+
+// 10. Keep the leaf title from a nested section path.
+fn display_title(&title: str): str! {
+    chars = title.clone().chars()
+    pos = 0
+    last = 0
+    while (pos + 1 < chars.len()) {
+        if (chars[pos] == ":" && chars[pos + 1] == ":") {
+            pos += 2
+            last = pos
+        } else {
+            pos += 1
+        }
+    }
+    return ok(title.clone().slice(last, title.len())?)
+}
+
+fn main(): null! {
+    path = "tasks.tsv"
+    bytes = upload_bytes(path.clone())?
+    if (bytes == 0 || bytes > 16384) fail "expected a small nonempty report"
+    text = fs.read(path.clone())?
+    rows = lines(text)
+    if (rows.len() == 0) fail "empty report"
+    first = fields(rows[0], "\t")
+    if (first.len() != 5) fail "expected five columns"
+    println("bytes=" + str(bytes))
+    println("modified=" + str(modified(path)?))
+    println("records=" + str(row_count(text)))
+    println("columns=" + str(columns(rows[0])))
+    println("section=" + str(section_marker(first[1])))
+    println("minutes=" + str(minutes(first[2])?))
+    println("tags=" + labels(first[3]))
+    println("unassigned=" + unassigned(rows)?)
+    println("net=" + str(net_minutes(rows)?))
+    println("title=" + display_title(first[1])?)
+    return ok(null)
+}

@@ -1,0 +1,114 @@
+import { PortTemplate } from "./port_trust.ku"
+import { PortCount } from "./port_receipts.ku"
+import { PortInput, PortChecks } from "./port_inputs.ku"
+import { PgAsyncInputs } from "./pg_async_input.ku"
+import { PgAsyncStorage, PgAsyncDrain, PgAsyncMeasure } from "./pg_async_storage.ku"
+import { PgAsyncDrive } from "./pg_async_drive.ku"
+
+// Typed task entry and lifecycle. The adapter is the same runtime as the
+// checked child. Use one adapter receipt only in the awaiting handler.
+fn bind(text:str,&id:str,&input:PortInput):str! {
+    c=text.replace("@ID@",id.clone()).replace("@SUFFIX@","struct___ku_http_response")
+    c=c.replace("@PARAM_DECLS@",input.decl.clone()).replace("@PARAM_ARGS@",input.args.clone())
+    c=c.replace("@RESULT@","KuResult_struct___ku_http_response")
+    c=c.replace("@EMPTY_RESULT@","ku_stage_pg_result_empty(output)")
+    if (c.contains("@") || c.byte_len()>2097152) fail "unbound PG lifecycle"
+    return ok(c)
+}
+
+fn lifecycle(&id:str,&input:PortInput,states:int):str! {
+    c=PortTemplate("lifecycle.c.in")?
+    c=c.replace("@FRAME@","KuTaskFrame_"+id.clone()).replace("@STATES@",str(states))
+    c=c.replace("@SLOT_MASK@","3").replace("@TASK_MASK@","0").replace("@INIT@",input.init.clone())
+    alias="  if (!ku_stage_pg_excludes(&frame->result,NULL,(KuTaskAdapterBufferV1[]){{output,sizeof(*output),0}},1u)) return KU_TASK_FRAME_INVALID_ARGUMENT;"
+    return bind(c.replace("@OUTPUT_ALIASES@",alias),id,input)
+}
+
+// The outer state stores the live child until drain. Detach the result wait
+// in the adapter, transfer ownership once, then let the ordinary driver ACK
+// protocol arbitrate expiry, deadline tightening, and late terminal cleanup.
+fn pgReceiptHooks(text:str,node:int):str! {
+    c=text
+    if (node<0) {
+        c=c.replace("@DRAIN_HAS_OWNERS@","0").replace("@RECEIPT_FIELD@","")
+        c=c.replace("@CANCEL_RECEIPTS@","").replace("@READ_RECEIPTS@","")
+        return ok(c.replace("@WAIT_RECEIPTS@",""))
+    }
+    owners="instance->frame.issued.tag || instance->frame.outer.w.child.tag || instance->receipt_mask"
+    c=c.replace("@DRAIN_HAS_OWNERS@",owners)
+    c=c.replace("@RECEIPT_FIELD@","  KuTaskDriverCleanupReceiptV1 receipts[1];")
+    c=c.replace("@CANCEL_RECEIPTS@",PortTemplate("cancel_receipts.c.in")?)
+    c=c.replace("@READ_RECEIPTS@",PortTemplate("read_receipts.c.in")?)
+    c=c.replace("@WAIT_RECEIPTS@",PortTemplate("wait_receipts.c.in")?)
+    return ok(c.replace("@TASK_COUNT@","1"))
+}
+
+fn prepare(&id:str,&p:str,node:int):str! {
+    // Explicitly bind all optional features instead of ignoring new markers.
+    c=PortTemplate("adapter_function.c.in")?
+    c=c.replace("@START_COMMIT@",PortTemplate("start_body.c.in")?)
+    c=c.replace("@VALUE_START@",PortTemplate("value_start.c.in")?)
+    c=c.replace("@START_PUBLISH@","  output->owner=owner; output->ticket=ticket;")
+    c=c.replace("@VALUE_PUBLISH@","  output->owner=handle.owner; output->ticket=handle.ticket;")
+    c=c.replace("@COMPUTE_BANKS_ALLOWED@","0").replace("@SCALAR_RECONCILE_SKIP@","0")
+    c=c.replace("@CLEANUP_CLOCK@","ku_task_adapter_now")
+    c=c.replace("@HTTP_START_HELPER@","").replace("@PREFLIGHT@","").replace("@SOURCE_HEADERS@","")
+    c=c.replace("@SOURCE_BUFFERS@","").replace("@PARAMETER_VALUE_CHECKS@","").replace("@HOSTED_HEADERS@","")
+    c=c.replace("@SCOPE_SELECT@","").replace("@SCOPE_FIELDS@","").replace("@SCOPE_REGISTER@","")
+    c=c.replace("@SCOPE_RESUME_HELPER@","").replace("@SCOPE_RESUME@","").replace("@EXIT_DEADLINE@","")
+    c=c.replace("@FINALLY_FINISH@","").replace("@PAYLOAD_TAG_CHECK@","")
+    c=pgReceiptHooks(c,node)?
+    c=c.replace("@TRANSFERS@",PgAsyncDrain(id,p,node))
+    // PG wait storage is owned until the blocking receipt is retired. Run
+    // discard before the first value cleanup, even on repeated cancellation.
+    cancel="  if (instance->blocking.pool && ku_task_blocking_cancel(&instance->ticket,&instance->blocking)!=KU_TASK_DRIVER_OK) return KU_TASK_CONTROL_INVALID_STATE;\n"
+    cancel+=PortTemplate("blocking_cleanup.c.in")?
+    c=c.replace("@BLOCKING_CANCEL@",cancel).replace("@BLOCKING_CLEANUP@","")
+    c=c.replace("@BLOCKING_FIELD@","  KuTaskBlockingTokenV1 blocking;").replace("@BLOCKING_HOST@","&instance->blocking")
+    c=c.replace("@RECONCILE_HELPER@",PortTemplate("reconcile_helper.c.in")?)
+    c=c.replace("@RECONCILE_RETURN@",PortTemplate("reconcile_after_resume.c.in")?)
+    c=c.replace("@RECONCILE_CALL@","ku_task_blocking_reconcile_charge(&instance->ticket,&instance->blocking,sizeof(*instance),bytes)")
+    c=c.replace("@RECONCILE_FIELDS@",PgAsyncMeasure(id,p,node))
+    name="ku_task_"+id.clone()+"_reconcile_charge"
+    test="if ("+name.clone()+"(instance)!=KU_TASK_DRIVER_OK) "
+    fault=test.clone()+"ku_task_adapter_fault(instance->ticket.driver,0);"
+    c=c.replace("@RECONCILE_TAKE@",fault.clone()).replace("@RECONCILE_DROP@",fault)
+    c=c.replace("@RECONCILE_DRAIN@",test+"return KU_TASK_DRIVER_INTERNAL;")
+    return ok(c.replace("@ALLOCATION_HOST@","sizeof(KuTaskAdapterHostV1),KU_TASK_ALLOCATION_HOST_ABI_VERSION,instance,"+name))
+}
+
+fn adapter(&id:str,&p:str,node:int,&input:PortInput):str! {
+    c=prepare(id,p,node)?
+    c=PortChecks(c,id,input)
+    c=c.replace("@KIND@","8").replace("@FIELD@","http_response")
+    c=c.replace("@OUTCOME_TYPE@","KuResult_struct___ku_http_response")
+    c=c.replace("@RESTORE@",input.restore.clone()).replace("@REJECTED_DROPS@",input.rejected.clone())
+    alias="  if (!ku_stage_pg_excludes(&instance->payload,instance->ticket.driver,(KuTaskAdapterBufferV1[]){{instance,sizeof(*instance),0},{request,sizeof(*request),0}"
+    reject=")) return KU_TASK_CONTROL_INVALID_ARGUMENT;"
+    c=c.replace("@REQUEST_ALIASES@",alias.clone()+"},2u"+reject.clone())
+    c=c.replace("@PAYLOAD_ALIASES@",alias+",{outcome,sizeof(*outcome),0},{request->parent,request->parent?sizeof(*request->parent):0,0}},4u"+reject)
+    c=c.replace("@PAYLOAD_MOVE@","ku_result_move_struct___ku_http_response(&instance->payload)")
+    c=c.replace("@PAYLOAD_CHARGE@","  checked=ku_stage_pg_http_charge(&instance->payload,&payload_charge);\n  if (checked) return checked;")
+    c=c.replace("request={output,NULL};","request={output,NULL,0u,0u};")
+    return bind(c,id,input)
+}
+
+fn PgAsyncFactory(owner:int,proc:int,node:int,child:int):str! {
+    if (owner<0 || owner>=64 || proc<0 || ((node<0)!=(child<0))) fail "wrong PG task identity"
+    id=str(owner)
+    p=str(proc)
+    states=4
+    if (node>=0) states=6
+    input=PgAsyncInputs(id)
+    drive=PgAsyncDrive(id,p,node,child)
+    if (PortCount(drive,"\n  case ")!=states) fail "PG state count"
+    for i in states {
+        if (PortCount(drive,"\n  case "+str(i)+"u:;")!=1) fail "PG state gap"
+    }
+    code=PgAsyncStorage(id,p,node)+drive+input.guard.clone()
+    code+=lifecycle(id,input,states)?
+    code+=adapter(id,p,node,input)?
+    code+="\nstatic uint32_t ku_stage_pg_start_"+p+"(KuTaskDriverV1 *driver,KuStruct___ku_http_request *req,KuTaskPgCapture *capture,KuTaskValueV1 *value) {\n"
+    code+="  return ku_task_"+id+"_start_value(driver,req,capture,value);\n}\n"
+    return ok(code)
+}

@@ -1,0 +1,290 @@
+import { JsonAlias } from "./products_json.ku"
+import { SleepStatement } from "./products_timer.ku"
+import { Op, Immutable } from "./numeric.ku"
+import { Members } from "./products_types.ku"
+import { Lowering, Find, Fresh, Put, Constant, Text, Bind, AddMove, Key, IndexOfKey, ViewAs, PrintValue } from "./products_values.ku"
+import { ProductAppendMember, ProductCallback, ProductStore, ProductUpdate } from "./products_bindings.ku"
+
+fn arm(seed:Lowering,&ops:[Op],test:int,&items:[int],when:bool,&expr:fn(Lowering,&[Op],int,bool,str):Lowering!):Lowering! {
+    s=seed
+    prior=s.scope.locals.clone()
+    testOp=ops[test].clone()
+    slot=-1
+    original=-1
+    narrowed=-1
+    if (items.len()>0 && testOp.kind=="Binary" && (testOp.text=="==" || testOp.text=="!=") &&
+    ops[testOp.args[0]].kind=="Variable" && ops[testOp.args[1]].kind=="Null" &&
+    (testOp.text=="!=")==when) {
+        slot=Find(s,ops[testOp.args[0]].text)
+        if (slot>=0) {
+            original=s.cells[slot].value
+            v=s.pool[original].clone()
+            narrowedType=""
+            for member in Members(v.ty) {
+                if (member!="null") {
+                    if (narrowedType!="") narrowedType+="|"
+                    narrowedType+=member
+                }
+            }
+            if (narrowedType=="") fail "empty narrowed type"
+            v.ty=narrowedType
+            s=Put(s,v,test)?
+            narrowed=s.last
+            s.cells[slot].value=narrowed
+        }
+    }
+    s=statements(s,ops,items,expr)?
+    if (slot>=0 && s.cells[slot].value==narrowed) s.cells[slot].value=original
+    s.scope.locals=prior
+    return ok(s)
+}
+
+fn unpack(seed:Lowering,&ops:[Op],i:int,&expr:fn(Lowering,&[Op],int,bool,str):Lowering!):Lowering! {
+    s=seed
+    args=ops[i].args.clone()
+    s=expr(s,ops,args[args.len()-1],true,"")?
+    obj=s.pool[s.last].clone()
+    if (obj.form!="object" || obj.ty=="KuValue" || obj.ty.ends_with("!")) fail "expected object to destructure"
+    taken={}
+    for k in args.len()-1 {
+        pattern=ops[args[k]].clone()
+        if (pattern.kind=="ObjectDestructureRest" && k+2==args.len()) {
+            if (pattern.text=="") continue
+            rest=Fresh("object")
+            for j in obj.keys.len() {
+                field=obj.keys[j].clone()
+                if (taken.get_or(field,0)==0) {
+                    rest.keys=rest.keys.push(field)
+                    rest.ids=rest.ids.push(obj.ids[j])
+                    rest.declared=rest.declared.push(obj.declared[j])
+                }
+            }
+            s=Put(s,rest,i)?
+            s=Bind(s,pattern.text,!Immutable(ops[args[k]]),false)?
+        } else {
+            if (pattern.kind!="ObjectDestructureBinding" || pattern.args.len()==0 || pattern.args.len()>2) fail "unsupported object pattern"
+            decl=ops[pattern.args[0]].clone()
+            if (decl.kind!="ObjectDestructureLocal" || decl.args.len()!=0) fail "invalid pattern binding"
+            // Only an absent key selects the default. Present fields still
+            // require a declared projection, including null and false.
+            pos=-1
+            if (pattern.args.len()==1 || IndexOfKey(obj,pattern.text)>=0) pos=Key(obj,pattern.text)?
+            name=pattern.text.clone()
+            if (taken.get_or(name,0)!=0) fail "duplicate pattern key"
+            taken[name]=1
+            // Resolve in source order with the earlier bindings visible.
+            // A discarded binding still consumes a selected expression.
+            if (pos<0) s=expr(s,ops,pattern.args[1],true,"")?
+            else s.last=obj.ids[pos]
+            if (decl.text!="") s=Bind(s,decl.text,!Immutable(ops[pattern.args[0]]),false)?
+        }
+    }
+    return ok(s)
+}
+
+fn restOf(&items:[int],offset:int):[int] {
+    pending:[int]=[]
+    for k in items.len() { if (k>offset) pending=pending.push(items[k]) }
+    return pending
+}
+
+fn ProductStopText(s:Lowering,id:int):Lowering! {
+    text=s.pool[id].expr.clone()
+    if (text=="" || s.pool[id].ty!="str") fail "expected text message"
+    s.code+="    (void)fwrite("+text.clone()+".as.s.data,1,"+text+".as.s.len,stderr);ku_n_fail(\"\");\n"
+    return ok(s)
+}
+
+// A closed codec invocation returns a statically tagged result. Consume
+// its tag here, before the ordinary top-level propagation lowering.
+// Even the unselected handler must be checked, in its own lexical scope.
+fn checkedRegion(seed:Lowering,&ops:[Op],i:int,&expr:fn(Lowering,&[Op],int,bool,str):Lowering!):Lowering! {
+    region=ops[i].clone()
+    if (seed.task || region.body.len()!=1 || region.other.len()!=1) fail "expected one checked region"
+    attempt=ops[region.body[0]].clone()
+    branch=ops[region.other[0]].clone()
+    if (attempt.kind!="TryBody" || attempt.body.len()!=1 ||
+    branch.kind!="Catch" || branch.args.len()!=1 || branch.body.len()!=1) fail "expected a checked statement and handler"
+    symbol=ops[branch.args[0]].clone()
+    handler=ops[branch.body[0]].clone()
+    statement=ops[attempt.body[0]].clone()
+    if (symbol.kind!="CatchBinding" || handler.kind!="CatchBody" || statement.kind!="ExprStmt" ||
+    statement.args.len()!=1) fail "unsupported error handler"
+    unwrap=ops[statement.args[0]].clone()
+    if (unwrap.kind!="TryUnwrap" || unwrap.args.len()!=1) fail "expected a propagated result"
+    callOp=ops[unwrap.args[0]].clone()
+    if (callOp.kind!="Call" || callOp.args.len()!=2) fail "expected a closed codec call"
+    arg=ops[callOp.args[1]].clone()
+    member=ops[callOp.args[0]].clone()
+    ns=JsonAlias(ops)
+    if (ns=="" || (arg.kind!="String" && arg.kind!="Variable") ||
+    member.kind!="Field" || member.text!="decode" || member.args.len()!=1 ||
+    ops[member.args[0]].kind!="Variable" || ops[member.args[0]].text!=ns) fail "expected a closed decoder"
+    s=expr(seed,ops,unwrap.args[0],true,"")?
+    result=s.pool[s.last].clone()
+    if (result.ty!="KuValue!") fail "invalid decoder result"
+    failed=result.form=="checked-error"
+    message=""
+    if (failed) message=s.pool[result.ids[0]].literal.clone()
+    active=s.clone()
+    old=active.scope.locals.clone()
+    errorValue=Fresh("KuError")
+    for key in ["code","domain","message"] {
+        part=message.clone()
+        if (key=="code" || key=="domain") {
+            part=""
+            if (failed && key=="code") part=result.keys[0].clone()
+            if (failed && key=="domain") part=result.keys[1].clone()
+        }
+        active=Text(active,part,i)?
+        at=active.last
+        errorValue=ProductAppendMember(errorValue,key,at,at)?
+    }
+    active=Put(active,errorValue,i)?
+    active=Bind(active,symbol.text,false,false)?
+    active=statements(active,ops,handler.body,expr)?
+    active.scope.locals=old
+    if (active.returned) fail "handler return needs a control flow join"
+    if (failed) return ok(active)
+    for k in s.cells.len() {
+        if (active.cells[k].moved) s.cells[k].moved=true
+        for path in active.cells[k].partial.clone() { s.cells[k].partial=AddMove(s.cells[k].partial.clone(),path) }
+    }
+    return ok(s)
+}
+
+fn statements(seed:Lowering,&ops:[Op],&items:[int],&expr:fn(Lowering,&[Op],int,bool,str):Lowering!):Lowering! {
+    return regionBody(seed,ops,items,false,expr)
+}
+
+fn regionBody(seed:Lowering,&ops:[Op],&items:[int],iteration:bool,&expr:fn(Lowering,&[Op],int,bool,str):Lowering!):Lowering! {
+    s=seed
+    for index in items.len() {
+        i=items[index]
+        if (s.returned) fail "unreachable statement in specialized function"
+        n=ops[i].clone()
+        if (n.kind=="Assign" || n.kind=="VarDecl" || n.kind=="CompoundAssign") s=ProductStore(s,ops,i,expr)?
+        else if (n.kind=="AssignTarget") s=ProductUpdate(s,ops,i,expr)?
+        else if (n.kind=="ObjectDestructureAssign") s=unpack(s,ops,i,expr)?
+        else if (n.kind=="Try") s=checkedRegion(s,ops,i,expr)?
+        else if (n.kind=="Fail") {
+            if (!s.scope.result.ends_with("!") || n.args.len()!=1) fail "invalid fail statement"
+            s=expr(s,ops,n.args[0],true,"str")?
+            if (s.pool[s.last].ty!="str") fail "expected error text"
+            failure=Fresh(s.scope.result)
+            failure.form="fail"
+            failure.ids=[s.last]
+            s=Put(s,failure,i)?
+            s.returned=true
+        }
+        else if (n.kind=="Return") {
+            if (n.args.len()==0) s=Constant(s,"null","ku_n_null()","null",i)?
+            else {
+                hint=s.scope.result.clone()
+                s=expr(s,ops,n.args[0],true,hint)?
+            }
+            result=s.scope.result.clone()
+            s=ViewAs(s,result,i)?
+            s.returned=true
+        } else if (n.kind=="Function") {
+            s=ProductCallback(s,ops,i,true)?
+            s=Bind(s,n.text,false,false)?
+        } else if (n.kind=="ExprStmt" && ops[n.args[0]].kind=="Call") {
+            s=expr(s,ops,n.args[0],false,"")?
+        } else if (n.kind=="ExprStmt" && n.args.len()==1 && ops[n.args[0]].kind=="TryUnwrap") {
+            s=SleepStatement(s,ops,i,expr)?
+        } else if (n.kind=="Print") {
+            s=expr(s,ops,n.args[0],false,"")?
+            id=s.last
+            s=PrintValue(s,id,i,false)?
+        } else if (n.kind=="For") {
+            if (n.args.len()!=1 || n.text=="") fail "expected a single loop binding"
+            s=expr(s,ops,n.args[0],true,"")?
+            sequence=s.pool[s.last].clone()
+            if (sequence.form!="array" || sequence.ids.len()==0 || Members(sequence.ty).len()!=1 || !sequence.ty.starts_with("[")) fail "loop needs a typed non-empty sequence"
+            prior=s.scope.locals.clone()
+            for item in sequence.ids {
+                s.last=item
+                s=Bind(s,n.text.clone(),false,false)?
+                s=regionBody(s,ops,n.body,true,expr)?
+                if (s.returned) fail "early exits from specialized loops require a join"
+                s.scope.locals=prior.clone()
+            }
+        } else if (n.kind=="If") {
+            s=expr(s,ops,n.args[0],false,"")?
+            condition=s.pool[s.last].clone()
+            // A terminating guard needs no join. Keep the panic on the
+            // selected edge even if the operand was proven during lowering.
+            if (condition.ty=="bool" && n.body.len()==1 && n.other.len()==0 &&
+            ops[n.body[0]].kind=="Panic" && !s.task && JsonAlias(ops)!="") {
+                panicOp=ops[n.body[0]].clone()
+                if (panicOp.args.len()!=1 || ops[panicOp.args[0]].kind!="String") fail "expected a literal panic message"
+                s.code+="    if (ku_n_truth("+condition.expr+")) {\n"
+                s=Text(s,ops[panicOp.args[0]].text.clone(),i)?
+                at=s.last
+                s=ProductStopText(s,at)?
+                s.code+="    }\n"
+                continue
+            }
+            if (condition.ty!="bool" || !condition.fixed) fail "branch requires a runtime join"
+            // Only a direct guard in an unrolled array body has this
+            // continuation. Check the entire fallthrough on a separate
+            // state even when the current iteration skips its effects.
+            if (iteration && n.body.len()==1 && ops[n.body[0]].kind=="Continue" && n.other.len()==0) {
+                if (condition.literal=="true") {
+                    rest=restOf(items,index)
+                    check=regionBody(s.clone(),ops,rest,true,expr)?
+                    if (check.returned) fail "early exits from specialized loops require a join"
+                    outer=s.scope.locals.clone()
+                    for c in s.scope.captured.clone() { outer=outer.push(c) }
+                    for k in outer {
+                        if (check.cells[k].moved!=s.cells[k].moved ||
+                        check.cells[k].partial.len()!=s.cells[k].partial.len()) fail "conditional move in loop guard"
+                        for at in s.cells[k].partial.len() {
+                            if (s.cells[k].partial[at]!=check.cells[k].partial[at]) fail "conditional move in loop guard"
+                        }
+                    }
+                    return ok(s)
+                }
+                continue
+            }
+            priorSlots=s.scope.locals.clone()
+            for k in s.scope.captured.clone() { priorSlots=priorSlots.push(k) }
+            yes=arm(s.clone(),ops,n.args[0],n.body,true,expr)?
+            no=arm(s.clone(),ops,n.args[0],n.other,false,expr)?
+            if (yes.returned || no.returned) {
+                tail=restOf(items,index)
+                if (yes.returned && no.returned && tail.len()>0) fail "unreachable statement"
+                if (!yes.returned) yes=statements(yes,ops,tail,expr)?
+                if (!no.returned) no=statements(no,ops,tail,expr)?
+                if (condition.literal=="true") return ok(yes)
+                return ok(no)
+            }
+            for slot in priorSlots {
+                if (yes.cells[slot].moved || no.cells[slot].moved) {
+                    yes.cells[slot].moved=true
+                    no.cells[slot].moved=true
+                } else if (yes.cells[slot].partial.len()!=0 || no.cells[slot].partial.len()!=0) {
+                    paths=yes.cells[slot].partial.clone()
+                    for key in no.cells[slot].partial.clone() { paths=AddMove(paths,key) }
+                    yes.cells[slot].partial=paths.clone()
+                    no.cells[slot].partial=paths
+                }
+            }
+            if (condition.literal=="true") s=yes
+            else s=no
+        } else fail "unsupported statement: "+n.kind
+    }
+    return ok(s)
+}
+
+fn ProductBody(seed:Lowering,&ops:[Op],i:int,&expr:fn(Lowering,&[Op],int,bool,str):Lowering!):Lowering! {
+    s=seed
+    s.checked[i]=true
+    s=statements(s,ops,ops[i].body,expr)?
+    if (!s.returned) {
+        if (s.scope.result!="" && s.scope.result!="null") fail "missing return"
+        s=Constant(s,"null","ku_n_null()","null",i)?
+    }
+    return ok(s)
+}

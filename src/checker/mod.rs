@@ -11,7 +11,10 @@ mod generic;
 mod input_checks;
 use input_checks::input_field_type;
 #[cfg(test)]
+mod key_assignment_tests;
+#[cfg(test)]
 mod loop_analysis_tests;
+mod native_rest;
 mod nullable;
 mod statement_depth;
 pub(crate) use generic::{native_local_generic_span, native_specialization_plan, GenericCallSite};
@@ -327,6 +330,9 @@ struct VarType {
     /// assignment checking always retain `ty`; this is never a representation.
     narrowed_type: Option<Type>,
     mutable: bool,
+    // Parameters and patterns also use mutable=false. Only a source constant
+    // forbids projection stores by the uppercase declaration rule.
+    source_constant: bool,
     borrowed: bool,
     /// Move state at struct-field-path granularity. A key is a projection path
     /// from this variable (`[]` = the whole variable, `["name"]` = the `name`
@@ -365,6 +371,7 @@ impl VarType {
             ty,
             narrowed_type: None,
             mutable,
+            source_constant: false,
             borrowed: false,
             moves: BTreeMap::new(),
             struct_backed: false,
@@ -607,16 +614,41 @@ pub(crate) struct NativeFieldFacts {
     pub(crate) destructured: HashMap<usize, TypeName>,
     pub(crate) optional: HashMap<usize, TypeName>,
     ordinary_objects: HashMap<usize, (usize, TypeName)>,
+    // Names resolved on a structural object, including invalidated sites.
+    // This records a projection's checked context, NOT its live runtime tag.
+    pub(crate) object_fields: HashMap<usize, TypeName>,
+    pub(crate) compound_fields: HashMap<usize, TypeName>,
+    // Inferred locals receiving a projected value must retain its live tag
+    // for display. A checked payload is required if consumed as a typed value.
+    projected_locals: HashMap<BindingId, usize>,
+    pub(crate) typed_projections: HashSet<usize>,
+    displayed_local: Option<usize>,
     literal_object_bindings: HashMap<BindingId, usize>,
+    literal_trees: HashSet<usize>,
     invalidated_object_literals: HashSet<usize>,
 }
 
 impl NativeFieldFacts {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_projections(&self) -> bool {
+        !self.object_fields.is_empty()
+            || !self.compound_fields.is_empty()
+            || !self.ordinary_objects.is_empty()
+            || !self.optional.is_empty()
+            || !self.destructured.is_empty()
+    }
+
     pub(crate) fn ordinary_object_type(&self, expr: &Expr) -> Option<&TypeName> {
         let (literal, ty) = self
             .ordinary_objects
             .get(&(std::ptr::from_ref(expr) as usize))?;
         (!self.invalidated_object_literals.contains(literal)).then_some(ty)
+    }
+
+    fn record_display(&mut self, expr: &Expr) {
+        if matches!(expr.kind, ExprKind::Variable(_)) {
+            self.displayed_local = Some(std::ptr::from_ref(expr) as usize);
+        }
     }
 
     fn invalidate_object_binding(&mut self, binding: BindingId) {
@@ -653,7 +685,10 @@ fn native_field_type(ty: &Type) -> Option<TypeName> {
         Type::Object(_) | Type::StringMap | Type::DynamicObject => {
             TypeName::Custom("__ku_object".into())
         }
-        Type::Union(parts) if parts.len() == 2 && parts.contains(&Type::Null) => {
+        Type::Union(parts)
+            if (parts.len() == 2 && parts.contains(&Type::Null))
+                || parts.iter().all(is_native_object_scalar) =>
+        {
             TypeName::Union(parts.iter().map(native_field_type).collect::<Option<_>>()?)
         }
         _ => return None,
@@ -816,17 +851,32 @@ impl Checker {
         }
     }
 
-    fn record_native_object_literal_binding(&mut self, name: &str, value: &Expr) {
-        if let Some(facts) = &mut self.native_field_facts {
-            if matches!(value.kind, ExprKind::ObjectLiteral { .. }) {
-                if let Some(binding) = self.scopes.last().and_then(|scope| scope.get(name)) {
-                    if matches!(binding.ty, Type::Object(_)) {
-                        facts
-                            .literal_object_bindings
-                            .insert(binding.binding_id, std::ptr::from_ref(value) as usize);
-                    }
-                }
+    // Capture the source before a move consumes it. Only a *new* binding
+    // of the checked object receives a site of its own. Stores, escapes and
+    // later assignments still invalidate that site independently.
+    fn record_native_object_literal_binding(
+        &mut self,
+        name: &str,
+        value: &Expr,
+        proof: Option<native_rest::LiteralSource>,
+    ) {
+        if let (Some(facts), Some(binding)) = (
+            &mut self.native_field_facts,
+            self.scopes.last().and_then(|scope| scope.get(name)),
+        ) {
+            let id = std::ptr::from_ref(value) as usize;
+            if facts.object_fields.contains_key(&id) {
+                facts.projected_locals.insert(binding.binding_id, id);
             }
+        }
+        let Some(proof) = proof else { return };
+        if self
+            .scopes
+            .last()
+            .and_then(|scope| scope.get(name))
+            .is_some_and(|binding| matches!(binding.ty, Type::Object(_)))
+        {
+            self.record_native_literal_site(name, value, proof);
         }
     }
 
@@ -846,20 +896,38 @@ impl Checker {
         let Some(facts) = &mut self.native_field_facts else {
             return;
         };
-        let ExprKind::Variable(name) = &target.kind else {
-            return;
-        };
         let id = std::ptr::from_ref(expr) as usize;
-        if let Some(binding) = self.scopes.iter().rev().find_map(|scope| scope.get(name)) {
-            // Bracket writes can change the tag without changing the checker's
-            // structural type. Trust only literal bindings confined to plain field
-            // reads and same-type scalar stores. Binding IDs distinguish shadowing.
-            if is_native_object_scalar(ty) {
-                if let (Some(&literal), Some(ty)) = (
-                    facts.literal_object_bindings.get(&binding.binding_id),
-                    native_field_type(ty),
-                ) {
-                    facts.ordinary_objects.insert(id, (literal, ty));
+        // A field initialized by a checked index already carries a KuValue.
+        // Keep that context for the owned runtime lookup, without claiming
+        // a fixed payload tag or making the containing literal immutable.
+        if matches!(ty, Type::KuValue) {
+            facts
+                .object_fields
+                .insert(id, TypeName::Custom("__ku_value".into()));
+        } else if let Some(expected) = native_field_type(ty) {
+            facts.object_fields.insert(id, expected);
+        } else {
+            facts.object_fields.remove(&id);
+        }
+        let site = match &target.kind {
+            ExprKind::Variable(name) => self
+                .scopes
+                .iter()
+                .rev()
+                .find_map(|scope| scope.get(name))
+                .and_then(|binding| facts.literal_object_bindings.get(&binding.binding_id))
+                .copied(),
+            // A checked projection inherits its root's invalidation site.
+            ExprKind::Field { .. } => facts
+                .ordinary_objects
+                .get(&(std::ptr::from_ref(target) as usize))
+                .map(|(site, _)| *site),
+            _ => None,
+        };
+        if let Some(site) = site {
+            if is_native_object_scalar(ty) || facts.literal_trees.contains(&site) {
+                if let Some(ty) = native_field_type(ty) {
+                    facts.ordinary_objects.insert(id, (site, ty));
                     return;
                 }
             }
@@ -1052,7 +1120,11 @@ impl Checker {
                         .map(|name| (name.clone(), Type::Generic(name.clone()))),
                 );
                 let checked = self.check_function(function);
-                self.generic_state.bindings.clear();
+                // A fully specialized tree has no templates. Its internal
+                // object type names stay in scope for all concrete bodies.
+                if !function.type_params.is_empty() {
+                    self.generic_state.bindings.clear();
+                }
                 self.check_loop_analysis_budget()?;
                 checked?;
             }
@@ -1258,9 +1330,9 @@ impl Checker {
                 for ty in types {
                     let ty = self.resolve_type_name_with_generics(ty, span, generics)?;
                     if !resolved.iter().any(|existing| {
-                        // A generic/unknown wildcard is not proof that a null
-                        // arm has the same representation as its payload.
-                        if existing == &Type::Null || ty == Type::Null {
+                        // A generic wildcard matches its eventual type but does
+                        // not subsume any other declared arm before substitution.
+                        if !generics.is_empty() || existing == &Type::Null || ty == Type::Null {
                             existing == &ty
                         } else {
                             type_matches(existing, &ty)
@@ -1375,6 +1447,7 @@ impl Checker {
                     .as_ref()
                     .map(|ty| self.resolve_type_name(ty, *span))
                     .transpose()?;
+                let proof = self.native_pattern_source(value);
                 let actual = self.consume_expr_expecting(value, declared.as_ref())?;
                 let closure_provenance = if self.type_may_contain_function_value(&actual) {
                     self.expression_closure_provenance(value)
@@ -1392,13 +1465,8 @@ impl Checker {
                 } else {
                     expected
                 };
-                self.define(
-                    name.clone(),
-                    stored_type,
-                    *mutable && !is_constant_name(name),
-                    *span,
-                )?;
-                self.record_native_object_literal_binding(name, value);
+                self.define_local(name, stored_type, *mutable, *span)?;
+                self.record_native_object_literal_binding(name, value, proof);
                 self.set_closure_provenance(name, closure_provenance, *span)
             }
             Stmt::Assign { name, value, span } => {
@@ -1416,6 +1484,7 @@ impl Checker {
                 } else {
                     None
                 };
+                let proof = self.native_pattern_source(value);
                 let actual = self.consume_expr_expecting(value, expected.as_ref())?;
                 let closure_provenance = if self.type_may_contain_function_value(&actual) {
                     self.expression_closure_provenance(value)
@@ -1423,8 +1492,8 @@ impl Checker {
                     ClosureProvenance::empty()
                 };
                 if !self.contains(name) {
-                    self.define(name.clone(), actual, !is_constant_name(name), *span)?;
-                    self.record_native_object_literal_binding(name, value);
+                    self.define_local(name, actual, true, *span)?;
+                    self.record_native_object_literal_binding(name, value, proof);
                     return self.set_closure_provenance(name, closure_provenance, *span);
                 }
                 self.reject_readonly_capture_assignment(name, *span)?;
@@ -1503,6 +1572,15 @@ impl Checker {
                 // reject a receiver/key that the RHS just moved.
                 let right = self.consume_expr(value)?;
                 let left = self.check_assign_target(target, *span, None)?;
+                if let (Some(facts), AssignTarget::Field { .. }) =
+                    (&mut self.native_field_facts, target)
+                {
+                    if let Some(ty) = native_field_type(&left) {
+                        facts
+                            .compound_fields
+                            .insert(std::ptr::from_ref(target) as usize, ty);
+                    }
+                }
                 // `a += b` reads the target before writing it, so the target place
                 // must still be live — a compound-assign to a moved field is a
                 // use-after-move (`check_assign_target` only checks the base).
@@ -1928,6 +2006,9 @@ impl Checker {
                 Ok(())
             }
             Stmt::Print { value, .. } => {
+                if let Some(facts) = &mut self.native_field_facts {
+                    facts.record_display(value);
+                }
                 self.check_expr(value)?;
                 Ok(())
             }
@@ -1957,6 +2038,7 @@ impl Checker {
         value: &Expr,
         span: Span,
     ) -> KuResult<()> {
+        let literal = self.native_pattern_source(value);
         let source_type = match self.check_object_destructure_source(value)? {
             Type::Struct(name) => {
                 let structure = self.structs.get(&name).ok_or_else(|| {
@@ -2003,12 +2085,23 @@ impl Checker {
                                     self.expression_closure_provenance(default)
                                 })
                         };
+                        let fresh_object = literal == Some(native_rest::LiteralSource::Tree)
+                            && fields.contains_key(&binding.field)
+                            && matches!(actual, Type::Object(_))
+                            && !self.contains(local);
                         self.assign_or_define_destructured(
                             local,
                             actual,
                             provenance,
                             binding.span,
                         )?;
+                        if fresh_object {
+                            self.record_native_literal_site(
+                                local,
+                                binding,
+                                native_rest::LiteralSource::Tree,
+                            );
+                        }
                     }
                 }
                 if let Some(rest) =
@@ -2018,12 +2111,16 @@ impl Checker {
                         .into_iter()
                         .filter(|(name, _)| !consumed.contains(name))
                         .collect::<HashMap<_, _>>();
+                    let fresh = literal.filter(|_| !self.contains(rest.1));
                     self.assign_or_define_destructured(
                         rest.1,
                         Type::Object(rest_fields),
                         source_provenance.clone(),
                         rest.0.span,
                     )?;
+                    if let Some(source) = fresh {
+                        self.record_native_literal_site(rest.1, rest.0, source);
+                    }
                 }
                 Ok(())
             }
@@ -2090,7 +2187,7 @@ impl Checker {
             provenance = ClosureProvenance::empty();
         }
         if !self.contains(name) {
-            self.define(name.to_string(), actual, !is_constant_name(name), span)?;
+            self.define_local(name, actual, true, span)?;
             return self.set_closure_provenance(name, provenance, span);
         }
         self.reject_readonly_capture_assignment(name, span)?;
@@ -2154,6 +2251,16 @@ impl Checker {
         checked_receiver: Option<&Type>,
         plain_field_base: bool,
     ) -> KuResult<Type> {
+        self.check_expression_context(expr, checked_receiver, plain_field_base, None)
+    }
+
+    fn check_expression_context(
+        &mut self,
+        expr: &Expr,
+        checked_receiver: Option<&Type>,
+        plain_field_base: bool,
+        array_element: Option<&Type>,
+    ) -> KuResult<Type> {
         self.completed_expression_provenance = None;
         let mut evaluated_provenance = None;
         self.check_depth += 1;
@@ -2184,7 +2291,15 @@ impl Checker {
                         self.invalidate_native_object_binding(name);
                     }
                     if self.contains(name) {
-                        return self.get(name, expr.span).map(|v| v.ty);
+                        let binding = self.get(name, expr.span)?;
+                        if let Some(facts) = &mut self.native_field_facts {
+                            if facts.displayed_local != Some(std::ptr::from_ref(expr) as usize) {
+                                if let Some(origin) = facts.projected_locals.get(&binding.binding_id) {
+                                    facts.typed_projections.insert(*origin);
+                                }
+                            }
+                        }
+                        return Ok(binding.ty);
                     }
                     if let Some(function) = self.functions.get(name) {
                         return function_value_type(name, function, expr.span);
@@ -2314,14 +2429,16 @@ impl Checker {
                                 let audited_return = function.return_type.as_ref().map(|ty| {
                                     substitute_generics(ty, &generic_bindings)
                                 });
-                                self.check_function_value_body(
-                                    &effect_params,
-                                    audited_return.as_ref(),
-                                    &function.body,
-                                    Some(function.body_id),
-                                    &actual_arg_types,
-                                    expr.span,
-                                )?;
+                                self.with_http_lexical_scope(Some(function.body_id), &actual_arg_types, |checker| {
+                                    checker.check_function_value_body(
+                                        &effect_params,
+                                        audited_return.as_ref(),
+                                        &function.body,
+                                        Some(function.body_id),
+                                        &actual_arg_types,
+                                        expr.span,
+                                    )
+                                })?;
                             }
                             self.apply_top_level_function_closure_effects(
                                 &effect_params,
@@ -2498,10 +2615,14 @@ impl Checker {
                     }
                 }
                 ExprKind::Array(values) => {
-                    let mut element_type = Type::Unknown;
+                    let mut element_type = array_element.cloned().unwrap_or(Type::Unknown);
                     let mut elements_provenance = ClosureProvenance::empty();
                     for value in values {
-                        let actual = self.consume_expr(value)?;
+                        let actual = if matches!(array_element, Some(Type::Array(_))) && matches!(value.kind, ExprKind::Array(_)) {
+                            self.consume_expr_expecting(value, array_element)?
+                        } else {
+                            self.consume_expr(value)?
+                        };
                         if self.type_may_contain_function_value(&actual) {
                             elements_provenance.merge(&self.expression_closure_provenance(value));
                         }
@@ -2517,7 +2638,9 @@ impl Checker {
                     Ok(Type::Array(Box::new(element_type)))
                 }
                 ExprKind::Index { target, index } => {
-                    let target_type = self.check_expr(target)?;
+                    let plain = matches!(index.kind, ExprKind::Literal(Literal::String(_)))
+                        && self.plain_native_object(target);
+                    let target_type = self.check_expr_with_field_receiver(target, None, plain)?;
                     let index_type = self.check_expr(index)?;
                     match target_type {
                         Type::Array(element) => {
@@ -2609,7 +2732,15 @@ impl Checker {
                         self.check_place_readable(&place, expr.span)?;
                     }
                     match target_type {
-                        Type::Unknown => Ok(Type::Unknown),
+                        Type::Unknown => {
+                            if let Some(facts) = &mut self.native_field_facts {
+                                facts.object_fields.insert(
+                                    std::ptr::from_ref(expr) as usize,
+                                    TypeName::Custom("__ku_value".into()),
+                                );
+                            }
+                            Ok(Type::Unknown)
+                        }
                         Type::Struct(struct_name) => {
                             let Some(struct_type) = self.structs.get(&struct_name) else {
                                 return Err(KuError::runtime(
@@ -2618,7 +2749,7 @@ impl Checker {
                                 ));
                             };
                             struct_type.fields.get(name).cloned().ok_or_else(|| {
-                                unknown_struct_field_error(&struct_name, name, &struct_type.fields, expr.span)
+                                unknown_struct_field_error(&struct_name, name, &struct_type.fields, field_name_span(expr.span, name))
                             })
                         }
                         Type::Object(fields) => {
@@ -2984,6 +3115,25 @@ impl Checker {
     /// Like [`check_expr`], but when `expr` is a closure literal the expected
     /// function type from context is threaded into the closure check.
     fn check_expr_expecting(&mut self, expr: &Expr, expected: Option<&Type>) -> KuResult<Type> {
+        // Keep the ordinary homogeneous inference rule. Only an explicitly
+        // declared sum supplies a common element type to a mixed literal.
+        if let (ExprKind::Array(_), Some(Type::Array(element))) = (&expr.kind, expected) {
+            // A direct call must retain the declared depth of nested empty
+            // literals. Otherwise [unknown] reaches generic binding, which
+            // rejects it before checking a concrete array parameter. Check
+            // every nonempty sibling against the same concrete shape; never
+            // fill an unbound generic from its own signature.
+            let mut leaf = element.as_ref();
+            while let Type::Array(inner) = leaf {
+                leaf = inner.as_ref();
+            }
+            if matches!(element.as_ref(), Type::Union(_))
+                || (matches!(element.as_ref(), Type::Array(_))
+                    && matches!(leaf, Type::Int | Type::Bool | Type::String))
+            {
+                return self.check_expression_context(expr, None, false, Some(element));
+            }
+        }
         if let ExprKind::Function {
             params,
             return_type,
@@ -3008,6 +3158,10 @@ impl Checker {
     fn consume_expr_expecting(&mut self, expr: &Expr, expected: Option<&Type>) -> KuResult<Type> {
         if matches!(expr.kind, ExprKind::Function { .. }) {
             return self.check_expr_expecting(expr, expected);
+        }
+        if matches!(expr.kind, ExprKind::Array(_)) {
+            let actual = self.check_expr_expecting(expr, expected)?;
+            return self.consume_checked_expr(expr, actual);
         }
         self.consume_expr(expr)
     }
@@ -3147,6 +3301,9 @@ impl Checker {
         let Some(signature) = metadata::builtin_signature(name) else {
             return Ok(None);
         };
+        if let ("println", [value], Some(facts)) = (name, args, &mut self.native_field_facts) {
+            facts.record_display(value);
+        }
         Ok(Some(self.apply_stdlib_signature(&signature, args, span)?))
     }
 
@@ -3211,6 +3368,20 @@ impl Checker {
             AssignTarget::Index { target, index } => {
                 let target_type = self.check_expr(target)?;
                 let index_type = self.check_expr(index)?;
+                // A store can retain a new string key. Borrowed storage must
+                // not escape the call. Existing owned keys remain reusable.
+                if index_type == Type::String
+                    && matches!(
+                        target_type,
+                        Type::Object(_) | Type::DynamicObject | Type::StringMap
+                    )
+                    && self.borrowed_expr_root(index).is_some()
+                {
+                    return Err(KuError::runtime(
+                        "borrowed operation is not supported: object key assignment; clone the key first",
+                        index.span,
+                    ));
+                }
                 match target_type {
                     Type::Array(element) => {
                         if index_type != Type::Int {
@@ -3273,10 +3444,18 @@ impl Checker {
                 }
             }
         }?;
-        if self.native_field_facts.is_some()
-            && (!direct_scalar_field || scalar_type != Some(&expected))
-        {
-            if let Some(name) = assign_target_root_name(target) {
+        if let Some(name) = assign_target_root_name(target) {
+            // Check the resolved root after the normal move and type checks.
+            let binding = self.scopes.iter().rev().find_map(|scope| scope.get(name));
+            if binding.is_some_and(|binding| binding.source_constant) {
+                return Err(KuError::runtime(
+                    format!("cannot assign to immutable variable '{name}'"),
+                    span,
+                ));
+            }
+            if self.native_field_facts.is_some()
+                && (!direct_scalar_field || scalar_type != Some(&expected))
+            {
                 self.invalidate_native_object_binding(name);
             }
         }
@@ -3857,16 +4036,18 @@ impl Checker {
         if !block_may_return(body, matches!(return_type, Some(Type::Result(_)))) {
             return Err(http_handler_return_error(span, &Type::Null));
         }
-        let actual = self.check_function_value_call_with_types_readonly_captures(
-            FunctionValueBodyRef {
-                params,
-                return_type,
-                body,
-                body_id,
-            },
-            &arg_types,
-            span,
-        )?;
+        let actual = self.with_http_lexical_scope(body_id, &arg_types, |checker| {
+            checker.check_function_value_call_with_types_readonly_captures(
+                FunctionValueBodyRef {
+                    params,
+                    return_type,
+                    body,
+                    body_id,
+                },
+                &arg_types,
+                span,
+            )
+        })?;
         if !type_matches(&allowed, &actual) {
             return Err(http_handler_return_error(span, &actual));
         }
@@ -4518,6 +4699,16 @@ impl Checker {
         let ExprKind::Field { target, name } = &callee.kind else {
             return Ok(None);
         };
+        if checked_receiver.is_none()
+            && Self::plain_native_read_method(name, args)
+            && (self.plain_native_object(target)
+                || (name == "clone"
+                    && matches!(target.kind, ExprKind::Variable(_))
+                    && self.native_pattern_source(target)
+                        == Some(native_rest::LiteralSource::Tree)))
+        {
+            *checked_receiver = Some(self.check_expr_with_field_receiver(target, None, true)?);
+        }
         let target_type = self.check_method_receiver(target, checked_receiver)?;
         if matches!(name.as_str(), "as_int" | "as_str") && target_type != Type::KuValue {
             return Err(KuError::runtime(
@@ -4558,7 +4749,14 @@ impl Checker {
                     span,
                 ));
             }
-            if self.is_owned_type(&target_type) || matches!(target_type, Type::Generic(_)) {
+            // Generic code can request an independent value for both owned
+            // and Copy elements. Scalar specializations need no allocation.
+            if self.is_owned_type(&target_type)
+                || matches!(
+                    target_type,
+                    Type::Generic(_) | Type::Int | Type::Float | Type::Bool
+                )
+            {
                 // Cloning reads the WHOLE value, so it must be fully live: a
                 // partially-moved struct would clone an already-emptied field.
                 if let PlaceClass::Movable(place) = self.classify_place(target) {
@@ -4772,6 +4970,19 @@ impl Checker {
         span: Span,
         checked_receiver: Option<&Type>,
     ) -> KuResult<Type> {
+        // CLI inputs belong to the synchronous entry thread, not a Task worker.
+        // Check the resolved intrinsic, leaving ordinary user methods untouched.
+        if matches!(signature.name.as_str(), "cli.args" | "cli.env")
+            && (self.async_depth != 0 || self.readonly_capture.is_some())
+        {
+            return Err(KuError::runtime(
+                format!(
+                    "{} requires synchronous CLI setup; read it before starting a Task or HTTP handler and pass the required values explicitly",
+                    signature.name
+                ),
+                span,
+            ));
+        }
         if !metadata::supports_borrowed_call(&signature.name) {
             for (index, (arg, mode)) in args
                 .iter()
@@ -5062,6 +5273,7 @@ impl Checker {
         }
         match pattern {
             TypePattern::Int => actual == &Type::Int,
+            TypePattern::Float => actual == &Type::Float,
             TypePattern::Bool => actual == &Type::Bool,
             TypePattern::String => actual == &Type::String,
             TypePattern::Null => actual == &Type::Null,
@@ -5099,6 +5311,7 @@ impl Checker {
     fn pattern_expected_type(pattern: &TypePattern) -> Type {
         match pattern {
             TypePattern::Int => Type::Int,
+            TypePattern::Float => Type::Float,
             TypePattern::Bool => Type::Bool,
             TypePattern::String => Type::String,
             TypePattern::Null => Type::Null,
@@ -5132,6 +5345,7 @@ impl Checker {
     ) -> KuResult<Type> {
         match pattern {
             TypePattern::Int => Ok(Type::Int),
+            TypePattern::Float => Ok(Type::Float),
             TypePattern::Bool => Ok(Type::Bool),
             TypePattern::String => Ok(Type::String),
             TypePattern::Null => Ok(Type::Null),
@@ -5446,6 +5660,34 @@ impl Checker {
         )
     }
 
+    // A top-level declaration has no lexical caller. A handler audit replays
+    // it with concrete parameter types, but must not turn its local assignments
+    // into writes to a same-named caller binding. Preserve the scope depth for
+    // capture boundaries. Higher-order arguments still need the original
+    // binding identities for transitive capture and mutation checks.
+    fn with_http_lexical_scope<T>(
+        &mut self,
+        id: Option<FunctionBodyId>,
+        args: &[Type],
+        audit: impl FnOnce(&mut Self) -> KuResult<T>,
+    ) -> KuResult<T> {
+        if self
+            .readonly_capture
+            .is_some_and(|c| c.owner != "http handler")
+            || !id.is_some_and(|id| self.functions.values().any(|f| f.body_id == id))
+            || args
+                .iter()
+                .any(|ty| self.type_may_contain_function_value(ty))
+        {
+            return audit(self);
+        }
+        let depth = self.scopes.len();
+        let saved = std::mem::replace(&mut self.scopes, vec![HashMap::new(); depth]);
+        let result = audit(self);
+        self.scopes = saved;
+        result
+    }
+
     fn check_function_value_body_impl(
         &mut self,
         function: FunctionValueBodyRef<'_>,
@@ -5596,18 +5838,13 @@ impl Checker {
                     }
                 }
             } else {
-                // A missing lexical map is not proof of an empty capture set.
-                // Preserve the existing conservative path outside known HTTP
-                // replay bodies, including functions without a capture map.
-                let http_audit = self
-                    .readonly_capture
-                    .is_some_and(|capture| capture.owner == "http handler");
+                // Every formal is bound before the first body statement. Even
+                // without a replay map, a use of that spelling cannot capture
+                // the caller's binding. Keep other potential captures live.
                 let captured: Vec<String> = self.scopes[..boundary]
                     .iter()
                     .flat_map(|scope| scope.keys().cloned())
-                    // A top-level parameter is local to that call, even when
-                    // its spelling matches an owned value in the HTTP caller.
-                    .filter(|name| !http_audit || params.iter().all(|param| &param.name != name))
+                    .filter(|name| params.iter().all(|param| &param.name != name))
                     .filter(|name| function_body_uses_name(body, name))
                     .collect();
                 for scope in self.scopes[..boundary].iter_mut() {
@@ -5946,7 +6183,14 @@ impl Checker {
                 }
                 self.observe_anonymous_return(&actual);
                 self.capture_try_exit(TryExitKind::Return);
-                Ok(Some(actual))
+                // Each branch has already been checked against its declaration.
+                // Merging two different valid arms as if the first were the
+                // entire declared result would reject a real sum-returning fn.
+                Ok(Some(if matches!(expected, Type::Union(_)) {
+                    expected
+                } else {
+                    actual
+                }))
             }
             Stmt::Fail { value, span } => {
                 let actual = self.consume_expr(value)?;
@@ -6000,6 +6244,15 @@ impl Checker {
                     (Some(left), None) | (None, Some(left)) => Ok(Some(left)),
                     (None, None) => Ok(None),
                 }
+            }
+            Stmt::Try { .. } => {
+                // check_stmt already validates every return and merges the
+                // move/throw paths. Do not replay the block for inference.
+                self.check_stmt(stmt)?;
+                let declared = !matches!(self.current_return, Type::Unknown | Type::Void);
+                Ok((declared
+                    && stmt_may_return(stmt, matches!(self.current_return, Type::Result(_))))
+                .then(|| self.current_return.clone()))
             }
             Stmt::Break { span } => {
                 if self.loop_depth == 0 {
@@ -6086,6 +6339,19 @@ impl Checker {
 
     fn pop_scope(&mut self) {
         self.scopes.pop();
+    }
+
+    fn define_local(&mut self, name: &str, ty: Type, mutable: bool, span: Span) -> KuResult<()> {
+        let constant = is_constant_name(name);
+        self.define(name.to_owned(), ty, mutable && !constant, span)?;
+        if constant {
+            self.scopes
+                .last_mut()
+                .and_then(|scope| scope.get_mut(name))
+                .expect("define inserted this local")
+                .source_constant = true;
+        }
+        Ok(())
     }
 
     fn define(&mut self, name: String, ty: Type, mutable: bool, span: Span) -> KuResult<()> {
@@ -7400,6 +7666,11 @@ impl Checker {
                     "len"
                         | "byte_len"
                         | "chars"
+                        | "split"
+                        | "lines"
+                        | "index_of"
+                        | "parse_int"
+                        | "parse_float"
                         | "trim"
                         | "lower"
                         | "upper"
@@ -7411,7 +7682,7 @@ impl Checker {
                 )
                 | (
                     "array",
-                    "len" | "is_empty" | "first" | "last" | "try_get" | "push" | "concat"
+                    "len" | "is_empty" | "first" | "last" | "try_get" | "push" | "concat" | "join"
                 )
                 | ("object", "get_or")
                 | ("kuvalue", "as_int" | "as_str" | "take")
@@ -10202,16 +10473,42 @@ fn http_side_effect_response_call_name(callee: &Expr) -> Option<String> {
     blocked.then(|| format!("{root}.{name}"))
 }
 
+// A parsed field read ends exactly at the identifier. Assignments and
+// initializers use different spans, which must not be shortened this way.
+fn field_name_span(span: Span, field: &str) -> Span {
+    let mut start = span.end;
+    let (Some(column), Some(offset)) = (
+        start.column.checked_sub(field.chars().count()),
+        start.offset.checked_sub(field.len()),
+    ) else {
+        return span;
+    };
+    if column == 0 || offset < span.start.offset {
+        return span;
+    }
+    start.column = column;
+    start.offset = offset;
+    Span::new(start, span.end)
+}
+
 fn unknown_struct_field_error(
     struct_name: &str,
     field: &str,
     fields: &HashMap<String, Type>,
     span: Span,
 ) -> KuError {
+    let struct_name = struct_name
+        .strip_prefix("__ku_import")
+        .and_then(|rest| rest.split_once('_'))
+        .filter(|(id, name)| {
+            !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) && !name.is_empty()
+        })
+        .map_or(struct_name, |(_, name)| name);
     let mut error = KuError::runtime(
         format!("struct '{struct_name}' has no field '{field}'"),
         span,
     )
+    .with_diagnostic_id(DiagnosticId::UnknownStructField)
     .with_diagnostic_note(format!(
         "the receiver has the declared struct type '{struct_name}'"
     ));
@@ -12038,6 +12335,39 @@ fn calendar_parts_type() -> Type {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_formal_shadows_only_its_own_name_when_marking_captures() {
+        use crate::{lexer::Lexer, parser::Parser};
+        for (moved, ok) in [("title", true), ("prefix", false)] {
+            let source = format!(
+                r#"fn main() {{
+                    title = "outer"
+                    prefix = "kept"
+                    f = fn(title:str):int {{ return title.len() + prefix.len() }}
+                    println(f("inside"))
+                    transferred = {moved}
+                    println(transferred)
+                    println(f("x"))
+                }}"#
+            );
+            let program = Parser::new(Lexer::new(&source).lex().unwrap())
+                .parse_program()
+                .unwrap();
+            for result in [
+                Checker::new().check(&program),
+                Checker::new().check_with_native_fields(&program).map(drop),
+            ] {
+                if ok {
+                    result.unwrap();
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(error.message.contains("closure captured it"), "{error}");
+                    assert!(error.message.contains("prefix"), "{error}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn deep_match_patterns_keep_type_binding_capture_and_key_behavior() {

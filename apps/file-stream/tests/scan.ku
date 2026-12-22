@@ -1,0 +1,34 @@
+import { cli, fs } from "std"
+import { ReadBlock } from "@fileblock/read"
+import { ReadCsv } from "@kit/csv"
+
+fn main(): null! {
+    args = cli.args()?
+    if (args.len() != 2) fail "scan ABSOLUTE_PATH csv|lines"
+    path = args[0].clone()
+    csv = args[1] == "csv"
+    if (!csv && args[1] != "lines") fail "expected csv or lines"
+    n = fs.size(path)?
+    offset = 0
+    records = 0
+    total = 0
+    while (offset < n) {
+        block = ReadBlock(path, offset, n, csv)?
+        length = block.byte_len()
+        if (length < 1 || length > n - offset) fail "invalid block length"
+        offset += length
+        if (csv) {
+            rows = ReadCsv(block)?
+            for i in rows.len() {
+                if (rows[i].fields.len() != 2) fail "expected two columns"
+                total += rows[i].fields[1].parse_int()?
+            }
+            records += rows.len()
+        } else {
+            records += block.lines().len()
+        }
+    }
+    println(records)
+    println(total)
+    return ok(null)
+}

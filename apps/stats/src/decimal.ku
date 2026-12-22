@@ -1,0 +1,22 @@
+// Keep a bounded measurement format on top of binary64 conversion. Reject
+// silent underflow and oversized mantissas before passing observations on.
+fn ParseDecimal(text: str): float! {
+    if (text.byte_len() > 128) fail "decimal too long"
+    raw = text.trim()
+    value = raw.parse_float()?
+    parts = raw.lower().split("e")
+    if (parts.len() == 2) {
+        power = parts[1].parse_int()?
+        if (power < -400 || power > 400) fail "exponent out of range"
+    }
+    chars = parts[0].chars()
+    digits = 0
+    for i in chars.len() {
+        if (chars[i] == "." || chars[i] == "-" || chars[i] == "+") continue
+        if (digits == 0 && chars[i] == "0") continue
+        digits += 1
+    }
+    if (digits > 15) fail "more than 15 significant digits"
+    if (value == 0.0 && digits > 0) fail "decimal out of range"
+    return ok(value)
+}

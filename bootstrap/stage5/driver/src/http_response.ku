@@ -1,0 +1,223 @@
+// Declaration-tree indices are zero-based, as in numeric.Operands.
+// The caller passes one unmerged module from ProductTree and the exact
+// expression facts from its checker. A shape match alone cannot authorize
+// moving a dynamic string. Never fill these facts from user annotations.
+import { Op } from "./numeric.ku"
+
+struct HttpTextFact {
+    node: int
+    type_name: str
+    owned: bool
+}
+
+struct HttpTextSpec {
+    call: int
+    status_node: int
+    // A dynamic status carries its expression index and no constant value.
+    // Keep native response status validation for both forms.
+    constant_status: int
+    body_node: int
+    storage: str
+    literal_bytes: int
+    content_type: str
+}
+
+fn hasEdge(&items:[int], at:int):bool {
+    for i in items.len() {
+        if (items[i]==at) return true
+    }
+    return false
+}
+
+// ProductTree checked every operand precedes its parent. Walk upward only
+// through the selected return's enclosing regions, bounded by module size.
+fn httpParent(&ops:[Op], at:int):int! {
+    for step in ops.len()-at-1 {
+        i=at+step+1
+        if (hasEdge(ops[i].args,at) || hasEdge(ops[i].body,at) || hasEdge(ops[i].other,at)) return ok(i)
+    }
+    fail "http.text detached expression"
+}
+
+fn HttpHandlerScope(&ops:[Op], site:int):int! {
+    top=ops.len()-1
+    if (ops[top].kind!="Program") fail "http.text missing program"
+    seen=false
+    begin=0
+    end=-1
+    previous=-1
+    for n in ops[top].args.clone() {
+        if (n<=previous || n>=top) fail "http.text invalid declaration order"
+        if (previous<site && site<=n) {
+            begin=previous+1
+            end=n
+        }
+        previous=n
+        if (ops[n].kind!="Import") {
+            if (ops[n].text=="http" || ops[n].text=="HttpResponse" || ops[n].text=="HttpRequest")
+                fail "http.text conflicting declaration"
+            continue
+        }
+        path=ops[n].text.clone()
+        if (path=="std.http" && ops[n].args.len()==0) {
+            if (seen) fail "http.text duplicate import"
+            seen=true
+            continue
+        }
+        if (path=="std.http" && ops[n].args.len()!=1) fail "http.text invalid import"
+        for k in ops[n].args.clone() {
+            name=ops[k].text.clone()
+            if (ops[k].args.len()!=0) {
+                for alias in ops[k].args.clone() {
+                    if (ops[alias].text=="http") fail "http.text conflicting alias"
+                }
+                if (name=="http" || path=="std.http") fail "http.text invalid import"
+                continue
+            }
+            if (path=="std.http" && name!="http") fail "http.text invalid import"
+            if (name=="HttpResponse" || name=="HttpRequest") fail "http.text conflicting declaration"
+            if (name!="http") continue
+            if (!((path=="std" && ops[k].kind=="ImportName") ||
+            (path=="std.http" && ops[k].kind=="ImportNamespace"))) fail "http.text conflicting import"
+            if (seen) fail "http.text duplicate import"
+            seen=true
+        }
+    }
+    if (!seen) fail "http.text missing standard import"
+    if (end<site) fail "http.text detached return"
+    // Until the full scope checker is wired in, decline an ambiguous
+    // namespace anywhere in the enclosing top-level declaration.
+    for offset in end-begin+1 {
+        k=begin+offset
+        if (ops[k].text!="http") continue
+        kind=ops[k].kind.clone()
+        if (kind!="Variable" && kind!="Field" && kind!="String" && kind!="ObjectLiteralField")
+            fail "http.text shadowed namespace"
+    }
+    current=site
+    for depth in 32 {
+        current=httpParent(ops,current)?
+        if (ops[current].kind=="Function" || ops[current].kind=="FunctionExpr") {
+            for arg in ops[current].args.clone() {
+                if (ops[arg].kind=="Parameter") continue
+                if (ops[arg].kind!="TypeName" || ops[arg].text!="HttpResponse")
+                    fail "http.text incompatible return type"
+            }
+            return ok(current)
+        }
+        if (ops[current].kind=="MatchArm") fail "http.text requires checked pattern scope"
+        if (current>=end) fail "http.text expected synchronous handler"
+    }
+    fail "http.text scope depth exceeded"
+}
+
+fn simpleParameter(&ops:[Op], owner:int, site:int, &name:str, &ty:str):bool {
+    if (ops[owner].body.len()!=1 || ops[owner].body[0]!=site) return false
+    found=false
+    for p in ops[owner].args.clone() {
+        if (ops[p].kind!="Parameter" || ops[p].text!=name) continue
+        if (found || ops[p].args.len()!=1) return false
+        named=ops[p].args[0]
+        if (ops[named].kind!="TypeName" || ops[named].text!=ty) return false
+        if (ty!="HttpRequest" && ops[p].value!=0) return false
+        found=true
+    }
+    return found
+}
+
+fn checkedClone(&ops:[Op], owner:int, site:int, expr:int):bool! {
+    if (ops[expr].kind!="Call" || ops[expr].args.len()!=1) return ok(false)
+    method=ops[expr].args[0]
+    if (ops[method].kind!="Field" || ops[method].text!="clone" || ops[method].args.len()!=1) return ok(false)
+    field=ops[method].args[0]
+    if (ops[field].kind=="Variable")
+        return ok(simpleParameter(ops,owner,site,ops[field].text,"str"))
+    if (ops[field].kind!="Field" || ops[field].args.len()!=1) return ok(false)
+    receiver=ops[field].args[0]
+    if (ops[receiver].kind!="Variable") return ok(false)
+    name=ops[receiver].text.clone()
+    if (ops[field].text=="body") return ok(simpleParameter(ops,owner,site,name,"HttpRequest"))
+    if (ops[field].text!="message") return ok(false)
+    block=httpParent(ops,site)?
+    if (ops[block].kind!="CatchBody" || ops[block].body.len()!=1) return ok(false)
+    handler=httpParent(ops,block)?
+    if (ops[handler].kind!="Catch" || ops[handler].args.len()!=1 ||
+        ops[handler].body.len()!=1 || ops[handler].body[0]!=block) return ok(false)
+    symbol=ops[handler].args[0]
+    return ok(ops[symbol].kind=="CatchBinding" && ops[symbol].text==name)
+}
+
+fn requireFact(&facts:[HttpTextFact], expr:int, &ty:str):null! {
+    seen=false
+    for i in facts.len() {
+        if (facts[i].node!=expr) continue
+        if (seen || facts[i].type_name!=ty) fail "http.text inconsistent expression type"
+        if (ty=="str" && !facts[i].owned) fail "http.text borrowed body requires clone"
+        seen=true
+    }
+    if (!seen) fail "http.text requires checked "+ty+" expression"
+    return ok(null)
+}
+
+// Accept exactly http.text(body) or http.text(status, body). No C source,
+// user strings or handler stubs are injected into a link plan. A later
+// emitter must evaluate status first, then transfer one owned body once.
+fn HttpTextReturn(&ops:[Op], site:int, &facts:[HttpTextFact]):HttpTextSpec! {
+    return HttpLeafResponse(ops,site,facts,false)
+}
+
+fn HttpLeafResponse(&ops:[Op],site:int,&facts:[HttpTextFact],html:bool):HttpTextSpec! {
+    if (site<0 || site>=ops.len() || ops.len()>2048 || facts.len()>ops.len()) fail "http.text invalid input"
+    if (ops[site].kind!="Return" || ops[site].args.len()!=1) fail "http.text expected return"
+    call=ops[site].args[0]
+    if (ops[call].kind!="Call" || ops[call].args.len()==0) fail "http.text expected direct call"
+    member=ops[call].args[0]
+    method="text"
+    mime="text/plain; charset=utf-8"
+    if (html) {
+        method="html"
+        mime="text/html; charset=utf-8"
+    }
+    if (ops[member].kind!="Field" || ops[member].text!=method || ops[member].args.len()!=1)
+        fail "http.text expected text method"
+    base=ops[member].args[0]
+    if (ops[base].kind!="Variable" || ops[base].text!="http" || ops[base].args.len()!=0)
+        fail "http.text expected standard namespace"
+    count=ops[call].args.len()
+    if (count<2 || count>3) fail "http.text expected one or two arguments"
+    owner=HttpHandlerScope(ops,site)?
+    status=-1
+    value=200
+    if (count==3) {
+        status=ops[call].args[1]
+        kind=ops[status].kind.clone()
+        if (kind=="Int") {
+            value=ops[status].value
+            if (value<100 || value>599) fail "http.text status outside 100..599"
+        } else {
+            value=0
+            if (kind!="Variable" && kind!="Call" && kind!="Field" && kind!="Binary" && kind!="TryUnwrap")
+                fail "http.text status must be int"
+            if (kind!="Variable" || !simpleParameter(ops,owner,site,ops[status].text,"int"))
+                requireFact(facts,status,"int")?
+        }
+    }
+    body=ops[call].args[count-1]
+    mode="owned"
+    size=-1
+    kind=ops[body].kind.clone()
+    if (kind=="String") {
+        mode="literal"
+        size=ops[body].text.byte_len()
+    } else if (kind=="Variable" && simpleParameter(ops,owner,site,ops[body].text,"str")) {
+        mode="owned"
+    } else if (checkedClone(ops,owner,site,body)?) {
+        mode="clone"
+    } else {
+        if (kind!="Variable" && kind!="Call" && kind!="Field" && kind!="Binary" && kind!="TryUnwrap")
+            fail "http.text body must be str"
+        requireFact(facts,body,"str")?
+    }
+    return ok(HttpTextSpec{call:call,status_node:status,constant_status:value,body_node:body,
+        storage:mode,literal_bytes:size,content_type:mime})
+}

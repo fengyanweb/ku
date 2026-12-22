@@ -1,0 +1,106 @@
+import { HttpRouteIds } from "./http_entry.ku"
+// Resolve imports exclusively against the staged module graph. The CLI
+// entry is checked as a service. Libraries retain the normal linked ABI.
+import { fs } from "std"
+import { Op } from "./numeric.ku"
+import { Project, EmitUnit, ResolveProviders, SelectModule, Collect } from "./project.ku"
+import { Unit, ParseUnit } from "./plan.ku"
+import { Run, Real, PairAvailable } from "./host.ku"
+import { Parent } from "./common.ku"
+import { ProductTree } from "./products_read.ku"
+import { HttpBoundCode, HttpBoundary } from "./http_bound.ku"
+
+fn moduleFor(&p:Project,&paths:[str],&owner:str,&spec:str):str! {
+    if ((!spec.starts_with("./") && !spec.starts_with("../")) || !spec.ends_with(".ku"))
+        fail "http project expected local import"
+    resolved=Real(Parent(p.source.clone()+"/"+owner.clone())?+"/"+spec.clone())?
+    for path in paths.clone() {
+        if (p.source.clone()+"/"+path.clone()==resolved) return ok(path)
+    }
+    fail "http project imported module not in staged library graph"
+}
+
+fn loadServiceTree(&p:Project,&path:str):[Op]! {
+    dir=p.work.clone()+"/http-module"
+    fs.mkdir(dir.clone())?
+    fs.write_new(dir.clone()+"/mode","declared")?
+    fs.copy_new(p.source.clone()+"/"+path.clone(),dir.clone()+"/module.ku")?
+    file=p.work.clone()+"/http-flow"
+    Run([p.bin.clone()+"/ku-flow"],dir,file,60)?
+    return ProductTree(file,true,true)
+}
+
+fn linkage(&ops:[Op],&p:Project,&paths:[str],&modules:[str]):[Unit]! {
+    bound:[Unit]=[]
+    known={}
+    paired=PairAvailable(p.bin.clone()+"/ku-bootstrap")?
+    for item in ops[ops.len()-1].args.clone() {
+        if (ops[item].kind!="Import" || ops[item].text=="std") continue
+        path=moduleFor(p,modules,paths[0],ops[item].text)?
+        if (ops[item].args.len()==0) fail "http project missing named bindings"
+        for imp in ops[item].args.clone() {
+            name=ops[imp].text.clone()
+            if (ops[imp].kind!="ImportName" || ops[imp].args.len()!=0 || name=="" ||
+                known.get_or(name,0)!=0) fail "http project expected unique named imports"
+            if (bound.len()>=64) fail "http project too many linked declarations"
+            publicName=false
+            for ch in name.clone().chars() {
+                publicName="ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(ch)
+                break
+            }
+            if (!publicName) fail "http project private function"
+            provider=EmitUnit(p,modules,path,name,bound.len()+1,paired)?
+            if (provider.decl.name!=name || provider.decl.path!=path) fail "http project binding mismatch"
+            known[name]=1
+            bound=bound.push(provider)
+        }
+    }
+    return ok(bound)
+}
+
+fn service(&p:Project,&paths:[str],msg:str):[Unit]! {
+    if (paths.len()<2 || fs.is_file(p.source.clone()+"/.ku-interop.json")) fail msg
+    ops=loadServiceTree(p,paths[0])?
+    root=HttpBoundary(ops)?
+    if (root<0) fail msg
+    modules:[str]=[]
+    for k in paths.len()-1 { modules=modules.push(paths[k+1].clone()) }
+    SelectModule(p,modules,modules[0])?
+    Run([p.bin.clone()+"/ku-bootstrap","check-project","modules.txt"],
+        p.source,p.work.clone()+"/http-library-check",60)?
+    linked=linkage(ops,p,paths,modules)?
+    code=HttpBoundCode(ops,root,linked)?
+    deps=""
+    for i in linked.len() {
+        if (i>0) deps+=","
+        plan=json.decode(linked[i].plan.clone())?
+        record=plan["export"]?
+        encoded=json.encode(record)?
+        deps+=encoded
+    }
+    plan="{\"schema\":\"ku-bootstrap-link-plan-v1\",\"mode\":\"http-service\",\"export\":{\"source_path\":"
+        +json.encode(paths[0].clone())?+",\"node\":"+str(root+1)+",\"source_name\":\"main\",\"symbol\":\"ku_stage_service_entry\","
+        +"\"signature\":{\"parameters\":[],\"result\":{\"kind\":\"Builtin\",\"source_name\":\"null\","
+        +"\"source_path\":null,\"node\":0,\"c_type\":\"uint8_t\",\"passing\":\"value\"},\"returns_result\":false}},\"dependencies\":["+deps+"]}"
+    unit=ParseUnit(plan,code)?
+    runtime=Parent(p.core)?+"/runtime/"
+    unit.headers=[runtime.clone()+"ku_stage_http.h",runtime.clone()+"cli_utf8.h",runtime+"c_cli_args.c"]
+    units=[unit]
+    for provider in linked { units=units.push(provider) }
+    routes:[int]=[]
+    for i in ops[root].body.len()-7 { routes=routes.push(ops[root].body[i+5]+1) }
+    routeIds=HttpRouteIds(routes)?
+    fs.write_new(p.work.clone()+"/http-ir",routeIds)?
+    paired=PairAvailable(p.bin.clone()+"/ku-bootstrap")?
+    return ResolveProviders(p,modules,units,paired)
+}
+
+fn Application(&p:Project,&paths:[str]):[Unit]! {
+    try {
+        return ok(Collect(p,paths)?)
+    } catch (problem) {
+        msg=problem.message
+        if (msg!=paths[0].clone()+": object needs dynamic operations or escapes its local scope") fail msg
+        return service(p,paths,msg)
+    }
+}

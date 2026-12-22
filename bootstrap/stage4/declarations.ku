@@ -1,0 +1,103 @@
+import { Node, ParseOutput, ValidateParseOutput } from "../stage2/ast.ku"
+import { Span } from "../stage2/span.ku"
+import { DiagnosticCanonical, MakeDiagnostic } from "../stage2/diagnostic.ku"
+import { SpanFromNode } from "../stage3/support.ku"
+
+// Both ids refer to the input arena. Top-level names belong to the Program.
+// Keep the original span for diagnostics and the node id for later type passes.
+struct Declaration {
+    node_id: int
+    owner_id: int
+    kind: str
+    name: str
+    span: Span
+}
+
+fn rejectDeclaration(node: Node, code: str, message: str): null! {
+    diagnostic = MakeDiagnostic("error", "bootstrap.checker.stage4", code.clone(), message, "<source>", SpanFromNode(node))
+    fail { domain: "bootstrap.checker.stage4", code: code, message: DiagnosticCanonical(diagnostic) }
+}
+
+fn rejectDuplicate(node: Node): null! {
+    name = "'" + node.text + "'"
+    if (node.kind == "StructField") {
+        return rejectDeclaration(node, "duplicate_field", "duplicate struct field " + name)
+    }
+    if (node.kind == "EnumVariant") {
+        return rejectDeclaration(node, "duplicate_variant", "duplicate enum variant " + name)
+    }
+    if (node.kind == "Parameter") {
+        return rejectDeclaration(node, "duplicate_parameter", "duplicate function parameter " + name)
+    }
+    return rejectDeclaration(node, "duplicate_top_level", "top-level name " + name + " is already defined")
+}
+
+// Check one Stage 3 program. Import expansion, type resolution, enum payload
+// fields and function bodies are outside this pass. Visit all top-level names
+// first, then each declaration's direct members, in source order within a scope.
+fn CollectDeclarations(output: ParseOutput): [Declaration]! {
+    checked = ValidateParseOutput(output)?
+    root = checked.root
+    arena = checked.arena
+    nodes = arena.nodes
+    edges = arena.edges
+    if (nodes[root - 1].kind != "Program") {
+        rejectDeclaration(nodes[root - 1].clone(), "invalid_program", "expected a Stage 3 Program root")?
+    }
+
+    declarations: [Declaration] = []
+    scopes = [root]
+    index = 0
+    // Only the root queues scopes. Validation guarantees unique children,
+    // so both the queue and the total edge visits are bounded by the arena.
+    while (index < scopes.len()) {
+        owner_id = scopes[index]
+        index += 1
+        owner = nodes[owner_id - 1].clone()
+        seen = {}
+        parameters_done = false
+        cursor = owner.first_edge
+        end = cursor + owner.edge_count
+        while (cursor < end) {
+            node_id = edges[cursor]
+            cursor += 1
+            node = nodes[node_id - 1].clone()
+            if (owner_id == root) {
+                if (node.kind == "Import") continue
+                if (node.kind == "Struct" || node.kind == "Enum" || node.kind == "Function") {
+                    scopes = scopes.push(node_id)
+                } else if (node.kind != "Module" || node.edge_count != 0) {
+                    rejectDeclaration(node.clone(), "invalid_item", "expected a Stage 3 top-level declaration")?
+                }
+            } else if (owner.kind == "Function") {
+                // Parameters form a prefix followed by the return type and body.
+                if (node.kind != "Parameter") {
+                    parameters_done = true
+                    continue
+                }
+                if (parameters_done) {
+                    rejectDeclaration(node.clone(), "invalid_member", "function parameters must precede the return type and body")?
+                }
+            } else if ((owner.kind == "Struct" && node.kind != "StructField") || (owner.kind == "Enum" && node.kind != "EnumVariant")) {
+                rejectDeclaration(node.clone(), "invalid_member", "unexpected declaration member")?
+            }
+            name = node.text.clone()
+            if (name == "") {
+                rejectDeclaration(node.clone(), "invalid_name", "expected a declaration name")?
+            }
+            if (seen.get_or(name, 0) != 0) {
+                rejectDuplicate(node.clone())?
+            }
+            seen[name] = node_id
+            declaration = Declaration {
+                node_id: node_id,
+                owner_id: owner_id,
+                kind: node.kind.clone(),
+                name: name,
+                span: SpanFromNode(node)
+            }
+            declarations = declarations.push(declaration)
+        }
+    }
+    return ok(declarations)
+}

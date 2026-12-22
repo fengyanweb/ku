@@ -1,0 +1,194 @@
+import { IsTaskClient, TaskSourceDigest } from "./task_runtime.ku"
+import { fs } from "std"
+import { Split, Count } from "./common.ku"
+import { Run, Lines, Append, Sha256 } from "./host.ku"
+import { CheckAppend } from "./products_read.ku"
+import { Unit, Declaration } from "./plan.ku"
+import { Project, SelectModule } from "./project.ku"
+
+fn key(&decl: Declaration): str! {
+    return ok("[" + json.encode(decl.path.clone())? + "," + str(decl.node) + "]")
+}
+
+fn providers(&work: str, &units: [Unit], &order: [int], &output: str): null! {
+    fs.write_new(output.clone(), "{\"schema\":\"ku.stage5.project-ir.v1\",\"entry\":" + key(units[0].decl)? + ",\"providers\":[\n")?
+    for i in order.len() {
+        j = order[i]
+        if (i != 0) Append(output, ",\n")?
+        digest = ""
+        if (IsTaskClient(units[j])) digest = TaskSourceDigest(work.clone()+"/task-generated.c", units[j].code)?
+        else digest = Sha256(units[j].code)?
+        Append(output, "{\"c_sha256\":\"" + digest + "\",\"unit\":")?
+        if (units[j].builtin) {
+            Append(output, "{\"builtin\":" + key(units[j].decl)? + ",\"symbol\":" + json.encode(units[j].decl.symbol.clone())? + "}")?
+        } else {
+            Append(output, units[j].plan)?
+        }
+        Append(output, "}\n")?
+    }
+    return Append(output, "],\"operations\":{\n")
+}
+
+// Check unreferenced procedures using the same body and ownership checker
+// as a reachable call. Never append their providers to the program.
+fn inspectUnused(&p: Project, &path: str, &name: str, id: int): null! {
+    dest = p.work.clone() + "/unused-plan"
+    Run([p.bin.clone() + "/ku-bootstrap", "emit-unit-plan", "modules.txt", name.clone()],
+    p.source, dest, 60)?
+    plan = json.decode(fs.read(dest.clone())?)?
+    fs.remove_file(dest)?
+    symbol = plan["export"]?
+    if (plan["schema"]? != "ku-bootstrap-link-plan-v1" || symbol["source_name"]? != name ||
+    symbol["source_path"]? != path || symbol["node"]?.as_int()? != id) {
+        fail "unused procedure identity mismatch"
+    }
+    return ok(null)
+}
+
+// Validate each postorder edge, including separately deferred regions.
+// Distinct owners plus n-1 edges imply a single connected root.
+fn operations(&p: Project, &paths: [str], path: str, &units: [Unit], &output: str, &reader: str): null! {
+    inspect = p.work.clone() + "/inspect"
+    source = fs.read(p.source.clone() + "/" + path.clone())?
+    // A one-unit lowering has already validated every declaration against
+    // the original tree. Use its exact IDs instead of rewriting objects twice.
+    file = ""
+    if (paths.len()>1 && fs.is_file(p.work.clone()+"/products-ir")) {
+        file=p.work.clone()+"/products-flow-"+Sha256(path)?
+    }
+    if (paths.len()>1 && path==paths[0] && fs.is_file(p.work.clone()+"/http-ir")) {
+        if (file!="") fail "ambiguous service lowering"
+        file=p.work.clone()+"/http-flow"
+    }
+    if (paths.len() == 1) {
+        for name in ["scalar", "objects", "products", "strings-json", "http"] {
+            if (fs.is_file(p.work.clone()+"/"+name.clone()+"-ir")) {
+                if (file != "") fail "ambiguous module lowering"
+                file = p.work.clone()+"/"+name+"-flow"
+            }
+        }
+    }
+    specialized = file != ""
+    if (!specialized) {
+        fs.write(inspect.clone() + "/mode", "linked")?
+        fs.write(inspect.clone() + "/module.ku", source.clone())?
+        file = p.work.clone() + "/flow"
+        Run([reader.clone()], inspect, file, 60)?
+    }
+    if (!specialized && paths.len()==1 && source.contains("+=")) CheckAppend(file)?
+    if (output != "") Append(output, json.encode(path.clone())? + ":[\n")?
+    selected = false
+    lastReturn = -1
+    owned: [bool] = []
+    owners = 0
+    offset = 0
+    expected = {}
+    unmatched = 0
+    for i in units.len() {
+        if (!units[i].builtin && units[i].decl.path == path) {
+            nodeKey = str(units[i].decl.node)
+            expectedSlot = i + 1
+            expected[nodeKey] = expectedSlot
+            unmatched += 1
+        }
+    }
+    chunk = Lines(file, offset)?
+    while (chunk != "") {
+        offset += chunk.byte_len()
+        for line in Split(chunk, "\n") {
+            if (line == "") continue
+            row = json.decode(line)?
+            id = row["id"]?.as_int()?
+            span = row["span"]?
+            start = span[0]?.as_int()?
+            end = span[1]?.as_int()?
+            if (id != owned.len() + 1 || start < 0 || end < start || end > source.byte_len() || Count(span, "[")? != 2) {
+                fail "malformed operation " + str(id)
+            }
+            lookupKey = str(id)
+            slot = expected.get_or(lookupKey, 0).as_int()?
+            if (slot > 0) {
+                if (row["text"]?.as_str()? != units[slot - 1].decl.name) fail "function disagrees with the linked provider"
+                unmatched -= 1
+            }
+            regions = row["regions"]?
+            for i in Count(regions, "[")? + 1 {
+                sequence = row["args"]?
+                if (i > 0) sequence = regions[i - 1]?
+                for j in Count(sequence, "[")? {
+                    child = sequence[j]?.as_int()?
+                    if (child <= 0 || child >= id || owned[child - 1]) fail "invalid operand " + str(child) + " of " + str(id)
+                    owned[child - 1] = true
+                    owners += 1
+                }
+            }
+            // A return can mark an inferred value function, which must not
+            // be lowered as a procedure. Return nodes precede their parent.
+            if (row["op"]? == "return") lastReturn = start
+            if (!specialized && slot == 0 && row["op"]? == "function" && lastReturn < start &&
+            Count(row["args"]?, "[")? == 0) {
+                if (!selected) {
+                    SelectModule(p, paths, path)?
+                    selected = true
+                }
+                inspectUnused(p, path, row["text"]?.as_str()?, id)?
+            }
+            owned = owned.push(false)
+            if (output != "") {
+                if (id > 1) Append(output, ",")?
+                Append(output, line + "\n")?
+            }
+        }
+        chunk = Lines(file, offset)?
+    }
+    if (owned.len() == 0 || owners != owned.len() - 1) fail "disconnected structured IR"
+    if (unmatched != 0) fail "missing linked provider in IR"
+    fs.remove_file(file)?
+    if (output == "") return ok(null)
+    return Append(output, "]\n")
+}
+
+fn Plan(&p: Project, &paths: [str], &units: [Unit], &order: [int], &output: str): null! {
+    return PlanWithReader(p, paths, units, order, output, p.bin.clone() + "/ku-flow")
+}
+
+fn PlanWithReader(&p: Project, &paths: [str], &units: [Unit], &order: [int], &output: str, &reader: str): null! {
+    if (output != "") providers(p.work, units, order, output)?
+    fs.mkdir(p.work.clone() + "/inspect")?
+    for i in paths.len() {
+        if (output != "" && i > 0) Append(output, ",")?
+        try {
+            operations(p, paths, paths[i].clone(), units, output, reader)?
+        } catch (issue) {
+            fail paths[i].clone() + ": " + issue.message
+        }
+    }
+    if (output == "") return ok(null)
+    for name in ["objects","products","strings-json","http"] {
+        file = p.work.clone()+"/"+name.clone()+"-ir"
+        if (fs.is_file(file)) {
+            key = "product_types"
+            if (name=="http") key="http_route_statements"
+            if (name=="http" && IsTaskClient(units[0])) key="http_client_calls"
+            if (name=="strings-json") key="string_array_types"
+            if (name == "objects") key = "object_types"
+            return Append(output, "},\"" + key + "\":" + fs.read(file)? + "}\n")
+        }
+    }
+    scalar = p.work.clone()+"/scalar-ir"
+    if (fs.is_file(scalar.clone())) {
+        return Append(output, "},\"numeric_types\":" + fs.read(scalar)? + "}\n")
+    }
+    return Append(output, "}}\n")
+}
+
+fn Display(&output: str): null! {
+    offset = 0
+    chunk = Lines(output, offset)?
+    while (chunk != "") {
+        offset += chunk.byte_len()
+        print(chunk)
+        chunk = Lines(output, offset)?
+    }
+    return ok(null)
+}

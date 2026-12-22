@@ -8,6 +8,23 @@ use crate::runtime::task::{AwaitPayloadCharge, TaskHandle};
 use crate::span::Span;
 use crate::value::{BorrowedValue, Value, ValueProjection};
 
+// An owned parameter can have writable fields without being rebindable.
+// Keep the provenance in the byte previously used for the self-name flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum BindingOrigin {
+    Local,
+    Parameter,
+    HttpRequest,
+    FunctionSelf,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteKind {
+    Rebind,
+    Projection,
+}
+
 #[derive(Debug, Clone)]
 pub struct Binding {
     pub value: Value,
@@ -15,11 +32,11 @@ pub struct Binding {
     owner_task_id: i64,
     borrowed_parameter: bool,
     match_probe: bool,
-    function_self: bool,
+    origin: BindingOrigin,
 }
 
 impl Binding {
-    fn check_assignable(&self, name: &str, span: Span) -> KuResult<()> {
+    fn check_assignable(&self, name: &str, span: Span, kind: WriteKind) -> KuResult<()> {
         if matches!(self.value, Value::Borrowed(_)) {
             return Err(KuError::runtime(
                 format!(
@@ -29,10 +46,22 @@ impl Binding {
             ));
         }
         if !self.mutable {
-            return Err(KuError::runtime(
-                format!("cannot assign to immutable variable '{}'", name),
-                span,
-            ));
+            let owned_projection = kind == WriteKind::Projection
+                && matches!(
+                    self.origin,
+                    BindingOrigin::Parameter | BindingOrigin::HttpRequest
+                )
+                && !self.borrowed_parameter
+                && matches!(
+                    self.value,
+                    Value::Array(_) | Value::Object(_) | Value::Struct { .. }
+                );
+            if !owned_projection {
+                return Err(KuError::runtime(
+                    format!("cannot assign to immutable variable '{}'", name),
+                    span,
+                ));
+            }
         }
         if self.owner_task_id != crate::runtime::task::current_task_id() {
             return Err(KuError::runtime(
@@ -356,7 +385,7 @@ impl Env {
         span: Span,
     ) -> KuResult<()> {
         value.require_owned_root(span)?;
-        self.define_parameter(name, value, mutable, span)
+        self.define_binding(name, value, mutable, BindingOrigin::Local, span)
     }
 
     pub(crate) fn define_parameter(
@@ -366,7 +395,26 @@ impl Env {
         mutable: bool,
         span: Span,
     ) -> KuResult<()> {
-        self.define_binding(name, value, mutable, false, span)
+        self.define_binding(name, value, mutable, BindingOrigin::Parameter, span)
+    }
+
+    pub(crate) fn define_http_request(
+        &mut self,
+        name: String,
+        value: Value,
+        span: Span,
+    ) -> KuResult<()> {
+        self.define_binding(name, value, false, BindingOrigin::HttpRequest, span)
+    }
+
+    pub(crate) fn is_http_request(&self, name: &str, span: Span) -> KuResult<bool> {
+        let Some(cell) = self.find_cell(name) else {
+            return Ok(false);
+        };
+        let binding = cell
+            .lock()
+            .map_err(|_| KuError::runtime("environment binding is poisoned", span))?;
+        Ok(binding.origin == BindingOrigin::HttpRequest)
     }
 
     /// A call's injected recursive name keeps the historical global-call
@@ -378,7 +426,7 @@ impl Env {
         span: Span,
     ) -> KuResult<()> {
         value.require_owned_root(span)?;
-        self.define_binding(name, value, false, true, span)
+        self.define_binding(name, value, false, BindingOrigin::FunctionSelf, span)
     }
 
     fn define_binding(
@@ -386,7 +434,7 @@ impl Env {
         name: String,
         value: Value,
         mutable: bool,
-        function_self: bool,
+        origin: BindingOrigin,
         span: Span,
     ) -> KuResult<()> {
         let scope = self
@@ -409,7 +457,7 @@ impl Env {
                 mutable,
                 owner_task_id: crate::runtime::task::current_task_id(),
                 match_probe: false,
-                function_self,
+                origin,
             })),
         );
         scope.owned_bindings.insert(name);
@@ -553,6 +601,58 @@ impl Env {
     }
 
     pub(crate) fn assign_owned(&mut self, name: &str, value: Value, span: Span) -> KuResult<()> {
+        self.write_binding(name, value, span, WriteKind::Rebind)
+    }
+
+    // The callback may only inspect or update an already resolved path.
+    // Evaluating user code under this lock would deadlock reentrant indices.
+    pub(crate) fn project_mut(
+        &self,
+        name: &str,
+        span: Span,
+        update: impl FnOnce(&mut Value) -> KuResult<()>,
+    ) -> KuResult<()> {
+        let cell = self
+            .find_cell(name)
+            .ok_or_else(|| KuError::runtime(format!("undefined variable '{name}'"), span))?;
+        let mut binding = cell
+            .lock()
+            .map_err(|_| KuError::runtime("environment binding is poisoned", span))?;
+        binding.check_assignable(name, span, WriteKind::Projection)?;
+        #[cfg(feature = "browser")]
+        {
+            crate::browser::preflight_args(std::slice::from_ref(&binding.value), span)?;
+            let mut candidate = binding.value.clone();
+            update(&mut candidate)?;
+            crate::browser::preflight_args(std::slice::from_ref(&candidate), span)?;
+            binding.value = candidate;
+            Ok(())
+        }
+        #[cfg(not(feature = "browser"))]
+        update(&mut binding.value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn commit_projection(
+        &mut self,
+        name: &str,
+        value: Value,
+        span: Span,
+    ) -> KuResult<()> {
+        self.project_mut(name, span, |dest| {
+            value.require_owned_root(span)?;
+            *dest = value;
+            Ok(())
+        })
+    }
+
+    fn write_binding(
+        &mut self,
+        name: &str,
+        value: Value,
+        span: Span,
+        kind: WriteKind,
+    ) -> KuResult<()> {
         #[cfg(feature = "browser")]
         crate::browser::preflight_args(std::slice::from_ref(&value), span)?;
         value.require_owned_root(span)?;
@@ -561,7 +661,7 @@ impl Env {
                 let mut binding = binding
                     .lock()
                     .map_err(|_| KuError::runtime("environment binding is poisoned", span))?;
-                binding.check_assignable(name, span)?;
+                binding.check_assignable(name, span, kind)?;
                 binding.value = value;
                 return Ok(());
             }
@@ -586,7 +686,7 @@ impl Env {
         let binding = cell
             .lock()
             .map_err(|_| KuError::runtime("environment binding is poisoned", span))?;
-        Ok(!binding.function_self)
+        Ok(binding.origin != BindingOrigin::FunctionSelf)
     }
 
     pub fn get(&self, name: &str, span: Span) -> KuResult<Value> {
@@ -1093,7 +1193,7 @@ impl Env {
         if !matches!(&binding.value, Value::String(_)) {
             return Ok(false);
         }
-        binding.check_assignable(name, span)?;
+        binding.check_assignable(name, span, WriteKind::Rebind)?;
         let Value::String(value) = &mut binding.value else {
             unreachable!("string type was checked while holding the binding lock")
         };
@@ -1124,7 +1224,7 @@ impl Env {
         let mut binding = cell
             .lock()
             .map_err(|_| KuError::runtime("environment binding is poisoned", span))?;
-        binding.check_assignable(name, span)?;
+        binding.check_assignable(name, span, WriteKind::Rebind)?;
         let Value::Array(values) = &mut binding.value else {
             return Err(KuError::runtime("type error: expected array", span));
         };
@@ -1911,6 +2011,58 @@ mod collection_tests {
         assert!(string_growths <= 16, "string grew {string_growths} times");
         assert!((4096..=8192).contains(&previous_array_capacity));
         assert!((4096..=8192).contains(&previous_string_capacity));
+    }
+
+    #[test]
+    fn parameter_projection_keeps_owner_borrow_and_binding_checks() {
+        let span = Span::default();
+        let array = |n| Value::Array(vec![Value::Int(n)]);
+        let mut env = Env::new();
+        env.define_parameter("items".into(), array(1), false, span)
+            .unwrap();
+        env.define_owned("fixed".into(), array(2), false, span)
+            .unwrap();
+        env.define_parameter("FIXED".into(), array(3), false, span)
+            .unwrap();
+        env.define_parameter("scalar".into(), Value::Int(4), false, span)
+            .unwrap();
+        env.commit_projection("FIXED", array(7), span).unwrap();
+        assert!(env.assign_owned("FIXED", array(1), span).is_err());
+        for name in ["fixed", "scalar"] {
+            let error = env.commit_projection(name, array(7), span).unwrap_err();
+            assert!(error.message.contains("immutable variable"), "{error}");
+        }
+        assert!(env.assign_owned("items", array(7), span).is_err());
+        assert!(env.append_array("items", Value::Int(8), span).is_err());
+
+        let (view, lease) = env.borrow("items", span).unwrap();
+        let mut callee = Env::new();
+        callee
+            .define_parameter("loan".into(), view, false, span)
+            .unwrap();
+        assert!(callee.commit_projection("loan", array(7), span).is_err());
+        assert!(env.commit_projection("items", array(8), span).is_err());
+        drop(callee);
+        drop(lease);
+        assert!(
+            matches!(env.get("items", span).unwrap(), Value::Array(v) if matches!(v.as_slice(), [Value::Int(1)]))
+        );
+        env.commit_projection("items", array(9), span).unwrap();
+        env.find_cell("items")
+            .unwrap()
+            .lock()
+            .unwrap()
+            .owner_task_id = crate::runtime::task::current_task_id().wrapping_add(1);
+        let error = env.commit_projection("items", array(10), span).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("async task cannot modify captured variable"),
+            "{error}"
+        );
+        assert!(
+            matches!(env.get("items", span).unwrap(), Value::Array(v) if matches!(v.as_slice(), [Value::Int(9)]))
+        );
     }
 
     #[test]

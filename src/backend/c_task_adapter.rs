@@ -64,6 +64,20 @@ pub(super) fn emit_adapters_with_layouts(
     }
     out.check()?;
     out.push_str(ADAPTER_ABI);
+    emit_layer_guards(out, tasks)?;
+    if tasks.functions.iter().any(|function| {
+        matches!(&function.result, IrType::Result(inner) if crate::ir::task::local_rows(inner))
+            || function.parameters.iter().any(|slot| {
+                function.slots.get(slot.0).is_some_and(|s| {
+                    parameter_array(&s.ty).is_some_and(|(element, _)| {
+                        crate::ir::task::flat_array(element)
+                            && !crate::ir::task::float_array(element)
+                    })
+                })
+            })
+    }) {
+        out.push_str(include_str!("c_task_rows.c"));
+    }
     if tasks.functions.iter().any(|function|crate::ir::task::http_type(&function.result)
         || function.slots.iter().any(|slot|matches!(&slot.ty,TaskSlotType::Value{ty,..} if crate::ir::task::http_type(ty)))) {
         out.push_str(HTTP_ADAPTER_ABI);
@@ -132,12 +146,13 @@ fn supported_type(ty: &IrType) -> bool {
     }
     match ty {
         IrType::Nullable(_) => crate::ir::task::nullable_leaf(ty),
-        IrType::Int | IrType::Bool | IrType::Null | IrType::Str => true,
+        IrType::Float | IrType::Int | IrType::Bool | IrType::Null | IrType::Str => true,
         IrType::Result(inner) => {
             matches!(
                 **inner,
-                IrType::Int | IrType::Bool | IrType::Null | IrType::Str
-            ) || crate::ir::task::flat_array(inner)
+                IrType::Float | IrType::Int | IrType::Bool | IrType::Null | IrType::Str
+            ) || crate::ir::task::nullable_leaf(inner)
+                || crate::ir::task::frame_array(inner)
         }
         _ => false,
     }
@@ -146,7 +161,7 @@ fn supported_type(ty: &IrType) -> bool {
 fn owned(ty: &IrType) -> bool {
     matches!(ty, IrType::Str | IrType::Result(_))
         || (crate::ir::task::nullable_leaf(ty) && super::is_c_owned_type(ty))
-        || crate::ir::task::flat_array(ty)
+        || crate::ir::task::stored_array(ty)
         || crate::ir::task::pg_params_array(ty)
         || crate::ir::task::error_type(ty)
         || crate::ir::task::local_bytes_type(ty)
@@ -261,7 +276,23 @@ fn active_charge(ty: &IrType, place: &str, total: &str) -> String {
         let leaves = active_strings(ty, place, &|leaf| {
             format!("  checked=ku_task_adapter_string_charge({leaf},&{total}); if (checked!=KU_TASK_DRIVER_OK) return checked;\n")
         });
-        let tags = if crate::ir::task::pg_params_array(ty) {
+        let tags = if crate::ir::task::local_layers(ty) {
+            // The inner row loop also indexes the outer layer. Distinct
+            // counters are required for ragged arrays and partial cleanup.
+            let index = match crate::ir::task::array_layers(ty) {
+                3 => "layer_index".to_owned(),
+                depth => format!("layer_index_{depth}"),
+            };
+            let rows = active_charge(element, &format!("({place}).data[{index}]"), total);
+            format!("  for (size_t {index}=0;{index}<({place}).len;{index}++) {{\n{rows}  }}\n")
+        } else if crate::ir::task::local_rows(ty) {
+            // The outer buffer is validated first. Rows are moved, never
+            // aliased, so charge each inner vector and its live strings once.
+            let row = active_charge(element, &format!("({place}).data[row_index]"), total);
+            format!(
+                "  for (size_t row_index=0;row_index<({place}).len;row_index++) {{\n{row}  }}\n"
+            )
+        } else if crate::ir::task::pg_params_array(ty) {
             format!("  for (size_t index=0;index<({place}).len;index++) {{ uint8_t tag=({place}).data[index].tag; if(tag!=KU_NULL && tag!=KU_INT && tag!=KU_BOOL && tag!=KU_STR) return KU_TASK_DRIVER_INVALID_ARGUMENT; }}\n")
         } else {
             String::new()
@@ -296,7 +327,27 @@ fn charge_with_layouts(
             return record_result_strings(layouts, inner, place, &charge);
         }
     }
-    let code = active_charge(ty, place, total);
+    let mut code = active_charge(ty, place, total);
+    if let IrType::Array(item) = ty {
+        // After validating the complete allocation, visit only initialized
+        // records or active Result branches. Uninitialized capacity is never
+        // inspected, including during a rejected callback allocation.
+        let entry = format!("({place}).data[map_index]");
+        let fields = if task_record_type(item) {
+            record_strings(layouts, item, &entry, &charge)?
+        } else if matches!(item.as_ref(), IrType::Result(_))
+            || matches!(item.as_ref(),IrType::Nullable(inner) if **inner==IrType::Str)
+        {
+            active_strings(item, &entry, &charge)
+        } else {
+            String::new()
+        };
+        if !fields.is_empty() {
+            code.push_str(&format!(
+                "  for (size_t map_index=0;map_index<({place}).len;map_index++) {{\n{fields}  }}\n"
+            ));
+        }
+    }
     Ok(if status == "checked" {
         code
     } else {
@@ -401,6 +452,24 @@ fn result_aliases(
                 .iter()
                 .map(|field| body(&format!("({place}).error.{field}")))
                 .collect::<String>();
+            if crate::ir::task::array_layers(inner) >= 2 {
+                let (guard, set, tag) = if crate::ir::task::local_layers(inner) {
+                    (
+                        "ku_task_layers_excludes",
+                        "KuTaskLayerSetV1",
+                        layer_tag(element)?,
+                    )
+                } else {
+                    (
+                        "ku_task_rows_excludes",
+                        "KuTaskRowSetV1",
+                        row_tag(element)?.to_owned(),
+                    )
+                };
+                return Ok(format!(
+                    "  if (({place}).ok) {{\n    uint32_t alias_checked={guard}({driver},({set}){{({place}).value.data,({place}).value.len,{tag}}},({place}).value.capacity,sizeof({c_element}),KU_TASK_FRAME_ALIGNOF({c_element}),{extra},{extra_count}u);\n    if(alias_checked!=KU_TASK_DRIVER_OK) return KU_TASK_CONTROL_INVALID_ARGUMENT;\n  }} else {{\n{error_checks}  }}\n"
+                ));
+            }
             return Ok(format!(
                 "  if (({place}).ok) {{\n    uint32_t alias_checked=ku_task_adapter_array_excludes({driver},({place}).value.data,({place}).value.len,({place}).value.capacity,sizeof({c_element}),KU_TASK_FRAME_ALIGNOF({c_element}),{strings},{extra},{extra_count}u);\n    if (alias_checked!=KU_TASK_DRIVER_OK) return KU_TASK_CONTROL_INVALID_ARGUMENT;\n  }} else {{\n{error_checks}  }}\n",
                 strings = usize::from(element.as_ref() == &IrType::Str)
@@ -490,6 +559,26 @@ pub(super) fn enum_parameter_check(
     else {
         return Ok(String::new());
     };
+    if let Some(mask) = crate::ir::task_lower::sums::mask(ty) {
+        if !crate::ir::task_lower::sums::valid_layout(ty, layouts) {
+            return Err(unsupported("invalid Task sum parameter layout"));
+        }
+        use crate::ir::task_lower::sums::{BOOL, FLOAT, INT, NIL, STR};
+        let rejected = [INT, BOOL, STR, NIL, FLOAT]
+            .into_iter()
+            .filter(|tag| mask & tag != 0)
+            .map(|tag| format!("arg_{index}->tag!={tag}"))
+            .collect::<Vec<_>>()
+            .join(" && ");
+        let mut check = format!("  if ({rejected}) return {invalid};\n");
+        if mask & FLOAT != 0 {
+            check.push_str(&format!("  if (arg_{index}->tag=={FLOAT} && !isfinite(arg_{index}->real)) return {invalid};\n"));
+        }
+        if mask & STR != 0 {
+            check.push_str(&format!("  if (arg_{index}->tag!={STR} && (arg_{index}->text.len || arg_{index}->text.capacity || arg_{index}->text.storage==KU_STRING_OWNED)) return {invalid};\n"));
+        }
+        return Ok(check);
+    }
     if task_record_type(ty) {
         return record_leaves(layouts, ty, &format!("*arg_{index}"), &|ty, place| {
             enum_tag_check(layouts, ty, &format!("({place}).tag"), invalid)
@@ -596,7 +685,9 @@ fn record_leaves(
                 }
                 Ok(format!("  if (!({place}).is_null) {{\n{code}  }}\n"))
             }
-            IrType::Int | IrType::Bool | IrType::Null | IrType::Str => body(ty, place),
+            IrType::Float | IrType::Int | IrType::Bool | IrType::Null | IrType::Str => {
+                body(ty, place)
+            }
             ty if crate::ir::task::enum_name(ty).is_some() => body(ty, place),
             _ => Err(unsupported(format!(
                 "unsupported native Task record field type: {ty:?}"
@@ -652,8 +743,8 @@ fn parameter_array(ty: &TaskSlotType) -> Option<(&IrType, bool)> {
         return None;
     };
     match ty {
-        IrType::Array(element) if crate::ir::task::flat_array(ty) => Some((element, false)),
-        IrType::Result(inner) if crate::ir::task::flat_array(inner) => {
+        IrType::Array(element) if crate::ir::task::frame_array(ty) => Some((element, false)),
+        IrType::Result(inner) if crate::ir::task::frame_array(inner) => {
             let IrType::Array(element) = inner.as_ref() else {
                 unreachable!()
             };
@@ -729,16 +820,112 @@ fn http_input_guard(
     Ok(code)
 }
 
+fn layer_tag(ty: &IrType) -> KuResult<String> {
+    Ok(format!("KU_TASK_LAYER_{}", c_type_suffix(ty)?))
+}
+
+// Only reference C types present in the program. Read each element through
+// its actual C type rather than type-punning layout-compatible array structs.
+fn emit_layer_guards(out: &mut COutput, tasks: &TaskProgram) -> KuResult<()> {
+    let mut tags = String::new();
+    let mut cases = String::new();
+    let mut visited = std::collections::HashSet::new();
+    for function in &tasks.functions {
+        let arguments = || {
+            function.parameters.iter().filter_map(|slot| {
+                parameter_array(&function.slots.get(slot.0)?.ty).map(|(item, _)| item)
+            })
+        };
+        let result = match &function.result {
+            IrType::Result(inner) if crate::ir::task::local_layers(inner) => match &**inner {
+                IrType::Array(element) => Some(element.as_ref()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let mixed = arguments().any(generated_layers);
+        for mut item in result.into_iter().chain(arguments().filter(|_| mixed)) {
+            while let IrType::Array(leaf) = item {
+                let tag = layer_tag(item)?;
+                if !visited.insert(tag.clone()) {
+                    break;
+                }
+                tags.push_str(&format!("{tag},"));
+                let ty = c_type(item)?;
+                let elem = c_type(leaf)?;
+                let child = match leaf.as_ref() {
+                    IrType::Array(_) => Some(layer_tag(leaf)?),
+                    IrType::Str => Some("KU_TASK_LAYER_STR".to_owned()),
+                    _ => None,
+                };
+                cases.push_str(&format!("      case {tag}: {{\n        const {ty}* row=(const {ty}*)set.data+index;\n        status=ku_task_adapter_array_buffer(row->data,row->len,row->capacity,sizeof({elem}),KU_TASK_FRAME_ALIGNOF({elem}),&buffer);\n        if (status!=KU_TASK_DRIVER_OK) return status;\n"));
+                if let Some(child) = child {
+                    cases.push_str(&format!(
+                        "        child=(KuTaskLayerSetV1){{row->data,row->len,{child}}};\n"
+                    ));
+                }
+                cases.push_str("        break;\n      }\n");
+                item = leaf;
+            }
+        }
+    }
+    if !tags.is_empty() {
+        out.push_str(
+            &include_str!("c_task_layers.c")
+                .replace("@LAYER_TAGS@", &tags)
+                .replace("@LAYER_CASES@", &cases)
+                .replace(
+                    "@MAX_DEPTH@",
+                    &crate::ir::task::MAX_ARRAY_LAYERS.to_string(),
+                ),
+        );
+    }
+    out.check()
+}
+
+fn generated_layers(item: &IrType) -> bool {
+    crate::ir::task::array_layers(item) >= 2 || crate::ir::task::float_array(item)
+}
+
+fn row_tag(row: &IrType) -> KuResult<&'static str> {
+    if let IrType::Array(leaf) = row {
+        match leaf.as_ref() {
+            IrType::Int => return Ok("KU_TASK_ROWS_INT"),
+            IrType::Bool => return Ok("KU_TASK_ROWS_BOOL"),
+            IrType::Str => return Ok("KU_TASK_ROWS_STR"),
+            _ => {}
+        }
+    }
+    Err(unsupported("invalid Task row type"))
+}
+
 fn array_input_guard(
     id: &str,
     parameters: &[(usize, &TaskSlotType)],
     declarations: &str,
     layouts: &IrLayoutTable,
 ) -> KuResult<String> {
+    let arrays = || {
+        parameters.iter().filter_map(|(_, ty)| {
+            parameter_array(ty).map(|(element, _)| crate::ir::task::array_layers(element))
+        })
+    };
+    let row_sets = arrays().filter(|depth| *depth >= 1).count();
+    let deep = parameters
+        .iter()
+        .any(|(_, ty)| parameter_array(ty).is_some_and(|(item, _)| generated_layers(item)));
+    let (set, guard) = if deep {
+        ("KuTaskLayerSetV1", "ku_task_layers_check")
+    } else {
+        ("KuTaskRowSetV1", "ku_task_rows_check")
+    };
     if parameters
         .iter()
         .any(|(_, ty)| matches!(ty,TaskSlotType::Value{ty,..} if crate::ir::task::http_type(ty)))
     {
+        if row_sets != 0 {
+            return Err(unsupported("mixed HTTP map and nested row parameters"));
+        }
         return http_input_guard(id, parameters, declarations, layouts);
     }
     let mut range_capacity = 0;
@@ -771,6 +958,11 @@ fn array_input_guard(
         .count()
         .max(1);
     let mut code=format!("static uint32_t ku_task_{id}_inputs(KuTaskDriverV1* driver,const KuTaskAdapterBufferV1* extra,size_t extra_count,int read_leaves{declarations},size_t* owned_bytes) {{\n  KuTaskAdapterBufferV1 base[{range_capacity}]={{0}},headers[{}]={{0}};\n  KuTaskAdapterStringVectorV1 vectors[{vector_capacity}]={{0}};\n  size_t base_count=0,vector_count=0,total=0; uint32_t checked=KU_TASK_DRIVER_OK;\n",parameters.len().max(1));
+    if row_sets != 0 {
+        code.push_str(&format!(
+            "  {set} sets[{row_sets}]={{{{0}}}}; size_t set_count=0;\n"
+        ));
+    }
     for index in 0..parameters.len() {
         code.push_str(&format!(
             "  headers[{index}]=(KuTaskAdapterBufferV1){{arg_{index},sizeof(*arg_{index}),0}};\n"
@@ -793,7 +985,16 @@ fn array_input_guard(
             // excluded from known ranges before any string leaf is inspected.
             code.push_str(&format!("  checked=ku_task_adapter_array_buffer(({place}).data,({place}).len,({place}).capacity,sizeof({element_c}),KU_TASK_FRAME_ALIGNOF({element_c}),&base[base_count]); if (checked!=KU_TASK_DRIVER_OK) return checked;\n  if (base[base_count].bytes>SIZE_MAX-total) return KU_TASK_DRIVER_LIMIT; total+=base[base_count++].bytes;\n"));
             code.push_str(&validate_base);
-            if element == &IrType::Str {
+            if crate::ir::task::frame_array(element) {
+                let tag = if deep {
+                    layer_tag(element)?
+                } else {
+                    row_tag(element)?.to_owned()
+                };
+                code.push_str(&format!(
+                    "  sets[set_count++]=({set}){{({place}).data,({place}).len,{tag}}};\n"
+                ));
+            } else if element == &IrType::Str {
                 code.push_str(&format!("  vectors[vector_count++]=(KuTaskAdapterStringVectorV1){{({place}).data,({place}).len}};\n"));
             }
             if result {
@@ -824,6 +1025,10 @@ fn array_input_guard(
         }
     }
     code.push_str(&format!("  for (size_t i=0;i<base_count;i++) {{\n    checked=ku_task_adapter_buffer_excludes(base[i],headers,{}u,extra,extra_count,driver); if (checked!=KU_TASK_DRIVER_OK) return checked;\n    for (size_t j=0;j<i;j++) if (ku_task_adapter_buffers_overlap(base[i],base[j])) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n  }}\n",parameters.len()));
+    if row_sets != 0 {
+        code.push_str(&format!("  if(!read_leaves) return KU_TASK_DRIVER_OK;\n  checked={guard}(driver,sets,set_count,vectors,vector_count,base,base_count,headers,{}u,extra,extra_count,&total);\n  if(checked==KU_TASK_DRIVER_OK && owned_bytes)*owned_bytes=total; return checked;\n}}\n",parameters.len()));
+        return Ok(code);
+    }
     // The preliminary hosted pass knows parent/control ranges before their
     // fields can be read. Validate all leaves against those known ranges but
     // defer inter-leaf sorting until the final pass supplies the real driver
@@ -864,7 +1069,7 @@ fn emit_function(
                 ty,
                 borrowed: false,
             } if supported_type(ty)
-                || crate::ir::task::flat_array(ty)
+                || crate::ir::task::frame_array(ty)
                 || task_record_type(ty)
                 || crate::ir::task::enum_name(ty).is_some() => {}
             TaskSlotType::Callable { .. } => {}
@@ -892,7 +1097,7 @@ fn emit_function(
         || crate::ir::task::array_result(&function.result) || crate::ir::task::http_type(&function.result)
         || task_record_type(inner)
         || crate::ir::task::string_enum_value(layouts, &function.result)
-        || function.slots.iter().any(|slot| matches!(&slot.ty,TaskSlotType::Value {ty,..} if crate::ir::task::flat_array(ty) || crate::ir::task::pg_params_array(ty) || crate::ir::task::array_result(ty) || crate::ir::task::http_type(ty) || task_record_type(ty) || matches!(ty, IrType::Result(inner) if task_record_type(inner))))
+        || function.slots.iter().any(|slot| matches!(&slot.ty,TaskSlotType::Value {ty,..} if crate::ir::task::stored_array(ty) || crate::ir::task::pg_params_array(ty) || crate::ir::task::array_result(ty) || crate::ir::task::http_type(ty) || task_record_type(ty) || matches!(ty, IrType::Result(inner) if task_record_type(inner))))
         || function.slots.iter().any(|slot| matches!(&slot.ty, TaskSlotType::Value {ty,..} if crate::ir::task::string_enum_value(layouts, ty)))
         || function.states.iter().any(|state| {
             state

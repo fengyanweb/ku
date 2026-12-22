@@ -1,0 +1,267 @@
+import { IsTaskClient } from "./task_runtime.ku"
+import { Declaration, Unit, Ref, CallbackPrefix } from "./plan.ku"
+
+// A layout guard checks offsets, individual member types and the overall
+// size and alignment. Field pairs are always emitted by this driver.
+fn layout(&carrier: str, &expected: str, &fields: [str]): str {
+    body = "typedef struct { "
+    checks = "sizeof(" + carrier.clone() + ") == sizeof(" + expected.clone() + ") && _Alignof("
+    + carrier.clone() + ") == _Alignof(" + expected.clone() + ")"
+    i = 0
+    while (i < fields.len()) {
+        name = fields[i].clone()
+        kind = fields[i + 1].clone()
+        body += kind.clone() + " " + name.clone() + "; "
+        checks += " && _Generic(((" + carrier.clone() + "){0})." + name.clone() + ", " + kind + ": 1, default: 0)"
+        checks += " && offsetof(" + carrier.clone() + ", " + name.clone() + ") == offsetof(" + expected.clone() + ", " + name + ")"
+        i += 2
+    }
+    return body + "} " + expected.clone() + ";\n_Static_assert(" + checks + ", \"link-plan C carrier layout mismatch\");\n"
+}
+
+fn enumGuard(&name: str): str {
+    return "_Static_assert(sizeof(" + name.clone() + ") == sizeof(ku_bootstrap_enum_layout) && _Alignof("
+    + name.clone() + ") == _Alignof(ku_bootstrap_enum_layout) && offsetof(" + name.clone()
+    + ", tag) == offsetof(ku_bootstrap_enum_layout, tag) && offsetof(" + name.clone()
+    + ", payload) == offsetof(ku_bootstrap_enum_layout, payload) && _Generic(((" + name.clone()
+    + "){0}).tag, int32_t: 1, default: 0) && _Generic(((" + name.clone()
+    + "){0}).payload.empty, unsigned char: 1, default: 0) && sizeof(((" + name.clone()
+    + "){0}).payload) == sizeof(unsigned char), \"link-plan C unit enum has a different carrier\");\n"
+}
+
+fn callbackGuard(&item: Ref, index: int): str {
+    entry = "ku_bootstrap_callback_entry_" + str(index)
+    if (item.kind == "RecordViewVisitor") {
+        state = item.nominals[0].local.clone()
+        rows = item.nominals[1].local.clone()
+        return "typedef KuBootstrapResult_" + state.clone() + " (*" + entry.clone() + ")(" + state
+            + ", const KuArray_" + rows + "*, int64_t, bool, KuProjectionString);\n"
+            + "_Static_assert(_Generic((" + item.carrier.clone() + ")0, " + entry + ":1, default:0), \"visitor signature\");\n"
+    }
+    expected = "ku_bootstrap_callback_layout_" + str(index)
+    fields = ["entry", entry.clone(), "environment", "void *"]
+    ret = "KuBootstrapResult_int64_t"
+    args = "void*, KuLocalAppendFailure*, "
+    if (item.kind == "NullableRecordViewReader") {
+        ret = "KuBootstrapOptionalInt"
+        args = "const KuProjectionString*, const " + item.base.clone() + "*"
+        fields = ["entry", entry.clone(), "capture", "KuProjectionString"]
+    } else if (item.kind == "IntPairResultCallback") {
+        ret = "KuBootstrapResult_" + item.base.clone()
+        args = "void*, int64_t, int64_t"
+    } else {
+        fields = fields.push("failure")
+        fields = fields.push("KuLocalAppendFailure *")
+        if (item.kind == "IntArrayResultCallback") {
+            ret = "KuBootstrapResult_KuArrayInt"
+            args += "KuArrayInt, int64_t, int64_t, " + item.base.clone()
+        } else if (item.kind == "IntRecordReaderCallback") {
+            ret = item.base.clone()
+            args += "int64_t"
+        } else if (item.kind == "IntResultAppendCallback") {
+            args += "KuProjectionString, KuProjectionString, int64_t, " + item.nominals[0].local.clone()
+            + ", KuArrayInt, " + item.nominals[1].local.clone()
+        } else {
+            args += item.nominals[0].local.clone() + ", " + item.nominals[1].local.clone() + ", bool"
+        }
+    }
+    return "typedef " + ret + " (*" + entry + ")(" + args + ");\n" + layout(item.carrier, expected, fields)
+}
+
+fn signature(&decl: Declaration, i: int): str {
+    args = ""
+    last = decl.refs.len() - 1
+    for j in last {
+        if (j != 0) args += ", "
+        args += decl.refs[j].carrier.clone()
+    }
+    if (last == 0) args = "void"
+    expected = "ku_bootstrap_signature_" + str(i)
+    return "typedef " + decl.refs[last].carrier.clone() + " (*" + expected.clone() + ")(" + args
+    + ");\n_Static_assert(_Generic(&" + decl.symbol.clone() + ", " + expected
+    + ": 1, default: 0), \"link-plan C declaration " + str(i) + " has a different signature\");\n"
+}
+
+fn macros(&declarations: [Declaration], &units: [Unit], &code: str): str! {
+    locals: [str] = []
+    stable: [str] = []
+    typed = false
+    for i in declarations.len() {
+        decl = declarations[i].clone()
+        locals = locals.push(decl.symbol.clone())
+        stable = stable.push(decl.key.clone())
+        for j in decl.refs.len() {
+            if (decl.refs[j].nominals.len() > 0) typed = true
+        }
+    }
+    if (typed) {
+        tokens = {}
+        // Restrict macros to C tokens present in this particular unit.
+        // Module ordinals may change as the manifest rotates.
+        word = ""
+        for ch in code.clone().chars() {
+            if ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_0123456789".contains(ch)) {
+                word += ch
+            } else if (word != "") {
+                tokens[word] = 1
+                word = ""
+            }
+        }
+        if (word != "") tokens[word] = 1
+        for i in declarations.len() {
+            for item in declarations[i].refs.clone() {
+                for ref in item.nominals {
+                    prefixes = ["", "KuArray_", "KuBootstrapResult_", "KuBootstrapResult_KuArray_"]
+                    if (ref.local.starts_with("KuEnum_")) prefixes = ["", "KuBootstrapResult_"]
+                    for prefix in prefixes {
+                        local = prefix.clone() + ref.local.clone()
+                        if (tokens.get_or(local, 0) != 0) {
+                            locals = locals.push(local)
+                            stable = stable.push(prefix + ref.stable.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    aliases = {}
+    output = ""
+    for i in locals.len() {
+        name = locals[i].clone()
+        prior = aliases.get_or(name, 0).as_int()?
+        if (prior > 0) {
+            if (stable[prior - 1] != stable[i]) fail "conflicting C identifier " + name
+            continue
+        }
+        for j in units.len() {
+            if (name == units[j].decl.key && name != stable[i]) fail "conflicting C symbol " + name
+        }
+        ordinal = i + 1
+        aliases[name] = ordinal
+        if (name != stable[i]) output += "#define " + name + " " + stable[i].clone() + "\n"
+    }
+    return ok(output)
+}
+
+fn Wrapper(&unit: Unit, &units: [Unit], entry: bool): str! {
+    declarations = [unit.decl.clone()]
+    for dep in unit.needs.clone() { declarations = declarations.push(dep) }
+    source = macros(declarations, units, unit.code)? + "#include \"emitted.c\"\n#include <stddef.h>\n"
+    if (entry && IsTaskClient(unit)) {
+        if (units.len()!=1 || unit.needs.len()!=0 || unit.decl.checked || unit.decl.refs.len()!=1)
+            fail "invalid HTTP task entry"
+        source="#define main ku_stage_task_process\n"+source+"\n#undef main\n"
+            +"_Static_assert(_Generic(&ku_stage_task_process, int (*)(void):1, default:0), \"task process ABI\");\n"
+            +"static uint8_t ku_stage_task_entry(void) { return (uint8_t)ku_stage_task_process(); }\n"
+    }
+    // Keep tags for the uncaught entry diagnostic. No change to the
+    // contents of a value caught here or returned across a call boundary.
+    if (entry && unit.code.contains("ku_lj_uncaught_as_")) {
+        source = "#define KU_LJ_ENTRY 1\n" + source
+    }
+    guards = ""
+    signatures = ""
+    nullable = false
+    failures = false
+    enums = false
+    checkedEnums = false
+    checkedJson = false
+    index = 0
+    for i in declarations.len() {
+        signatures += signature(declarations[i], i)
+        for item in declarations[i].refs.clone() {
+            if (item.kind == "NullableInt" || item.kind == "NullableRecordViewReader") nullable = true
+            if (CallbackPrefix(item.kind) != "") {
+                guards += callbackGuard(item, index)
+                index += 1
+                if (item.kind != "NullableRecordViewReader" && item.kind != "IntPairResultCallback" && item.kind != "RecordViewVisitor") failures = true
+            }
+            if (item.carrier == "KuLJResult_kuvalue") checkedJson = true
+            if (item.kind == "UnitEnum") {
+                enums = true
+                guards += enumGuard(item.base)
+                if (item.carrier != item.base) {
+                    checkedEnums = true
+                    guards += layout(item.carrier, "ku_checked_enum_result_layout_" + str(index),
+                    ["ok", "bool", "value", item.base.clone(), "error", "KuBootstrapError"])
+                    index += 1
+                }
+            }
+            for member in item.nominals {
+                if (member.field >= 0) {
+                    enums = true
+                    guards += enumGuard(member.local)
+                    guards += "_Static_assert(_Generic(((" + item.base.clone() + "){0}).f" + str(member.field) + ", "
+                    + member.local + ": 1, default: 0), \"link-plan C struct enum field has a different carrier\");\n"
+                }
+            }
+        }
+    }
+    if (enums) {
+        source += "typedef struct { int32_t tag; union { unsigned char empty; } payload; } ku_bootstrap_enum_layout;\n"
+    }
+    if (checkedEnums || checkedJson) {
+        source += layout("KuProjectionString", "ku_checked_enum_string_layout",
+        ["ptr", "uint8_t *", "len", "size_t", "capacity", "size_t", "storage", "uint8_t"])
+        source += layout("KuBootstrapError", "ku_checked_enum_error_layout",
+        ["domain", "KuProjectionString", "code", "KuProjectionString", "message", "KuProjectionString"])
+    }
+    if (checkedJson) {
+        if (!unit.code.contains("\n#include \"linked_json.h\"\n")) fail "checked KuValue requires linked_json.h"
+        source += layout("KuLJResult_kuvalue", "ku_checked_json_result_layout",
+        ["ok", "bool", "value", "KuLJValue", "error", "KuBootstrapError"])
+    }
+    if (nullable) {
+        source += layout("KuBootstrapOptionalInt", "ku_bootstrap_optional_int_layout",
+        ["is_null", "bool", "value", "int64_t"])
+    }
+    if (failures) {
+        source += layout("KuLocalAppendFailure", "ku_bootstrap_callback_failure_layout",
+        ["append_status", "int", "out_of_memory", "bool", "overflow", "bool", "index_failed", "bool",
+        "array_error", "const char *", "index", "int64_t", "length", "size_t"])
+    }
+    source += guards + signatures
+    if (entry) source += "#include \"caller.c\"\n"
+    return ok(source)
+}
+
+fn Caller(&units: [Unit]): str {
+    entry = units[0].decl.clone()
+    if (IsTaskClient(units[0])) return "int main(void) { return (int)ku_stage_task_entry(); }\n"
+    // The service entry consumes the checked result and returns the
+    // process status after all output, request and error owners retire.
+    if (entry.symbol=="ku_stage_service_entry" &&
+        units[0].code.starts_with("#include \"ku_stage_http.h\"\n")) {
+        if (units.len()>1) return "int main(int argc,char** argv) { ku_http_port_start(argc,argv); return (int)ku_stage_service_entry(); }\n"
+        return "int main(void) { return (int)ku_stage_service_entry(); }\n"
+    }
+    begin = "int main(void) {\n"
+    // Only initialize CLI providers referenced by this program.
+    needsEnvironment = false
+    // A source function with the same name must never change the ABI.
+    for i in units.len() {
+        if (!units[i].builtin || units[i].decl.path != "std/cli.ku") continue
+        if (units[i].decl.node == 8) {
+            begin = "extern int KuBootstrapCliStart(int, char **);\n"
+            + "int main(int argc, char **argv) {\n"
+            + "    if (!KuBootstrapCliStart(argc, argv)) return 1;\n"
+        }
+        if (units[i].decl.node == 25) needsEnvironment = true
+    }
+    if (needsEnvironment) {
+        begin = "extern int KuBootstrapCliEnvStart(void);\n" + begin
+        + "    if (!KuBootstrapCliEnvStart()) return 1;\n"
+    }
+    if (!entry.checked) {
+        return begin + "    (void)" + entry.symbol.clone() + "();\n    return 0;\n}\n"
+    }
+    return "#include <stdio.h>\n#include <stdlib.h>\n"
+    + "static void ku_bootstrap_program_drop_error_part(KuProjectionString part) {\n"
+    + "    if (part.storage == KU_PROJECTION_STRING_OWNED && part.ptr) free(part.ptr);\n}\n"
+    + begin + "    KuBootstrapResultNull result = " + entry.symbol.clone() + "();\n"
+    + "    if (result.ok) return 0;\n    if (result.error.message.len)\n"
+    + "        fwrite(result.error.message.ptr, 1, result.error.message.len, stderr);\n"
+    + "    fputc('\\n', stderr);\n    ku_bootstrap_program_drop_error_part(result.error.domain);\n"
+    + "    ku_bootstrap_program_drop_error_part(result.error.code);\n"
+    + "    ku_bootstrap_program_drop_error_part(result.error.message);\n    return 1;\n}\n"
+}

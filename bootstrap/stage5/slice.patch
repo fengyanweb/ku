@@ -1,0 +1,190 @@
+--- a/bootstrap/semantics/linked_null_types_c.ku
++++ b/bootstrap/semantics/linked_null_types_c.ku
+@@ -289,6 +289,11 @@
+         RequireProjectionBuiltin(project.binding.modules[unit - 1].imports, project.supplied, receiver,
+             operation.namespace, operation.path, at.clone())?
+     }
++    return LinkedBuiltinSignature(id, at)
++}
++
++fn LinkedBuiltinSignature(id: int, at: Span): LinkedNullFunction! {
++    operation = ProjectionBuiltinLinkFor(id)
+     input_name = "str"
+     if (id == 4) { input_name = "bytes" }
+     input = RetagTypeNameBinding(LinkedBuiltin(input_name, at.clone()), "StringView")
+--- a/bootstrap/semantics/scalar_program_c.ku
++++ b/bootstrap/semantics/scalar_program_c.ku
+@@ -9,11 +9,11 @@
+ import { LowerIntExpression, ScalarIntImport } from "./scalar_int_calls.ku"
+ import { EmitScalarIntString, ScalarIntClause, ScalarIntFunction, ScalarIntInstruction, ScalarIntParameter, ScalarStringPart } from "./scalar_int_emit.ku"
+ import { LowerScalarBool, RejectScalarInt } from "./scalar_int_operands.ku"
+-import { LowerNullResultExit } from "./scalar_result_null.ku"
++import { LowerNullResultExit, ResolveLinkedCall } from "./scalar_result_null.ku"
+ import { LinkedLocalAppendIndex, LinkedNullOwner, LinkedNullFunction, LinkedNullValue, RememberLinkedCall, LinkedNullBinding, LinkedNullState, LinkedNullArrayHeader, LinkedNullExpression, LinkedNullReadableArray, LinkedReadonlyExpression } from "./link_plan_c.ku"
+-import { LinkedNullArrayElement, LinkedNullChild, LinkedNullNode, LinkedNullProject, LinkedBuiltin, LinkedStringResult } from "./linked_null_types_c.ku"
+-import { RejectLayout } from "./struct_layouts.ku"
+-import { ProjectionStringLength } from "./struct_projection_c.ku"
++import { LinkedBuiltinSignature, LinkedNullArrayElement, LinkedNullChild, LinkedNullNode, LinkedNullProject, LinkedBuiltin, LinkedStringResult } from "./linked_null_types_c.ku"
++import { RejectLayout, RejectLinkedBuiltinBorrow } from "./struct_layouts.ku"
++import { ProjectionStringLength, ProjectionPlaceRoot } from "./struct_projection_c.ku"
+
+ fn FinishLinkedLength(input: LinkedNullExpression, &call: Node, id: int, method: bool): LinkedNullExpression! {
+     value = input
+@@ -336,3 +336,52 @@
+     item.value.slot = array.slot
+     return ok(item)
+ }
++
++
++// A checked value method has an implicit first argument. Keep namespace
++// calls (including imported functions named slice) on the ordinary resolver.
++// LowerLinkedArguments will validate the receiver and both bounds, in order.
++fn ResolveLinkedChecked(&project: LinkedNullProject, &state: LinkedNullState, &call: Node, &target: Node): LinkedNullFunction! {
++    if (target.kind == "Field" && target.edge_count == 1 && target.text == "slice") {
++        input = LinkedNullChild(project, 1, target, 0)
++        receiver = LinkedNullNode(project, 1, input)
++        method = receiver.kind != "Variable" || LinkedNullBinding(state.slots, receiver.text) != 0
++        implicit = !method && receiver.text == "string" && call.edge_count == 4 &&
++            LinkedLocalAppendIndex(state, receiver.text) == 0 && FindLinkedLocalRead(state.local_readers, receiver.text) == 0 &&
++            LinkedBuiltinNameAvailable(project.supplied[0].named.names.declarations,
++                                       project.binding.modules[0].imports, state.slots, receiver.text)
++        if ((method && call.edge_count == 3) || implicit) {
++            if (implicit) { input = LinkedNullChild(project, 1, call, 1) }
++            root = ProjectionPlaceRoot(project.supplied[0].named.parsed.arena.nodes,
++                                       project.supplied[0].named.parsed.arena.edges, input)
++            slot = LinkedNullBinding(state.slots, root)
++            if (slot != 0 && state.slots[slot - 1].value.borrowed) {
++                RejectLinkedBuiltinBorrow(2, DeclarationSpan(LinkedNullNode(project, 1, input)))?
++            }
++            operation = ProjectionBuiltinLinkFor(2)
++            index = 0
++            while (index < project.supplied.len()) {
++                if (project.supplied[index].path == operation.path) {
++                    RejectLayout("linked_builtin_collision", "a source module occupies the builtin string provider path", DeclarationSpan(target))?
++                }
++                index = index + 1
++            }
++            return LinkedBuiltinSignature(2, DeclarationSpan(target))
++        }
++    }
++    return ResolveLinkedCall(project, state, call, target, true)
++}
++
++// Infer only from a string literal or an existing string binding. Lower
++// every element exactly once with the contextual array ownership checks.
++fn LinkedStringElements(&project: LinkedNullProject, &state: LinkedNullState, &literal: Node): bool {
++    first = LinkedNullNode(project, 1, LinkedNullChild(project, 1, literal, 0))
++    if (first.kind == "String") { return true }
++    if (first.kind != "Variable") { return false }
++    slot = LinkedNullBinding(state.slots, first.text)
++    return slot > 0 && LinkedStringResult(state.slots[slot - 1].value.ty)
++}
++
++fn StringElementsType(&literal: Node): TypeNameBinding {
++    return RetagTypeNameBinding(LinkedBuiltin("str", DeclarationSpan(literal)), "OwnedStringArray")
++}
+--- a/bootstrap/semantics/linked_function_c.ku
++++ b/bootstrap/semantics/linked_function_c.ku
+@@ -1,8 +1,9 @@
++import { ResolveLinkedChecked } from "./scalar_program_c.ku"
+ import { BeginLinkedReturnMatch, PlanLinkedReturnMatch } from "./scalar_project_c.ku"
+ import { LinkedMatchCase, RequireLinkedIntMatch, RequireLinkedReturnValue } from "./scalar_int_operands.ku"
+ import { FinishLinkedMatchGuard, HoldLinkedCopyOperand, LinkedBuiltinNameAvailable, LinkedChildKindIs, LinkedFieldRoot, RestoreLinkedAssignedMember } from "./link_plan_json_c.ku"
+ import { NoLinkedRetention } from "./linked_nullable_reader_c.ku"
+-import { EmitLinkedOptionalIntReturn, LinkedNullCallSymbol, ResolveLinkedCall } from "./scalar_result_null.ku"
++import { EmitLinkedOptionalIntReturn, LinkedNullCallSymbol } from "./scalar_result_null.ku"
+ import { LinkedCopyResult, LinkedPlainCopyResult, TypeNameBinding, TypeNameBindingWithKind } from "./type_names.ku"
+ import { EmitLinkedMatchArmEnd, EmitLinkedMatchEnd } from "./scalar_int_emit.ku"
+ import { Node } from "../stage2/ast.ku"
+@@ -282,7 +283,7 @@
+                 return ok(forwarded.state)
+             }
+         }
+-        target = ResolveLinkedCall(project, state, call, callee, true)?
++        target = ResolveLinkedChecked(project, state, call, callee)?
+         if (!SameLinkedType(target.result, result)) {
+             RejectLayout("linked_tail_result", "forwarded Result must match the entry's declared payload", DeclarationSpan(call))?
+         }
+--- a/bootstrap/semantics/linked_null_values_c.ku
++++ b/bootstrap/semantics/linked_null_values_c.ku
+@@ -1,4 +1,4 @@
+-import { LinkedReadMethod } from "./scalar_program_c.ku"
++import { LinkedReadMethod, ResolveLinkedChecked, LinkedStringElements, StringElementsType } from "./scalar_program_c.ku"
+ import { LinkedCharacterSource, LinkedStringReplaceApplies, LowerLinkedStringReplace, MaterializeLinkedCharacters } from "./struct_string_calls.ku"
+ import { AppendLinkedArrayElement, EmitLinkedClone, PrepareLinkedScopedCallbackArgument } from "./linked_array_fields_c.ku"
+ import { CheckLinkedScopedCallback, EmitLinkedPlainInvocation, EmitLinkedScopedCallbackCall, IsLinkedBuiltinLenCall, LinkedScopedCallbackFunction, PublishLinkedCheckedValue } from "./link_plan_json_c.ku"
+@@ -214,7 +214,7 @@
+             arguments.handoff + CheckedAppendFaultHandoff(id))
+         return ok(LinkedCheckedCall { state: next, result: callee.result, text: result, id: id })
+     }
+-    callee = ResolveLinkedCall(project, state, call, target, true)?
++    callee = ResolveLinkedChecked(project, state, call, target)?
+     if (owns_value && !LinkedNullHasResultValue(callee.result)) {
+         RejectLayout("linked_dependency_result", "expected a Result with a value payload", DeclarationSpan(unwrap))?
+     }
+@@ -324,7 +324,12 @@
+     if (node.kind == "Call" && node.edge_count > 0) { return emitLinkedCall(project, state, node, id, depth) }
+     if (node.kind == "TryUnwrap") { return emitCheckedValue(project, state, node, depth) }
+     if (node.kind == "StructLiteral") { return lowerLinkedLiteral(project, state, node, id, depth) }
+-    if (node.kind == "Array" && node.edge_count > 0) { return LowerLinkedIntArrayLiteral(project, state, node, id, "") }
++    if (node.kind == "Array" && node.edge_count > 0) {
++        if (LinkedStringElements(project, state, node)) {
++            return LowerLinkedExpectedValue(project, state, StringElementsType(node), id, depth)
++        }
++        return LowerLinkedIntArrayLiteral(project, state, node, id, "")
++    }
+     if (node.kind == "Binary" && node.text == "+" && node.edge_count == 2) {
+         left = LowerLinkedNullValue(project, state, LinkedNullChild(project, 1, node, 0), depth + 1)?
+         rhs = LinkedNullChild(project, 1, node, 1)
+--- a/bootstrap/semantics/linked_nullable_reader_c.ku
++++ b/bootstrap/semantics/linked_nullable_reader_c.ku
+@@ -231,8 +231,10 @@
+ }
+
+ fn LinkedCallArgument(&project: LinkedNullProject, &call: Node, &callee: LinkedNullFunction, index: int): int {
+-    if (callee.unit == 0 && callee.node == 4) {
+-        if (index == 1) { return LinkedNullChild(project, 1, call, 1) }
++    // Methods (bytes.get, str.slice) have one implicit argument. A free
++    // function has a callee edge in addition to all its parameters.
++    if (callee.unit == 0 && callee.parameters.len() == call.edge_count) {
++        if (index > 0) { return LinkedNullChild(project, 1, call, index) }
+         return LinkedNullChild(project, 1, LinkedNullNode(project, 1, LinkedNullChild(project, 1, call, 0)), 0)
+     }
+     return LinkedNullChild(project, 1, call, index + 1)
+--- a/bootstrap/semantics/linked_statement_c.ku
++++ b/bootstrap/semantics/linked_statement_c.ku
+@@ -163,21 +163,20 @@
+     id = LinkedNullChild(project, 1, statement, 0)
+     literal = LinkedNullNode(project, 1, id)
+     target = LinkedFailureTarget(state)
+-    if (literal.kind == "String" && literal.edge_count == 0) {
+-        message = LowerLinkedNullValue(project, state, id, 0)?
+-        message.state.code += "    " + target + " = (KuBootstrapError){"
+-            + ".domain={(uint8_t*)\"ku\",2u,0u,KU_PROJECTION_STRING_STATIC},"
+-            + ".code={(uint8_t*)\"fail\",4u,0u,KU_PROJECTION_STRING_STATIC},"
+-            + ".message=" + message.value.text + "};\n"
+-        return ok(ExitLinkedFailure(message.state, "    "))
+-    }
+-    if (literal.kind == "Variable" && literal.edge_count == 0) {
+-        error = LowerLinkedNullValue(project, state, LinkedNullChild(project, 1, statement, 0), 0)?
+-        if (error.value.ty.declaration_kind != "CaughtError") {
+-            RejectLayout("unsupported_linked_error", "expected a caught Error owner", DeclarationSpan(literal))?
+-        }
+-        error.state.code += "    " + target + " = " + error.value.text.clone() + ";\n"
++    if ((literal.kind == "String" || literal.kind == "Variable") && literal.edge_count == 0) {
++        error = LowerLinkedNullValue(project, state, id, 0)?
+         owner = error.value.clone()
++        if (LinkedStringResult(owner.ty)) {
++            error.state.code += "    " + target + " = (KuBootstrapError){"
++                + ".domain={(uint8_t*)\"ku\",2u,0u,KU_PROJECTION_STRING_STATIC},"
++                + ".code={(uint8_t*)\"fail\",4u,0u,KU_PROJECTION_STRING_STATIC},"
++                + ".message=" + owner.text.clone() + "};\n"
++        } else if (owner.ty.declaration_kind == "CaughtError") {
++            error.state.code += "    " + target + " = " + owner.text.clone() + ";\n"
++        } else {
++            RejectLayout("unsupported_linked_error", "expected a string or a caught Error owner", DeclarationSpan(literal))?
++        }
++        if (literal.kind == "String") { return ok(ExitLinkedFailure(error.state, "    ")) }
+         moved = MoveLinkedNullSlot(error.state, owner)?
+         return ok(ExitLinkedFailure(moved, "    "))
+     }

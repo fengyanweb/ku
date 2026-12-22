@@ -2847,10 +2847,31 @@ async fn main(): null! { return ok(null) }
     assert_eq!(dead_null, 1, "println has one unused null result");
 }
 
+// Previously in the rejection list below. The literal creates a fresh owner
+// so the loop can take each row without an implicit deep clone. The original
+// input also runs under the allocation ledger in native_task_if_source_test.
+#[test]
+fn native_task_source_owned_row_literal_moves_without_cloning() {
+    use ku::ir::task::TaskOp;
+    for source in [
+        "async fn main(): null! { for item in [[1], [2]] {} return ok(null) }",
+        "async fn main(): null! { for item in [[[1]], [[2]]] {} return ok(null) }",
+    ] {
+        let lowered = task_lower::lower_program(&checked(source)).unwrap();
+        let mut operations = lowered.tasks.functions[lowered.entry.0]
+            .states
+            .iter()
+            .flat_map(|state| &state.operations);
+        assert!(operations
+            .clone()
+            .any(|op| matches!(op, TaskOp::ArrayTake { .. })));
+        assert!(!operations.any(|op| matches!(op, TaskOp::ArrayClone { .. })));
+    }
+}
+
 #[test]
 fn native_task_source_subset_rejects_unimplemented_constructs() {
     let sources = [
-        "async fn main(): null! { for item in [[1], [2]] {} return ok(null) }",
         "async fn main(): null! { try { println(1) } finally { for item in 0 { println(item) } } return ok(null) }",
         "fn Sync(): int { return 1 } async fn main(): null! { return ok(null) }",
         "async fn Child(): int! { return ok(1) } async fn main(): null! { chosen = Child chosen = Child return ok(null) }",

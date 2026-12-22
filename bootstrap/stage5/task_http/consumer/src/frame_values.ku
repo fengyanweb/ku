@@ -1,0 +1,128 @@
+import { Op, TextLiteral } from "./numeric.ku"
+import { CopyType } from "./products_types.ku"
+import { ClientFact, ClientMember } from "./http_async_types.ku"
+import { FrameBuild, FrameRef, FrameValue, FrameText, FrameMove, FrameMap, FrameGet, FrameName,
+    FrameBare, FrameSuffix, FrameSet, FrameClear, FrameSlot, FrameAlloc, FrameError } from "./frame_slots.ku"
+
+fn ownedText(seed:FrameBuild,i:int,call:str):FrameBuild! {
+    s=seed
+    if (s.lazy>0) fail "frame allocation in deferred expression"
+    index=s.types.len()
+    s=FrameAlloc(s,"str")?
+    out=FrameSlot(s,index)?
+    s.code+="  { uint32_t a="+call+",&"+out.expr.clone()+");\n"
+    s.code+="  if (a==KU_TASK_DRIVER_LIMIT || a==KU_TASK_HOST_ALLOCATION_FAILED) {\n"
+    s.code+=FrameError("ku_error_make(KU_FRAME_LITERAL(\"task\"),a==KU_TASK_DRIVER_LIMIT ? KU_FRAME_LITERAL(\"memory_limit\") : KU_FRAME_LITERAL(\"out_of_memory\"),a==KU_TASK_DRIVER_LIMIT ? KU_FRAME_LITERAL(\"native Task allocation budget exceeded\") : KU_FRAME_LITERAL(\"native Task allocation failed\"))",true)
+    s.code+="  }\n  if (a!=KU_TASK_DRIVER_OK) goto ku_frame_invalid;\n  }\n"+FrameSet(index)
+    return FrameMap(s,i,out)
+}
+
+fn comparison(&left:FrameRef,&right:FrameRef):str! {
+    if (left.ty=="null" && right.ty=="null") return ok("1")
+    if (left.ty=="null") return ok(right.absent.clone())
+    if (right.ty=="null") return ok(left.absent.clone())
+    if (left.ty!=right.ty) fail "frame comparison type"
+    cmp="("+left.expr.clone()+"=="+right.expr.clone()+")"
+    if (left.ty=="str") cmp="ku_string_equal("+left.expr.clone()+","+right.expr.clone()+")"
+    if (left.absent=="0" && right.absent=="0") return ok(cmp)
+    // Avoid touching a nullable payload before every containing tag was checked.
+    return ok("(("+left.absent.clone()+"=="+right.absent.clone()+") && ("+left.absent.clone()+" || "+cmp+"))")
+}
+
+fn FrameOperation(seed:FrameBuild,&ops:[Op],&f:ClientFact):FrameBuild! {
+    s=seed
+    op=f.action.clone()
+    i=f.node
+    if (op=="clone") {
+        if (f.scope!=f.task && ops[f.scope].kind=="FunctionExpr") fail "frame allocating closure"
+        target=FrameGet(s,f.source)?
+        if (target.absent!="0") fail "frame nullable clone"
+        return ownedText(s,i,"ku_task_host_clone_string(frame_host,"+target.expr)
+    }
+    if (op=="call.sync" || op=="not") {
+        value=FrameGet(s,f.source)?
+        expr="("+value.expr+")"
+        if (op=="not") expr="(!"+expr.clone()+")"
+        return FrameMap(s,i,FrameValue(i,"bool",expr))
+    }
+    a=FrameGet(s,ops[i].args[0])?
+    if (op=="short.circuit") {
+        if (s.lazy==0 || (ops[i].text!="&&" && ops[i].text!="||")) fail "frame guard nesting"
+        s.lazy-=1
+        b=FrameGet(s,ops[i].body[0])?
+        return FrameMap(s,i,FrameValue(i,"bool","("+a.expr+ops[i].text.clone()+b.expr+")"))
+    }
+    b=FrameGet(s,ops[i].args[1])?
+    if (op=="concat") {
+        if (ops[f.scope].kind=="FunctionExpr" || a.absent!="0" || b.absent!="0") fail "frame deferred string"
+        return ownedText(s,i,"ku_task_host_concat_string(frame_host,"+a.expr+","+b.expr)
+    }
+    if (op!="compare") fail "frame missing operation"
+    text=comparison(a,b)?
+    if (ops[i].text=="!=") text="(!"+text.clone()+")"
+    return FrameMap(s,i,FrameValue(i,"bool",text))
+}
+
+fn FrameRecord(seed:FrameBuild,&ops:[Op],i:int):FrameBuild! {
+    s=seed
+    if (s.lazy>0) fail "frame deferred record"
+    index=s.types.len()
+    s=FrameAlloc(s,ops[i].text.clone())?
+    out=FrameSlot(s,index)?
+    for member in ops[i].args.clone() {
+        key=FrameName(ops[member].text)?
+        expected=ClientMember(ops,ops[i].text,key)?
+        ref=FrameGet(s,ops[member].args[0])?
+        dst=out.expr.clone()+"."+key
+        if (expected.contains("|")) {
+            base=FrameBare(expected)?
+            cast="(__ku_nullable_type_"+FrameSuffix(ops,base)?+")"
+            if (ref.ty=="null") s.code+="  "+dst+"="+cast+"{.is_null=true};\n"
+            else s.code+="  "+dst+"="+cast+"{false,"+FrameMove(ops,ref)?+"};\n"
+        } else s.code+="  "+dst+"="+FrameMove(ops,ref)?+";\n"
+        if (!CopyType(ref.ty)) s.code+=FrameClear(ref)?
+    }
+    // No allocating call occurs during assembly. Child expressions already
+    // completed and still have their ownership bits until the moves above.
+    s.code+=FrameSet(index)
+    return FrameMap(s,i,out)
+}
+
+fn FrameObject(seed:FrameBuild,&ops:[Op],&f:ClientFact):FrameBuild! {
+    s=seed
+    i=f.node
+    if (s.lazy>0 || ops[i].args.len()>64) fail "frame dynamic object limit"
+    index=s.types.len()
+    s=FrameAlloc(s,f.type_name.clone())?
+    dst=FrameSlot(s,index)?
+    keys=""
+    fields=""
+    retired=""
+    for member in ops[i].args.clone() {
+        if (keys!="") {
+            keys+=","
+            fields+=","
+        }
+        s.literals+=TextLiteral(member,ops[member].text)?
+        keys+=FrameText(member)
+        value=FrameGet(s,ops[member].args[0])?
+        if (value.absent!="0") fail "frame nullable configuration"
+        if (value.ty=="int") fields+="ku_v_int("+value.expr.clone()+")"
+        else if (value.ty=="str") {
+            fields+="ku_v_str("+value.expr.clone()+")"
+            if (value.slot>=0) retired+="  "+value.expr.clone()+"=(KuString){0};\n"
+        } else if (value.ty=="#headers") {
+            fields+=value.expr.clone()
+            retired+="  "+value.expr.clone()+"=ku_v_null();\n"
+        } else fail "frame unsupported config field"
+        if (!CopyType(value.ty)) retired+=FrameClear(value)?
+    }
+    args="NULL,NULL"
+    if (keys!="") args="(KuString[]){"+keys+"},(KuValue[]){"+fields+"}"
+    s.code+="  { KuResult_kuvalue built=ku_task_host_json_build_object(frame_host,"+args+","+str(ops[i].args.len())+"u);\n"
+    // Runtime reconciliation observes the frame owners before the call.
+    // Every object-building outcome consumes the passed KuValue headers.
+    s.code+=retired+"  if (!built.ok) {\n"+FrameError("ku_error_move(&built.error)",true)+"  }\n"
+    s.code+="  "+dst.expr.clone()+"=ku_value_move(&built.value);\n  }\n"+FrameSet(index)
+    return FrameMap(s,i,dst)
+}

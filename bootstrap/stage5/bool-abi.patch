@@ -1,0 +1,150 @@
+--- a/bootstrap/semantics/linked_null_types_c.ku
++++ b/bootstrap/semantics/linked_null_types_c.ku
+@@ -116,9 +116,9 @@
+         return readIntCallback(project, unit, node, view)
+     }
+-    if (!view && node.kind == "TypeArray") return ReadLinkedOwnedArray(project, unit, id, false)
++    if (!view && node.kind == "TypeArray") return ReadLinkedOwnedArray(project, unit, id)
+     if (node.kind == "TypeArray" && node.edge_count == 1) {
+         ty = LinkedNullType(project, unit, LinkedNullChild(project, unit, node, 0))?
+         if (ty.declaration_kind == "Struct") return ok(RetagTypeNameBinding(ty, "StructArray"))
+-        if (ty.declaration_kind == "Builtin" && (ty.name == "str" || ty.name == "int")) return ok(RetagTypeNameBinding(ty, "BuiltinArray"))
++        if (LinkedCopyResult(ty) || LinkedStringResult(ty)) return ok(RetagTypeNameBinding(ty, "BuiltinArray"))
+     } else if (!view || node.kind == "TypeName") {
+         ty = LinkedNullType(project, unit, id)?
+@@ -223,5 +223,5 @@
+     }
+     if (binding.declaration_kind == "BuiltinArray") {
+-        if (binding.name == "int") return ok(IntArrayLinkPlanType(true))
++        if (binding.name != "str") return ok(IntArrayLinkPlanType(binding.name.clone()))
+         return ok(StrArrayViewLinkPlanType())
+     }
+@@ -234,5 +234,5 @@
+ }
+
+-fn ReadLinkedOwnedArray(&project: LinkedNullProject, unit: int, id: int, local: bool): TypeNameBinding! {
++fn ReadLinkedOwnedArray(&project: LinkedNullProject, unit: int, id: int): TypeNameBinding! {
+     array = LinkedNullNode(project, unit, id)
+     if (array.kind != "TypeArray" || array.edge_count != 1) {
+@@ -242,5 +242,5 @@
+     // OwnedIntArray is the int64_t storage class. The element name remains
+     // semantic and is checked on all reads, writes, moves and loans.
+-    if (LinkedCopyResult(element) && (local || element.name == "int")) {
++    if (LinkedCopyResult(element)) {
+         return ok(RetagTypeNameBinding(element, "OwnedIntArray"))
+     }
+@@ -257,5 +257,5 @@
+     node = LinkedNullNode(project, unit, id)
+     if (!checked) {
+-        if (node.kind == "TypeArray") return ReadLinkedOwnedArray(project, unit, id, false)
++        if (node.kind == "TypeArray") return ReadLinkedOwnedArray(project, unit, id)
+         if (node.kind == "TypeFunction") {
+             reader = LinkedNullParameterType(project, unit, id, false)?
+--- a/bootstrap/semantics/link_plan_c.ku
++++ b/bootstrap/semantics/link_plan_c.ku
+@@ -228,8 +228,8 @@
+ }
+
+-fn IntArrayLinkPlanType(view: bool): LinkPlanType {
+-    carrier = "KuArrayInt"
+-    if (view) { carrier = "const KuArrayInt*" }
+-    return LinkPlanType { kind: "BuiltinArray", name: "int", unit: 0, node: 0, c_type: carrier, view: view, nominals: [] }
++// int and bool share physical storage, but keep distinct link identities.
++fn IntArrayLinkPlanType(name: str): LinkPlanType {
++    return LinkPlanType { kind: "BuiltinArray", name: name, unit: 0, node: 0,
++        c_type: "const KuArrayInt*", view: true, nominals: [] }
+ }
+
+--- a/bootstrap/semantics/linked_char_iter_c.ku
++++ b/bootstrap/semantics/linked_char_iter_c.ku
+@@ -12,5 +12,5 @@
+ import { AddLinkedNullSlot, RestoreLinkedConcatPrefix, RegisterLinkedNullType } from "./linked_parameters_c.ku"
+ import { DropLinkedNullScope, LinkedIncreasingGuard, LinkedLiveIntBinding } from "./linked_member_ownership.ku"
+-import { LowerLinkedNullValue } from "./linked_null_values_c.ku"
++import { LowerLinkedNullValue, LowerLinkedExpectedValue } from "./linked_null_values_c.ku"
+ import { LowerLinkedNullRead } from "./linked_null_read_c.ku"
+ import { ContainsIndex, ProjectionCloneSource } from "./struct_projection_c.ku"
+@@ -134,5 +134,5 @@
+         }
+     }
+-    return LowerLinkedNullValue(project, state, id, 0)
++    return LowerLinkedExpectedValue(project, state, result, id, 0)
+ }
+
+@@ -242,5 +242,5 @@
+ fn LowerLinkedCharacterLocal(&project: LinkedNullProject, state: LinkedNullState, &statement: Node,
+                              id: int, source: int): LinkedNullState! {
+-    ty = ReadLinkedOwnedArray(project, 1, LinkedNullChild(project, 1, statement, 0), false)?
++    ty = ReadLinkedOwnedArray(project, 1, LinkedNullChild(project, 1, statement, 0))?
+     if (ty.declaration_kind != "OwnedStringArray") {
+         RejectLayout("linked_local_type", "string.chars initializes only a str array", ty.span.clone())?
+--- a/bootstrap/semantics/linked_owner_assignment_c.ku
++++ b/bootstrap/semantics/linked_owner_assignment_c.ku
+@@ -339,5 +339,5 @@
+
+ fn LowerLinkedTypedArrayLocal(&project: LinkedNullProject, state: LinkedNullState, &statement: Node, id: int): LinkedNullState! {
+-    ty = ReadLinkedOwnedArray(project, 1, LinkedNullChild(project, 1, statement, 0), true)?
++    ty = ReadLinkedOwnedArray(project, 1, LinkedNullChild(project, 1, statement, 0))?
+     value_id = LinkedNullChild(project, 1, statement, 1)
+     value = LinkedNullNode(project, 1, value_id)
+--- a/bootstrap/semantics/linked_null_values_c.ku
++++ b/bootstrap/semantics/linked_null_values_c.ku
+@@ -29,5 +29,5 @@
+     // A call or concatenation as the first element need not advertise its
+     // type syntactically. Build an owned array even for a temporary View.
+-    if (parameter.name == "str" && LinkedScalarArrayLayout(parameter)) {
++    if (LinkedScalarArrayLayout(parameter)) {
+         return LowerLinkedExpectedValue(project, state, parameter, id, depth)
+     }
+--- a/bootstrap/semantics/struct_string_calls.ku
++++ b/bootstrap/semantics/struct_string_calls.ku
+@@ -11,5 +11,5 @@
+ import { ScalarStringLiteral } from "./scalar_int_operands.ku"
+ import { ExplicitType, RejectLayout, StructLayout } from "./struct_layouts.ku"
+-import { BoundLinkPlanType, LinkedNullArrayHeader, LinkedNullBinding, LinkedNullExpression, LinkedNullOwnedArray, LinkedIntArrayLayout, LinkedNullState, LinkedNullValue, LinkPlanType, NullLinkPlanResult } from "./link_plan_c.ku"
++import { BoundLinkPlanType, LinkedNullArrayHeader, LinkedNullBinding, LinkedNullExpression, LinkedNullOwnedArray, LinkedIntArrayLayout, LinkedScalarArrayOwner, LinkedNullState, LinkedNullValue, LinkPlanType, NullLinkPlanResult } from "./link_plan_c.ku"
+ import { LinkedMemberUnavailable, RequireLinkedMove } from "./linked_member_ownership.ku"
+ import { AddLinkedNullSlot, RequireLinkedArrayValidation } from "./linked_parameters_c.ku"
+@@ -316,13 +316,12 @@
+         return ok(false)
+     }
+-    owns_string = false
+-    count = callee.parameters.len()
+-    index = 0
+-    while (index < count) {
+-        if (LinkedStringResult(callee.parameters[index])) owns_string = true
++    // A top-level predicate evaluates all its arguments. Lower owners
++    // with the usual argument, handoff and scope cleanup path.
++    owning = false
++    for index in callee.parameters.len() {
++        if (LinkedStringResult(callee.parameters[index]) || LinkedScalarArrayOwner(callee.parameters[index])) owning = true
+         else if (!LinkedNullView(callee.parameters[index]) && !LinkedCopyResult(callee.parameters[index])) return ok(false)
+-        index = index + 1
+-    }
+-    return ok(owns_string)
++    }
++    return ok(owning)
+ }
+
+--- a/bootstrap/tools/link_c.py
++++ b/bootstrap/tools/link_c.py
+@@ -160,5 +160,5 @@
+             identity = ("nullable_int",)
+         elif kind_name == "BuiltinArray":
+-            view_carrier = {"str": "KuGuardStringArray", "int": "KuArrayInt"}.get(name)
++            view_carrier = {"str": "KuGuardStringArray", "int": "KuArrayInt", "bool": "KuArrayInt"}.get(name)
+             view = (passing == "view" and view_carrier is not None and
+                     c_type[len("const "):-1].rstrip() == view_carrier)
+@@ -166,10 +166,10 @@
+             owned = name == "str" and passing == "value" and c_type == string_array
+             int_array = "KuBootstrapResult_KuArrayInt" if checked_result else "KuArrayInt"
+-            owned_int = name == "int" and passing == "value" and c_type == int_array
++            owned_int = name in ("int", "bool") and passing == "value" and c_type == int_array
+             if (ref["source_path"] is not None or type(ref["node"]) is not int or ref["node"] != 0
+                     or not (view or owned or owned_int)):
+                 raise LinkError(f"{where} builtin array requires the checked View [str] carrier, "
+                                 "the checked owned [str]! result carrier, or a matching View, owned, "
+-                                "or checked owned [int] carrier")
++                                "or checked owned [int] or [bool] carrier")
+             identity = ("builtin_array", name)
+         elif kind_name in ("Struct", "StructArray"):

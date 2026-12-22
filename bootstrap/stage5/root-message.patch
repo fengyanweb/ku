@@ -1,0 +1,13 @@
+--- a/bootstrap/semantics/scalar_string_replace.ku
++++ b/bootstrap/semantics/scalar_string_replace.ku
+@@ -389,5 +389,9 @@
+         kind = "str"
+         if (target.text == "as_int") { kind = "int" }
+-        expression = "ku_lj_value_as_" + kind.clone() + "(" + input.value.text.clone() + ")"
++        convert = "ku_lj_value_as_"
++        // A handled error remains part of the program. Only the entry
++        // wrapper opts into presentation of the actual JSON type.
++        if (!tail && next.catch_slot == 0) { convert = "ku_lj_uncaught_as_" }
++        expression = convert + kind.clone() + "(" + input.value.text.clone() + ")"
+         payload = LinkedBuiltin(kind.clone(), DeclarationSpan(target))
+         prefix = next.code

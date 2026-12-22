@@ -1,0 +1,179 @@
+// A closed, directly awaited call tree can have at most one timer.
+// Its result must propagate all the way to the root. No detached jobs,
+// borrowed captures, caught deadlines or unobserved result envelopes.
+import { Op } from "./numeric.ku"
+import { ClockSource } from "./products_json.ku"
+import { Lowering, Find, Fresh, Put } from "./products_values.ku"
+
+fn HasTimer(&s:Lowering):bool {
+    for j in s.pool.len() {
+        if (s.pool[j].form=="@timer") return true
+    }
+    return false
+}
+
+fn SleepStatement(seed:Lowering,&ops:[Op],i:int,&expr:fn(Lowering,&[Op],int,bool,str):Lowering!):Lowering! {
+    if (!seed.task || !seed.scope.result.ends_with("!") || !ClockSource(ops) || Find(seed,"time")>=0) {
+        fail "expected a checked asynchronous time.sleep"
+    }
+    for frame in seed.stack.clone() {
+        if (ops[frame].kind!="AsyncFunction") fail "sleep requires a closed async call tree"
+    }
+    unwrap=ops[ops[i].args[0]].clone()
+    if (unwrap.kind!="TryUnwrap" || unwrap.args.len()!=1) fail "expected a propagated timer"
+    callOp=ops[unwrap.args[0]].clone()
+    if (callOp.kind!="Call" || callOp.args.len()!=2) fail "expected a timer argument"
+    callee=ops[callOp.args[0]].clone()
+    if (callee.kind!="Field" || callee.args.len()!=1 || callee.text!="sleep") fail "expected time.sleep"
+    receiver=ops[callee.args[0]].clone()
+    if (receiver.kind!="Variable" || receiver.text!="time") fail "expected standard time module"
+    s=expr(seed,ops,callOp.args[1],false,"int")?
+    delay=s.pool[s.last].clone()
+    if (delay.ty!="int" || delay.expr=="") fail "expected integer milliseconds"
+    if (s.resumes>=8192) fail "invalid closed Task transition"
+    s.resumes+=1
+    label=str(s.resumes)
+    // A timer is a suspension, not a child task. Keep depth unchanged.
+    marker=Fresh("null")
+    marker.form="@timer"
+    marker.ids=[s.last]
+    marker.literal=label.clone()
+    s=Put(s,marker,i)?
+    s.code+="    return ku_timer_arm(timer,"+label.clone()+","+delay.expr+");\n    case "+label+":;\n"
+    return ok(s)
+}
+
+fn TimedProgram(&s:Lowering,&ops:[Op]):str! {
+    // Declared nodes are a postorder tree. For now error propagation
+    // must be immediate so an error cannot bypass a result consumer.
+    for i in ops.len() {
+        if (ops[i].kind=="Await" && (i+1>=ops.len() || ops[i+1].kind!="TryUnwrap" ||
+            ops[i+1].args.len()!=1 || ops[i+1].args[0]!=i)) fail "timer needs direct error propagation"
+    }
+    return ok(timerHeaders()+"#define KU_CLOSED_SLOTS "+str(s.pool.len())+"\n#include \"closed_tasks.h\"\n"
+    +timerSupport()+timerPoll()+s.code.clone()+timerCaller(str(s.resumes+1)))
+}
+
+fn timerHeaders():str {
+    return "#if defined(_WIN32)\n"
+    +"#ifndef _WIN32_WINNT\n"
+    +"#define _WIN32_WINNT 0x0600\n"
+    +"#endif\n"
+    +"#include <windows.h>\n"
+    +"#else\n"
+    +"#ifndef _POSIX_C_SOURCE\n"
+    +"#define _POSIX_C_SOURCE 200809L\n"
+    +"#endif\n"
+    +"#include <time.h>\n"
+    +"#include <errno.h>\n"
+    +"#endif\n"
+    +"#define KU_NUM_TEXT 1\n"
+    +"#include \"numeric.h\"\n"
+}
+
+fn timerSupport():str {
+    return "typedef struct {\n"
+    +"    KuClosedFrame frame;\n"
+    +"    uint64_t deadline;\n"
+    +"    bool armed;\n"
+    +"    const char *domain,*code,*message;\n"
+    +"} KuTimer;\n"
+    +"\n"
+    +"static uint64_t ku_timer_now(void) {\n"
+    +"#if defined(_WIN32)\n"
+    +"    return (uint64_t)GetTickCount64();\n"
+    +"#else\n"
+    +"    struct timespec ts;\n"
+    +"    if(clock_gettime(CLOCK_MONOTONIC,&ts)!=0 || ts.tv_sec<0 || ts.tv_nsec<0 || ts.tv_nsec>=1000000000 ||\n"
+    +"       (uint64_t)ts.tv_sec>=UINT64_MAX/1000) return UINT64_MAX;\n"
+    +"    return (uint64_t)ts.tv_sec*1000+(uint64_t)ts.tv_nsec/1000000;\n"
+    +"#endif\n"
+    +"}\n"
+    +timerErrors()+timerArm()+timerWait()
+}
+
+fn timerErrors():str {
+    return "static KuClosedStatus ku_timer_stop(KuTimer *timer, KuClosedStatus status) {\n"
+    +"    timer->deadline=0;\n"
+    +"    timer->armed=false;\n"
+    +"    return ku_closed_release(&timer->frame,status);\n"
+    +"}\n"
+    +"static KuClosedStatus ku_timer_error(KuTimer *timer,const char *code,const char *message) {\n"
+    +"    timer->domain=\"time\";\n"
+    +"    timer->code=code;\n"
+    +"    timer->message=message;\n"
+    +"    return ku_timer_stop(timer,KU_CLOSED_RETIRED);\n"
+    +"}\n"
+}
+
+fn timerArm():str {
+    return "static KuClosedStatus ku_timer_arm(KuTimer *timer,unsigned next,KuNum value) {\n"
+    +"    if(timer->armed || value.tag!=KU_N_INT) return ku_timer_stop(timer,KU_CLOSED_EXHAUSTED);\n"
+    +"    if(value.as.i<0) return ku_timer_error(timer,\"invalid_duration\",\"duration must be >= 0\");\n"
+    +"    uint64_t now=ku_timer_now();\n"
+    +"    if(now==UINT64_MAX) return ku_timer_error(timer,\"sleep_error\",\"operating system clock failed\");\n"
+    +"    if((uint64_t)value.as.i>=UINT64_MAX-now)\n"
+    +"        return ku_timer_error(timer,\"invalid_duration\",\"time.sleep duration is too large for this platform\");\n"
+    +"    timer->armed=true;\n"
+    +"    timer->deadline=now+(uint64_t)value.as.i;\n"
+    +"    timer->frame.pc=next;\n"
+    +"    return KU_CLOSED_PENDING;\n"
+    +"}\n"
+}
+
+fn timerWait():str {
+    return "/* The standalone CLI waits. Poll itself never sleeps or consumes fuel\n"
+    +" * while waiting for the monotonic deadline. */\n"
+    +"static void ku_timer_wait(KuTimer *timer) {\n"
+    +"    if(!timer->armed) return;\n"
+    +"    uint64_t now=ku_timer_now();\n"
+    +"    if(now==UINT64_MAX) {\n"
+    +"        (void)ku_timer_error(timer,\"sleep_error\",\"operating system clock failed\");\n"
+    +"        return;\n"
+    +"    }\n"
+    +"    if(now>=timer->deadline) return;\n"
+    +"    uint64_t ms=timer->deadline-now;\n"
+    +"    if(ms>10) ms=10;\n"
+    +"#if defined(_WIN32)\n"
+    +"    Sleep((DWORD)ms);\n"
+    +"#else\n"
+    +"    struct timespec req={0,(long)ms*1000000L};\n"
+    +"    if(nanosleep(&req,NULL)!=0 && errno!=EINTR)\n"
+    +"        (void)ku_timer_error(timer,\"sleep_error\",\"operating system sleep failed\");\n"
+    +"#endif\n"
+    +"}\n"
+}
+
+fn timerPoll():str {
+    return "static KuClosedStatus ku_timer_poll(KuTimer *timer, bool cancelled, bool expired) {\n"
+    +"    KuClosedFrame *f=&timer->frame;\n"
+    +"    if(f->status!=KU_CLOSED_PENDING) return f->status;\n"
+    +"    if(cancelled) return ku_timer_stop(timer,KU_CLOSED_CANCELLED);\n"
+    +"    if(expired) return ku_timer_stop(timer,KU_CLOSED_EXPIRED);\n"
+    +"    if(timer->armed) {\n"
+    +"        uint64_t now=ku_timer_now();\n"
+    +"        if(now==UINT64_MAX) return ku_timer_error(timer,\"sleep_error\",\"operating system clock failed\");\n"
+    +"        if(now<timer->deadline) return KU_CLOSED_PENDING;\n"
+    +"        timer->armed=false;\n"
+    +"        timer->deadline=0;\n"
+    +"    }\n"
+    +"    if(!f->fuel) return ku_timer_stop(timer,KU_CLOSED_EXHAUSTED);\n"
+    +"    --f->fuel;\n"
+    +"    switch(f->pc) {\n"
+    +"    case 0:;\n"
+}
+
+fn timerCaller(fuel:str):str {
+    return "    if(f->depth) return ku_timer_stop(timer,KU_CLOSED_EXHAUSTED);\n"
+    +"    return f->status=KU_CLOSED_READY;\n"
+    +"    default: return ku_timer_stop(timer,KU_CLOSED_EXHAUSTED);\n"
+    +"    }\n"
+    +"}\n"
+    +"static uint8_t ku_product_module(void) {\n"
+    +"    KuTimer timer={.frame={.fuel="+fuel+"}};\n"
+    +"    while(ku_timer_poll(&timer,false,false)==KU_CLOSED_PENDING) ku_timer_wait(&timer);\n"
+    +"    if(timer.message) ku_n_fail(timer.message);\n"
+    +"    if(!ku_closed_take(&timer.frame)) ku_n_fail(\"task stopped before completion\");\n"
+    +"    return 0;\n"
+    +"}\n"
+}

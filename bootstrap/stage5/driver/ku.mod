@@ -1,0 +1,5 @@
+name = "ku_stage5"
+version = "0.1.0"
+root = "src"
+main = "main.ku"
+interop.version = "1"

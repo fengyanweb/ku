@@ -1,0 +1,46 @@
+import { cli, http } from "std"
+import { Transform, Millis } from "@subtitles/api"
+
+fn health() {
+    return http.text("ok")
+}
+
+fn handlePayload(payload: str, job: str, option: str): HttpResponse {
+    output = ""
+    try {
+        output = Transform(payload, job, option, "")?
+    } catch (problem) {
+        return http.text(400, problem.message.clone())
+    }
+    return http.text(output)
+}
+
+fn convert(req: HttpRequest): HttpResponse {
+    return handlePayload(req.body.clone(), "convert", req.query.get_or("to", ""))
+}
+
+fn shift(req: HttpRequest): HttpResponse {
+    return handlePayload(req.body.clone(), "shift", req.query.get_or("time", ""))
+}
+
+fn main(): null! {
+    args = cli.args()?
+    port = 8765
+    if (args.len() == 2 && args[0] == "--port") {
+        port = Millis(args[1].clone())?
+    } else if (args.len() != 0) {
+        fail "usage: subtool-http [--port 8765]"
+    }
+    if (port < 1 || port > 65535) fail "port must be 1..65535"
+    app = http.server({max_connections: 12, max_active_requests: 2,
+        max_pending_requests: 4, max_buffer_bytes: 8388608,
+        max_header_bytes: 4096, max_body_bytes: 262144,
+        handler_timeout_ms: 10000, idle_timeout_ms: 5000,
+        read_header_timeout_ms: 3000, read_body_timeout_ms: 3000,
+        write_timeout_ms: 3000})
+    app.get("/health", health)
+    app.post("/convert", convert)
+    app.post("/shift", shift)
+    app.listen("127.0.0.1:" + str(port))?
+    return ok(null)
+}

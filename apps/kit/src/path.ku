@@ -1,0 +1,156 @@
+import { fs } from "std"
+
+struct PathParts {
+    prefix: str
+    parts: [str]
+}
+
+// Internally use '/' as the separator. On POSIX a backslash is a filename
+// character. Windows requires a complete drive root, UNC share or relative path.
+fn splitPath(raw: str, windows: bool): PathParts! {
+    path = raw
+    if (path.byte_len() > 32768) fail "path exceeds 32768 UTF-8 bytes"
+    decoded = json.parse("\"\\u0000\"")?
+    nul = decoded.as_str()?
+    if (path.contains(nul)) fail "NUL in path"
+    if (windows) path = path.replace("\\", "/")
+    chars = path.chars()
+    prefix = ""
+    unc = false
+    cursor = 0
+    if (windows && chars.len() >= 2 && chars[1] == ":") {
+        if (chars.len() < 3 || chars[2] != "/" || !"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".contains(chars[0])) {
+            fail "expected an absolute drive path"
+        }
+        prefix = chars[0] + ":/"
+        cursor = 3
+    } else if (path.starts_with("/")) {
+        if (windows) {
+            if (!path.starts_with("//")) fail "expected a drive or UNC share"
+            unc = true
+            cursor = 2
+        } else {
+            // Exactly two initial slashes may have implementation-defined meaning.
+            prefix = "/"
+            if (path.starts_with("//") && !path.starts_with("///")) prefix = "//"
+        }
+    }
+
+    parts: [str] = []
+    part = ""
+    while (cursor <= chars.len()) {
+        if (cursor < chars.len() && chars[cursor] != "/") {
+            part += chars[cursor].clone()
+        } else {
+            if (windows && part.contains(":")) fail "unexpected colon in Windows path"
+            if (unc) {
+                if (part == "" || part == "." || part == ".." || part == "?") fail "invalid UNC share or device path"
+                if (prefix == "") {
+                    prefix = "//" + part
+                } else {
+                    prefix += "/" + part
+                    unc = false
+                }
+            } else if (part != "" && part != ".") {
+                parts = parts.push(part)
+            }
+            part = ""
+        }
+        cursor += 1
+    }
+    if (unc) fail "missing UNC share"
+    return ok(PathParts { prefix: prefix, parts: parts })
+}
+
+// Lexical only. Cancel '..' from right to left so the component stack never
+// needs a copied prefix. Leading '..' survives only on relative paths.
+fn NormalizePath(path: str, windows: bool): str! {
+    parsed = splitPath(path, windows)?
+    result = parsed.prefix
+    parts = parsed.parts
+    kept: [str] = []
+    skip = 0
+    cursor = parts.len()
+    while (cursor > 0) {
+        cursor -= 1
+        if (parts[cursor] == "..") {
+            skip += 1
+        } else if (skip > 0) {
+            skip -= 1
+        } else {
+            part = parts[cursor].clone()
+            kept = kept.push(part)
+        }
+    }
+    if (result == "") {
+        for i in skip {
+            if (i > 0) result += "/"
+            result += ".."
+        }
+    }
+    cursor = kept.len()
+    while (cursor > 0) {
+        cursor -= 1
+        if (result != "" && !result.ends_with("/")) result += "/"
+        result += kept[cursor].clone()
+    }
+    if (result == "") return ok(".")
+    if (windows) return ok(result.replace("/", "\\"))
+    return ok(result)
+}
+
+struct Directory {
+    path: str
+    depth: int
+}
+
+// Validate the original components before lexical cancellation. A link must
+// not disappear through a trailing slash, '/.' or a later '..'.
+fn walkRoot(root: str): str! {
+    if (root == "") fail "expected a directory path"
+    cwd = fs.cwd()?
+    windows = !cwd.starts_with("/")
+    parsed = splitPath(root, windows)?
+    current = parsed.prefix
+    if (current == "") current = cwd
+    for part in parsed.parts {
+        if (!current.ends_with("/") && !(windows && current.ends_with("\\"))) current += "/"
+        if (part.byte_len() > 32768 - current.byte_len()) fail "directory path too long"
+        current += part
+        if (!fs.is_dir(current.clone())) fail "expected a directory without links"
+    }
+    return NormalizePath(current, windows)
+}
+
+// Absolute paths in breadth-first order, sorted within each directory by
+// fs.read_dir. Count every entry, including skipped links and special files.
+// Use a stable tree: checks and reads by name cannot prevent concurrent swaps.
+fn WalkFiles(root: str): [str]! {
+    path = walkRoot(root)?
+    pending = [Directory { path: path, depth: 0 }]
+    files: [str] = []
+    cursor = 0
+    count = 0
+    bytes = 0
+    while (cursor < pending.len()) {
+        directory = pending[cursor].clone()
+        cursor += 1
+        depth = directory.depth
+        if (!fs.is_dir(directory.path.clone())) fail "expected a directory without links"
+        entries = fs.read_dir(directory.path)?
+        if (entries.len() > 10000 - count) fail "walk exceeds 10000 entries"
+        count += entries.len()
+        for entry in entries {
+            if (entry.byte_len() > 1000000 - bytes) fail "walk exceeds 1000000 path bytes"
+            bytes += entry.byte_len()
+            if (fs.is_file(entry.clone())) {
+                files = files.push(entry)
+            } else if (fs.is_dir(entry.clone())) {
+                if (depth >= 32) fail "walk exceeds 32 directory levels"
+                child = Directory { path: entry, depth: depth + 1 }
+                pending = pending.push(child)
+            }
+        }
+    }
+    return ok(files)
+}

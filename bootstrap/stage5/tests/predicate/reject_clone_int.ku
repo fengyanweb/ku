@@ -1,0 +1,5 @@
+fn main(): null! {
+    original = "1"
+    if (original.clone() == 1) { fail "mixed" }
+    return ok(null)
+}

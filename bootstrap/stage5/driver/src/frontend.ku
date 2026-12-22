@@ -1,0 +1,52 @@
+// Build the compiler's own syntax and IR reader from sealed Ku inputs.
+// All copies are private. Never edit the frozen Stage3 parser in place.
+import { fs } from "std"
+import { Project } from "./project.ku"
+import { Parent, Split, Module } from "./common.ku"
+import { Real, FileDigest } from "./host.ku"
+
+fn checked(&root: str, file: str, digest: str): str! {
+    path = root.clone() + "/" + file.clone()
+    if (!fs.is_file(path.clone()) || Real(path)? != path ||
+    FileDigest(path)? != digest) {
+        fail "changed compiler input: " + file
+    }
+    return ok(path)
+}
+
+fn ReaderProject(&p: Project): Project! {
+    install = Parent(p.bin)?
+    sums = json.decode(fs.read(install.clone() + "/sha256.json")?)?
+    prefix = "bootstrap/stage5/"
+    index = prefix.clone()+"chain.json"
+    meta = json.decode(fs.read(checked(install,index.clone(),sums[index]?.as_str()?)?)?)?
+    for tool in ["ku-bootstrap","ku-graph"] {
+        selected = "bin/"+tool
+        checked(install,selected.clone(),sums[selected]?.as_str()?)?
+    }
+    root = p.work.clone() + "/frontend/"
+    fs.mkdir(p.work.clone() + "/frontend")?
+    for dir in ["stage1","stage2","stage3","semantics"] {
+        origin = p.core.clone() + "/bootstrap/" + dir.clone()
+        fs.mkdir(root.clone() + dir.clone())?
+        for path in fs.read_dir(origin.clone())? {
+            if (!path.ends_with(".ku")) continue
+            parts = Split(path,"/")
+            name = dir.clone() + "/" + parts[parts.len()-1].clone()
+            Module(name)?
+            key = prefix.clone()+"core/bootstrap/"+name.clone()
+            base = checked(install,key.clone(),sums[key]?.as_str()?)?
+            fs.copy_new(base,root.clone()+name)?
+        }
+    }
+    // Declared and linked IR share the sealed parser's token entry.
+    if (FileDigest(root.clone()+"stage3/parser.ku")? != meta["flow"]?["token_reader_sha256"]?.as_str()?) {
+        fail "wrong parser signature"
+    }
+    for file in ["flow.ku","flow_controls.ku","flow_enums.ku"] {
+        source = prefix.clone()+file.clone()+".in"
+        src = checked(install,source.clone(),sums[source]?.as_str()?)?
+        fs.copy_new(src,root.clone()+file)?
+    }
+    return ok(Project { bin:p.bin.clone(),core:p.core.clone(),root:root,work:p.work.clone(),source:p.source.clone() })
+}

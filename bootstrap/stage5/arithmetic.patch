@@ -1,0 +1,42 @@
+--- a/bootstrap/stage3/simple_statements.ku
++++ b/bootstrap/stage3/simple_statements.ku
+@@ -142,8 +142,15 @@
+         statement_span = SpanMerge(SpanFromToken(statement_start.clone()), SpanFromNode(expression_node.clone()))
+         // Only a simple lexical name is evaluated once. Field and index
+         // updates must keep their existing owner and evaluation ordering.
+-        if (assignment_operator == "+" && expression_node.kind == "Int") {
+-            expression = add_node("Binary", "+", 0, statement_span.clone(), [target, expression], statement_start.clone())?
++        // For scalar arithmetic with a literal or a lexical read on the
++        // right, neither read changes the other. Keep string append,
++        // projections and effectful right-hand sides on their own paths.
++        // The flow reader restores a synthetic postfix marker after parsing.
++        scalar = assignment_operator == "-" || assignment_operator == "*"
++            || assignment_operator == "/" || assignment_operator == "%"
++        if ((assignment_operator == "+" && expression_node.kind == "Int")
++            || (scalar && (expression_node.kind == "Int" || (expression_node.kind == "Variable" && expression_node.text != "#step")))) {
++            expression = add_node("Binary", assignment_operator.clone(), 0, statement_span.clone(), [target, expression], statement_start.clone())?
+             assignment_operator = "="
+         }
+         if (assignment_operator == "=") {
+--- a/bootstrap/semantics/linked_array_fields_c.ku
++++ b/bootstrap/semantics/linked_array_fields_c.ku
+@@ -279,11 +279,14 @@
+     operand = right.value.clone()
+     left = LowerLinkedNullRead(project, right.state, target_id, 0)?
+     owner = left.value.clone()
+-    if (owner.slot == 0 || !LinkedStringResult(owner.ty) || field && (owner.slot != slot || owner.member_path == "") ||
+-        (!field && owner.borrowed)) {
+-        RejectLayout("linked_append_target", "string append requires a live owning str", DeclarationSpan(target))?
+-    }
+-    if (operand.slot == owner.slot && operand.member_path == owner.member_path) {
++    // EmitLinkedAddition checks matching scalar types and checked integer
++    // overflow. Only string operands can move the destination. Copy results
++    // have no owner slot and emit no drop or transfer.
++    if (owner.slot == 0 || (field && (owner.slot != slot || owner.member_path == "")) ||
++        (!field && (owner.borrowed || !LinkedStringResult(owner.ty)))) {
++        RejectLayout("linked_append_target", "expected an owned string or mutable scalar field", DeclarationSpan(target))?
++    }
++    if (LinkedStringResult(owner.ty) && operand.slot == owner.slot && operand.member_path == owner.member_path) {
+         RejectLayout("linked_append_target", "string append cannot move its own destination", DeclarationSpan(target))?
+     }
+     joined = EmitLinkedAddition(project, left.state, owner, operand, id, DeclarationSpan(statement))?

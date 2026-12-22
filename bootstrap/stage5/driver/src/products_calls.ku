@@ -1,0 +1,293 @@
+import { ArrayRead } from "./products_arrays.ku"
+import { string } from "std"
+import { JsonAlias, JsonKind, JsonPayload, JsonProject, JsonKnown } from "./products_json.ku"
+import { Op } from "./numeric.ku"
+import { TypeAt, Primitive, Lookup, Element, SignatureAt, ParamIds, TypeVar, SignatureResult } from "./products_types.ku"
+import { Lowering, Blank, Find, Fresh, Put, Constant, Text, Take, Bind, Key, IndexOfKey, ViewAs } from "./products_values.ku"
+import { Variant } from "./products_enum.ku"
+import { YieldClosed } from "./products_tasks.ku"
+import { ProductProjectIndex, ProductStaticRead } from "./products_bindings.ku"
+import { ProductBody } from "./products_statements.ku"
+
+// Preserve the result envelope until the caller actually propagates it.
+// Dynamic text stays in the byte table, never in a generated C string.
+fn checkedFailure(seed:Lowering,site:int,ty:str,domain:str,code:str,message:str):Lowering! {
+    s=Text(seed,message,site)?
+    failure=Fresh(ty)
+    failure.form="checked-error"
+    failure.keys=[code.clone(),domain.clone()]
+    failure.literal="Err({ code: "+code+", domain: "+domain+", message: "
+    failure.ids=[s.last]
+    return Put(s,failure,site)
+}
+
+fn ProductMethod(seed:Lowering,&ops:[Op],i:int,move:bool,&expr:fn(Lowering,&[Op],int,bool,str):Lowering!):Lowering! {
+    s=seed
+    args=ops[i].args.clone()
+    field=ops[args[0]].clone()
+    recv=ops[field.args[0]].clone()
+    if (recv.kind=="Variable" && Find(s,recv.text)<0 &&
+    (field.text=="encode" || field.text=="stringify" || field.text=="decode") && recv.text==JsonAlias(ops)) {
+        if (args.len()!=2) fail "expected a single JSON argument"
+        s=expr(s,ops,args[1],false,"")?
+        input=s.last
+        if (field.text=="decode") {
+            text=s.pool[input].clone()
+            if (text.ty!="str" || !text.fixed) fail "dynamic JSON requires runtime decoding"
+            try {
+                value=json.decode(text.literal.clone())?
+                return JsonPayload(s,value,i,true,text.literal,[])
+            } catch (problem) {
+                if (problem.domain!="json" || problem.code!="parse_error") fail problem.message
+                return checkedFailure(s,i,"KuValue!",problem.domain,problem.code,problem.message)
+            }
+        }
+        encoded=JsonKnown(s,input,0)?
+        s=Text(s,encoded,i)?
+        result=s.pool[s.last].clone()
+        result.ty="str!"
+        return Put(s,result,i)
+    }
+    if (recv.kind=="Variable" && Find(s,recv.text)<0) {
+        def=Lookup(ops,recv.text)
+        if (def>=0 && ops[def].kind=="Enum") {
+            tag=Variant(ops,def,field.text)?
+            if (args.len()!=ops[tag].args.len()+1) fail "wrong variant arity"
+            v=Fresh(recv.text)
+            v.form="enum"
+            v.literal=ops[def].text.clone()+"."+ops[tag].text.clone()
+            for k in ops[tag].args.len() {
+                param=ops[tag].args[k]
+                ty=TypeAt(ops,ops[param].args[0],"","")?
+                s=expr(s,ops,args[k+1],true,ty.clone())?
+                s=ViewAs(s,ty,i)?
+                v.ids=v.ids.push(s.last)
+            }
+            return Put(s,v,i)
+        }
+    }
+    selection=field.text=="first" || field.text=="last" || field.text=="concat"
+    if (recv.kind=="Variable" && recv.text=="array" && selection &&
+    Find(s,recv.text)<0 && Lookup(ops,recv.text)<0) {
+        if (args.len()<2 || args.len()>3) fail "invalid array arguments"
+        s=expr(s,ops,args[1],false,"")?
+        base=s.last
+        other=-1
+        if (args.len()==3) other=args[2]
+        return ArrayRead(s,ops,i,base,args[1],other,field.text,expr)
+    }
+    s=expr(s,ops,field.args[0],false,"")?
+    base=s.last
+    if (selection && s.pool[base].form=="array") {
+        if (args.len()>2) fail "invalid array arguments"
+        other=-1
+        if (args.len()==2) other=args[1]
+        return ArrayRead(s,ops,i,base,field.args[0],other,field.text,expr)
+    }
+    // Resolve the source-level method set before specializing a known
+    // payload. Array and record methods require a concrete receiver.
+    if (field.text!="clone" && (s.pool[base].ty.ends_with("!") ||
+    (s.pool[base].ty=="KuValue" && field.text!="take" && field.text!="as_int" && field.text!="as_str"))) {
+        fail "receiver has no fields"
+    }
+    if (s.pool[base].ty=="str" && s.pool[base].fixed) {
+        if (field.text=="byte_len" && args.len()==1) {
+            length=str(s.pool[base].literal.byte_len())
+            return Constant(s,"int","ku_n_i("+length.clone()+")",length,i)
+        }
+        if (field.text=="contains" && args.len()==2) {
+            s=expr(s,ops,args[1],false,"str")?
+            part=s.pool[s.last].clone()
+            if (part.ty!="str" || !part.fixed) fail "expected a known search string"
+            result=str(s.pool[base].literal.contains(part.literal))
+            return Constant(s,"bool","ku_n_b("+result.clone()+")",result,i)
+        }
+    }
+    if (field.text=="get_or" && args.len()==3 && s.pool[base].form=="object") {
+        s=expr(s,ops,args[1],false,"")?
+        k=s.pool[s.last].clone()
+        if (k.ty!="str" || !k.fixed) fail "expected a proven string key"
+        which=IndexOfKey(s.pool[base],k.literal)
+        // get_or consumes the default even if the field exists.
+        s=expr(s,ops,args[2],true,"")?
+        if (which>=0) s.last=s.pool[base].ids[which]
+        chosen=s.pool[s.last].clone()
+        chosen.ty="KuValue"
+        return Put(s,chosen,i)
+    }
+    converts=args.len()==1 && field.text.starts_with("as_")
+    extracts=args.len()==2 && field.text=="take"
+    if ((converts || extracts) && s.pool[base].ty=="KuValue") {
+        // The receiver was evaluated once for dispatch. Both operations own
+        // it, including when extracting a Copy payload. Mark the move before
+        // evaluating a borrowed key, so the key cannot read the old owner.
+        if (recv.kind=="Variable") {
+            slot=Find(s,recv.text)
+            s=Take(s,slot,true)?
+        }
+        if (recv.kind=="Field" || recv.kind=="Index") {
+            at=field.args[0]
+            for edge in ops.len() {
+                if (ops[at].kind!="Field") break
+                if (edge+1==ops.len()) fail "cyclic field projection"
+                at=ops[at].args[0]
+            }
+            if (ops[at].kind=="Index") fail "cannot move out of an array projection"
+            s=ProductStaticRead(s,ops,field.args[0],true)?
+            s.last=base
+        }
+        return consumedMethod(s,ops,i,base,args,field,extracts,expr)
+    }
+    if (args.len()==1 && field.text=="clone") {
+        if (s.pool[base].function>=0) fail "cannot clone a callback"
+        return ok(s)
+    }
+    if (s.pool[base].form=="array") {
+        itemType=Element(s.pool[base].ty)?
+        if (itemType=="") fail "expected array element type"
+    }
+    if (args.len()==2 && s.pool[base].form=="array" && field.text=="try_get") {
+        s=expr(s,ops,args[1],false,"int")?
+        idx=ProductProjectIndex(s,base,s.last)?
+        item=s.pool[s.pool[base].ids[idx]].clone()
+        item.ty+="!"
+        return Put(s,item,i)
+    }
+    if (args.len()==1 && s.pool[base].form=="array") {
+        count=s.pool[base].ids.len()
+        if (field.text=="len") return Constant(s,"int","ku_n_i("+str(count)+")",str(count),i)
+        if (field.text=="is_empty") return Constant(s,"bool","ku_n_b("+str(count==0)+")",str(count==0),i)
+    }
+    pos=Key(s.pool[base],field.text)?
+    id=s.pool[base].ids[pos]
+    return ProductCall(s,ops,id,i,move,expr)
+}
+
+// Receiver evaluation and the ownership check have already completed.
+fn consumedMethod(initial:Lowering,&ops:[Op],i:int,base:int,&args:[int],&field:Op,extracts:bool,
+                  &expr:fn(Lowering,&[Op],int,bool,str):Lowering!):Lowering! {
+    s=initial
+    if (extracts) {
+        s=expr(s,ops,args[1],false,"str")?
+        key=s.pool[s.last].clone()
+        if (key.ty!="str" || !key.fixed) fail "expected a proven string key"
+        if (s.pool[base].form=="json") {
+            k=s.last
+            try {
+                root=s.pool[base].literal.clone()
+                path=s.pool[base].ids.clone()
+                path=path.push(k)
+                selected=JsonProject(s,base,k,true)?
+                return JsonPayload(s,selected,i,true,root,path)
+            } catch (problem) {
+                return checkedFailure(s,i,"KuValue!",problem.domain,problem.code,problem.message)
+            }
+        }
+        position=IndexOfKey(s.pool[base],key.literal)
+        if (s.pool[base].form!="object" || position<0) {
+            if (s.pool[base].form!="object") {
+                return checkedFailure(s,i,"KuValue!","object","type_unsupported","expected object value")
+            }
+            return checkedFailure(s,i,"KuValue!","object","missing_key","missing object key: "+key.literal)
+        }
+        // Transfer the selected immutable subtree by its existing IDs.
+        // No second evaluation, target allocation or implicit clone.
+        selected=s.pool[s.pool[base].ids[position]].clone()
+        selected.ty="KuValue!"
+        return Put(s,selected,i)
+    }
+    value=s.pool[base].clone()
+    expected="int"
+    if (field.text=="as_str") expected="str"
+    if (expected!=value.form) {
+        actual=value.form.clone()
+        if (value.function>=0) actual="function"
+        else if (value.form=="json") actual=JsonKind(s,value)?
+        else if (!Primitive(actual) && actual!="array" && actual!="object" && actual!="enum") actual="struct"
+        return checkedFailure(s,i,expected.clone()+"!","value","type_mismatch","expected "+expected+" value, got "+actual)
+    }
+    if (value.expr=="") fail "missing scalar payload"
+    value.ty=value.form.clone()+"!"
+    return Put(s,value,i)
+}
+
+fn ProductCall(seed:Lowering,&ops:[Op],id:int,i:int,move:bool,&expr:fn(Lowering,&[Op],int,bool,str):Lowering!):Lowering! {
+    s=seed
+    target=s.pool[id].function
+    if (target<0) fail "expected a callable value"
+    if (s.stack.len()>=48) fail "specialization exceeded static call depth"
+    for frame in s.stack.clone() { if (frame==target) fail "call needs recursive lowering" }
+    ids=ParamIds(ops,target)
+    if (ids.len()+1!=ops[i].args.len()) fail "wrong argument count"
+    variable=TypeVar(ops,target)?
+    actual=""
+    inputs:[int]=[]
+    views:[int]=[]
+    for k in ids.len() {
+        arg=ops[i].args[k+1]
+        param=ids[k]
+        view=ops[param].value==1
+        hint=""
+        decl=ops[param].args[0]
+        if (variable=="" || actual!="") hint=TypeAt(ops,decl,variable,actual)?
+        s=expr(s,ops,arg,!view,hint.clone())?
+        if (variable!="" && actual=="") {
+            if (ops[decl].kind=="TypeName" && ops[decl].text==variable) actual=s.pool[s.last].ty.clone()
+            else if (ops[decl].kind=="TypeArray" && ops[ops[decl].args[0]].text==variable) actual=Element(s.pool[s.last].ty)?
+            else fail "unresolved type argument"
+            hint=TypeAt(ops,decl,variable,actual)?
+        }
+        s=ViewAs(s,hint,arg)?
+        inputs=inputs.push(s.last)
+        if (view) {
+            place=arg
+            for edge in ops.len() {
+                if (ops[place].kind!="Field" && ops[place].kind!="Index") break
+                if (edge+1==ops.len()) fail "cyclic argument projection"
+                place=ops[place].args[0]
+            }
+            if (ops[place].kind=="Variable") {
+                slot=Find(s,ops[place].text)
+                if (slot<0) fail "borrowed name is not a local"
+                s.cells[slot].readers=s.cells[slot].readers+1
+                views=views.push(slot)
+            }
+        }
+    }
+    if (variable!="" && actual=="") fail "unbound type variable"
+    outer=s.scope.clone()
+    s.scope=Blank()
+    s.scope.captured=s.pool[id].ids.clone()
+    s.scope.result=SignatureResult(ops,target,variable,actual)?
+    if (s.scope.result=="" && ops[target].kind=="FunctionExpr") {
+        sig=s.pool[id].ty.clone()
+        declared=SignatureAt(ops,target,variable,actual)?
+        if (sig!=declared) s.scope.result=string.slice(sig.clone(),declared.len()-4,sig.len())?
+    }
+    if (ops[target].kind=="AsyncFunction" && !s.scope.result.ends_with("!")) fail "task requires an explicit result"
+    s.scope.symbol=variable
+    s.scope.actual=actual
+    for j in ids.len() {
+        s.last=inputs[j]
+        s=Bind(s,ops[ids[j]].text.clone(),false,ops[ids[j]].value==1)?
+    }
+    child=ops[target].kind=="AsyncFunction"
+    if (child) {
+        for p in ids.clone() { if (ops[p].value==1) fail "task arguments cannot be borrowed" }
+        s=YieldClosed(s,i,true)?
+    }
+    prior=s.stack.clone()
+    s.stack=s.stack.push(target)
+    s=ProductBody(s,ops,target,expr)?
+    if (child) s=YieldClosed(s,i,false)?
+    s.stack=prior
+    s.scope=outer
+    s.returned=false
+    for slot in views { s.cells[slot].readers=s.cells[slot].readers-1 }
+    if (move && s.pool[s.last].function>=0) {
+        for k in s.pool[s.last].ids.clone() {
+            if (s.cells[k].view) fail "borrowed environment cannot escape"
+        }
+    }
+    return ok(s)
+}

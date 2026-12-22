@@ -1,0 +1,99 @@
+// Lower checked PG post-suspension operations. Call after PgServiceCode and
+// PgWaitCode from the same ProductTree. The enclosing Task still supplies
+// its state switch, live destinations, step fuel, control and cancellation.
+import { Op } from "./numeric.ku"
+import { PgParents } from "./pg_tree.ku"
+import { PgFact, PgServiceFacts } from "./pg_service.ku"
+import { PgOperandFor } from "./pg_operands.ku"
+import { PgParameter } from "./pg_arguments.ku"
+import { PgRowSupport, PgRowFrame } from "./pg_row_storage.ku"
+
+// begin returns DRIVER status; step returns CONTROL status. Never arm on
+// resume. The reader of step's edge must branch before executing a load.
+fn rowQuery(&ops:[Op],&up:[int],&site:PgFact):str! {
+    params=""
+    args=""
+    for n in ops[ops[site.node].args[2]].args.clone() {
+        mode=PgParameter(ops,up,n)?
+        part=PgOperandFor(ops,n,mode)?
+        if (part.argument=="") continue
+        actual=n
+        if (mode=="clone") actual=ops[ops[n].args[0]].args[0]
+        if (mode=="convert") actual=ops[n].args[1]
+        if (ops[actual].kind!="Variable") fail "pg row expected parameter variable"
+        params+=", "+part.argument
+        args+=", p"+str(actual)
+    }
+    p=str(site.procedure)
+    q=str(site.node)
+    b=str(site.binding)
+    head="(KuStagePgRows_"+p.clone()+" *f,KuTaskAdapterHostV1 *h,KuTaskPgCapture c"
+    guard="f->r"+b.clone()
+    if (site.action=="query.replace") guard="!f->r"+b.clone()
+    code="static inline uint32_t ku_stage_pg_begin_"+q.clone()+head.clone()+params+") {\n    if (!f || "+guard+" || f->wait.phase!=KU_STAGE_PG_IDLE || !ku_stage_pg_attach(&f->owner,h)) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n    return ku_stage_pg_arm_"+q.clone()+"(&f->wait,h,c"+args+");\n}\n"
+    code+="static inline uint32_t ku_stage_pg_step_"+q.clone()+head+",KuError *error,int32_t *edge) {\n    if (!f || !ku_stage_pg_belongs(&f->owner,h) || f->wait.binding!="+b.clone()+"u || f->wait.handler!="+str(site.handler)+" || !ku_stage_pg_out(error,edge) || error==&f->wait.incoming.error) return KU_TASK_CONTROL_INVALID_STATE;\n"
+    code+="    if (ku_task_control_atomic_load(&h->control->phase)!=KU_TASK_CONTROL_LIVE) return KU_TASK_CONTROL_PENDING;\n    uint32_t r=ku_stage_pg_poll(&f->wait,h,c,"+p.clone()+"u,"+q.clone()+"u);\n    if (r!=KU_TASK_CONTROL_OK) return r;\n"
+    code+="    r=ku_stage_pg_resolve(&f->wait,h,"+p+"u,"+q+"u,"+b.clone()+"u,&f->r"+b+",error,edge);\n    if (r!=KU_TASK_CONTROL_OK) return r;\n    return ku_stage_pg_recount(h);\n}\n"
+    return ok(code)
+}
+
+// A checked read evaluates once, writing into a live or zeroed frame
+// destination on success only. Never clone a returned KuString. The outer
+// task's charge callback includes the error and destination in either arm.
+fn rowRead(&ops:[Op],&site:PgFact):str! {
+    ty="int64_t"
+    tag="int"
+    prefix=""
+    if (site.result_type=="str!") {
+        ty="KuString"
+        tag="str"
+        prefix="h,"
+    } else if (site.result_type=="bool!") {
+        ty="bool"
+        tag="bool"
+    } else if (site.result_type!="int!" && site.result_type!="int") fail "pg unknown result"
+    inputs=""
+    values=""
+    for i in ops[site.node].args.len()-1 {
+        n=ops[site.node].args[i+1]
+        input=PgOperandFor(ops,n,"int")?
+        if (input.argument=="") continue
+        inputs+=", "+input.argument
+        values+=", p"+str(n)
+    }
+    owner="f->r"+str(site.binding)
+    n=str(site.node)
+    code="static inline uint32_t ku_stage_pg_load_"+n.clone()+"(KuStagePgRows_"+str(site.procedure)+" *f,KuTaskAdapterHostV1 *h"+inputs+", "+ty+" *out,KuError *error,int32_t *edge) {\n"
+    code+="    if (!f || !ku_stage_pg_belongs(&f->owner,h) || !"+owner.clone()+" || f->wait.phase!=KU_STAGE_PG_IDLE || h->blocking->pool || h->blocking->charged_bytes || !out || !ku_stage_pg_out(error,edge) || error==&f->wait.incoming.error) return KU_TASK_CONTROL_INVALID_STATE;\n    if (ku_task_control_atomic_load(&h->control->phase)!=KU_TASK_CONTROL_LIVE) return KU_TASK_CONTROL_PENDING;\n"
+    call="ku_stage_pg_read_"+n+"("+prefix+owner+values+")"
+    if (site.result_type=="int") return ok(code+"    *out="+call+"; *edge=-2; return KU_TASK_CONTROL_OK;\n}\n")
+    if (tag=="str") code+="    if (out==&error->domain || out==&error->code || out==&error->message) return KU_TASK_CONTROL_INVALID_STATE;\n"
+    code+="    KuResult_"+tag.clone()+" result="+call+";\n    if (!result.ok) { *error=ku_error_move(&result.error); *edge="+str(site.handler)+"; }\n    else {\n"
+    if (tag=="str") code+="        ku_string_drop(out);\n"
+    code+="        *out=ku_result_take_"+tag.clone()+"(&result); *edge=-2;\n    }\n    ku_result_drop_"+tag+"(&result);\n"
+    if (site.result_type=="str!") return ok(code+"    return ku_stage_pg_recount(h);\n}\n")
+    return ok(code+"    return KU_TASK_CONTROL_OK;\n}\n")
+}
+
+fn PgRowCode(&ops:[Op]):str! {
+    facts=PgServiceFacts(ops)?
+    up=PgParents(ops)?
+    code=""
+    for proc in ops.len() {
+        if (ops[proc].kind!="AsyncFunction") continue
+        active=false
+        for i in facts.len() {
+            if (facts[i].procedure!=proc || facts[i].action.starts_with("param.")) continue
+            if (!active) {
+                if (!facts[i].suspended || facts[i].action!="query") fail "pg missing row owner"
+                if (code=="") code=PgRowSupport()
+                code+=PgRowFrame(facts,proc)?
+                active=true
+            }
+            if (facts[i].suspended) code+=rowQuery(ops,up,facts[i])?
+            else code+=rowRead(ops,facts[i])?
+            if (code.byte_len()>2097152) fail "pg emitted row code limit"
+        }
+    }
+    return ok(code)
+}

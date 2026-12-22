@@ -1,0 +1,121 @@
+// Value expressions are separate from checked suspensions. Neither side
+// of a short circuit may suspend, consume a local or mutate a capture.
+import { Op } from "./numeric.ku"
+import { Fits, Lookup, Members } from "./products_types.ku"
+import { ClientState, ClientMember, ClientNote, ClientPlace } from "./http_async_types.ku"
+
+fn comparable(&left:str,&right:str):bool {
+    if (!Fits(left,right) && !Fits(right,left)) return false
+    for t in Members(left.clone()+"|"+right.clone()) {
+        if (t!="null" && t!="int" && t!="str" && t!="bool") return false
+    }
+    return true
+}
+
+fn binary(seed:ClientState,&ops:[Op],i:int,depth:int):ClientState! {
+    n=ops[i].clone()
+    lazy=n.text=="||" || n.text=="&&"
+    if (n.other.len()!=0 || (lazy && (n.args.len()!=1 || n.body.len()!=1)) ||
+        (!lazy && (n.args.len()!=2 || n.body.len()!=0))) fail "task http invalid binary"
+    s=ClientExpr(seed,ops,n.args[0],false,depth+1)?
+    left=s.ty.clone()
+    if (lazy) {
+        if (left!="bool") fail "task http guard left must be bool"
+        prior=s.scope
+        // Record the deferred region even when the left side is constant.
+        // This is static analysis. No operand or branch runs here.
+        s=ClientNote(s,i,n.body[0],"conditional.rhs","bool")?
+        s=ClientExpr(s,ops,n.body[0],false,depth+1)?
+        if (s.ty!="bool" || s.scope!=prior) fail "task http guard right must be bool"
+        return ClientNote(s,i,n.args[0],"short.circuit","bool")
+    }
+    s=ClientExpr(s,ops,n.args[1],false,depth+1)?
+    if (n.text=="+" && left=="str" && s.ty=="str") return ClientNote(s,i,-1,"concat","str")
+    if ((n.text!="==" && n.text!="!=") || !comparable(left,s.ty)) fail "task http incompatible comparison"
+    return ClientNote(s,i,-1,"compare","bool")
+}
+
+fn record(seed:ClientState,&ops:[Op],i:int,depth:int):ClientState! {
+    s=seed
+    decl=Lookup(ops,ops[i].text)
+    if (decl<0 || decl>=s.task || ops[decl].kind!="Struct" || ops[decl].args.len()!=ops[i].args.len())
+        fail "task http incomplete record"
+    seen={}
+    for part in ops[i].args.clone() {
+        name=ops[part].text.clone()
+        if (ops[part].kind!="StructLiteralField" || ops[part].args.len()!=1 ||
+            seen.get_or(name,0)!=0) fail "task http duplicate record field"
+        seen[name.clone()]=1
+        ty=ClientMember(ops,ops[i].text,name)?
+        source=ops[part].args[0]
+        s=ClientExpr(s,ops,source,true,depth+1)?
+        if (!Fits(ty,s.ty)) fail "task http record field type"
+        s=ClientNote(s,part,source,"record.field",ty)?
+    }
+    return ClientNote(s,i,decl,"record",ops[i].text.clone())
+}
+
+fn ClientExpr(seed:ClientState,&ops:[Op],i:int,take:bool,depth:int):ClientState! {
+    if (depth>32) fail "task http expression depth"
+    k=ops[i].kind.clone()
+    if (k=="Binary") return binary(seed,ops,i,depth)
+    if (ops[i].body.len()!=0 || ops[i].other.len()!=0) fail "task http unexpected region"
+    if (k=="Variable" || k=="Field" || k=="OptionalField") return ClientPlace(seed,ops,i,take)
+    if (k=="StructLiteral" && take) return record(seed,ops,i,depth)
+    if (k=="Unary" && ops[i].text=="!" && ops[i].args.len()==1) {
+        s=ClientExpr(seed,ops,ops[i].args[0],false,depth+1)?
+        if (s.ty!="bool") fail "task http requires boolean operand"
+        return ClientNote(s,i,ops[i].args[0],"not","bool")
+    }
+    if (k=="Call" && ops[i].args.len()==1) {
+        method=ops[i].args[0]
+        if (ops[method].kind=="Variable" && ops[seed.scope].kind!="FunctionExpr") {
+            s=ClientPlace(seed,ops,method,false)?
+            if (s.ty!="fn():bool") fail "task http expected boolean callback"
+            return ClientNote(s,i,method,"call.sync","bool")
+        }
+        if (ops[method].kind!="Field" || ops[method].args.len()!=1 || ops[method].text!="clone")
+            fail "task http unsupported value call"
+        source=ops[method].args[0]
+        s=ClientPlace(seed,ops,source,false)?
+        if (s.ty!="str") fail "task http clone requires str"
+        return ClientNote(s,i,source,"clone","str")
+    }
+    if (ops[i].args.len()!=0) fail "task http unsupported value"
+    if (k=="String") return ClientNote(seed,i,-1,"literal","str")
+    if (k=="Int") return ClientNote(seed,i,-1,"literal","int")
+    if (k=="Bool") return ClientNote(seed,i,-1,"literal","bool")
+    if (k=="Null") return ClientNote(seed,i,-1,"literal","null")
+    fail "task http invalid literal"
+}
+
+// The dynamic object path materializes the configuration once, in field
+// order. Header syntax, duplicate HTTP names (case-insensitive), reserved
+// names, URL policy and numeric ranges remain real runtime error edges.
+fn ClientObject(seed:ClientState,&ops:[Op],i:int,headers:bool):ClientState! {
+    s=seed
+    if (ops[i].kind!="ObjectLiteral" || ops[i].args.len()>64) fail "task http expected bounded object"
+    seen={}
+    url=false
+    for part in ops[i].args.clone() {
+        key=ops[part].text.clone()
+        if (ops[part].kind!="ObjectLiteralField" || ops[part].args.len()!=1 ||
+            seen.get_or(key,0)!=0) fail "task http duplicate config field"
+        seen[key.clone()]=1
+        want="str"
+        if (!headers) {
+            if (key=="url") url=true
+            else if (key=="headers") want="#headers"
+            else if (key=="timeout_ms" || key=="max_body_bytes") want="int"
+            else if (key!="method" && key!="body") fail "task http unknown config key"
+        }
+        source=ops[part].args[0]
+        if (want=="#headers") s=ClientObject(s,ops,source,true)?
+        else s=ClientExpr(s,ops,source,true,0)?
+        if (s.ty!=want) fail "task http config field type"
+        s=ClientNote(s,part,source,"object.field",want)?
+    }
+    if (headers) return ClientNote(s,i,-1,"headers","#headers")
+    if (!url) fail "task http missing url"
+    return ClientNote(s,i,-1,"config","#config")
+}

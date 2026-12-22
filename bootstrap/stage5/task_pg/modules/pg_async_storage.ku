@@ -1,0 +1,63 @@
+// The sparse slots in pg_block, pg_get and the strict outer frame stay
+// typed. Do not flatten their ownership into the two parameter mask bits.
+fn PgAsyncStorage(&id:str,&p:str,node:int):str {
+    code="typedef struct KuTaskFrame_"
+    code+=id.clone()
+    code+=" {\n  KuTaskFrameHeaderV1 header;\n  uint32_t scope_exit_active;\n  uint64_t scope_exit_id,scope_exit_deadline;\n  KuStruct___ku_http_request s_0;\n  KuTaskPgCapture s_1;\n  KuStagePgBlock_"
+    code+=p.clone()
+    code+=" block;\n  KuStagePgEnd end;\n  KuResult_struct___ku_http_response result;\n"
+    if (node<0) code+="  KuStagePgGet_"+p.clone()+" get;\n"
+    else code+="  KuStageOuter_"+str(node)+" outer;\n  KuTaskValueV1 issued;\n"
+    code+="} KuTaskFrame_"
+    code+=id.clone()
+    code+=";\n_Static_assert(sizeof(KuTaskFrame_"
+    code+=id.clone()
+    code+=")<=16384u,\"PG host frame exceeds Task limit\");\nstatic void ku_stage_release_"
+    code+=id.clone()
+    code+="(KuTaskFrame_"
+    code+=id.clone()
+    code+=" *frame) {\n  if (frame->header.initialized & UINT64_C(2)) {\n    ku_task_pg_capture_drop(&frame->s_1);\n    frame->header.initialized &= ~UINT64_C(2);\n  }\n  if (frame->header.initialized & UINT64_C(1)) {\n    ku_drop_struct___ku_http_request(&frame->s_0);\n    frame->header.initialized &= ~UINT64_C(1);\n  }\n}\n"
+    return code
+}
+
+fn PgAsyncMeasure(&id:str,&p:str,node:int):str {
+    code="  bytes=instance->blocking.charged_bytes;\n  if (instance->frame_initialized) {\n    KuTaskFrame_"
+    code+=id.clone()
+    code+=" *f=&instance->frame;\n    if (f->header.initialized & UINT64_C(1)) {\n      status=ku_task_adapter_string_charge(f->s_0.method,&bytes);\n      if (!status) status=ku_task_adapter_string_charge(f->s_0.path,&bytes);\n      if (!status) status=ku_task_adapter_string_charge(f->s_0.body,&bytes);\n      if (!status) status=ku_task_adapter_http_map_charge(f->s_0.params,&bytes);\n      if (!status) status=ku_task_adapter_http_map_charge(f->s_0.query,&bytes);\n      if (!status) status=ku_task_adapter_http_map_charge(f->s_0.headers,&bytes);\n    }\n"
+    if (node<0) code+="    if (!status) status=ku_stage_pg_get_"+p.clone()+"_charge(&f->get,&bytes);\n"
+    else code+="    if (!status) status=ku_stage_outer_"+str(node)+"_charge(&f->outer,&bytes);\n"
+    code+="    if (!status) status=ku_stage_pg_block_charge_"
+    code+=p.clone()
+    code+="(&f->block,&bytes);\n    if (!status) status=ku_stage_pg_end_charge(&f->end,&bytes);\n    if (!status && f->header.result_initialized) status=ku_stage_pg_http_charge(&f->result,&bytes);\n  }\n  if (!status && instance->payload_initialized) status=ku_stage_pg_http_charge(&instance->payload,&bytes);\n  if (status) return status;\n"
+    return code
+}
+
+// Called from the adapter drain, before the lifecycle marks the values as
+// cleaned. A pending child is first handed off. PG waits still pin inputs.
+fn PgAsyncDrain(&id:str,&p:str,node:int):str {
+    code="  if (instance->registered && instance->frame_initialized && !instance->values_cleaned) {\n    KuTaskFrame_"
+    code+=id.clone()
+    code+=" *f=&instance->frame;\n    if (instance->blocking.pool || instance->blocking.charged_bytes) return KU_TASK_DRIVER_INVALID_STATE;\n    uint32_t retired;\n"
+    if (node<0) code+="    retired=ku_stage_pg_get_"+p.clone()+"_clear(&f->get,&host);\n"
+    else {
+        n=str(node)
+    code+="    if (f->issued.tag) {\n      retired=ku_stage_outer_"
+    code+=n.clone()
+    code+="_adopt(&f->outer,&host,&f->issued);\n      if (retired) return retired;\n    }\n"
+    code+="    if (f->outer.w.receipt.driver || instance->receipt_mask || host.wait->driver) return KU_TASK_DRIVER_INVALID_STATE;\n"
+    code+="    KuTaskValueV1 *child=&f->outer.w.child;\n    if (child->tag) {\n"
+    code+="      if (!instance->drain_started || instance->drain_deadline==UINT64_MAX || !ku_stage_await_owner(&f->outer.w,&host)) return KU_TASK_DRIVER_INVALID_STATE;\n"
+    code+="      retired=ku_task_value_check(child);\n      if (retired) return retired;\n"
+    code+="      if (child->tag==KU_TASK_VALUE_LIVE) {\n"
+    code+="        retired=ku_task_driver_owner_drop_receipt(&child->ticket,&child->owner,instance->drain_deadline,&instance->receipts[0]);\n"
+    code+="        if (retired) return retired;\n        instance->receipt_mask=UINT64_C(1);\n      }\n"
+    code+="      *child=(KuTaskValueV1){0};\n    }\n"
+    code+="    retired=ku_stage_outer_"
+    code+=n.clone()
+    code+="_release(&f->outer,&host,instance->drain_started?instance->drain_deadline:UINT64_MAX);\n"
+    }
+    code+="    if (retired) return retired;\n    if (ku_stage_pg_block_clear_"
+    code+=p.clone()
+    code+="(&f->block,&host,true)!=KU_TASK_CONTROL_OK ||\n        ku_stage_pg_end_drop(&f->end,&host)!=KU_TASK_CONTROL_OK) return KU_TASK_DRIVER_INTERNAL;\n  }\n"
+    return code
+}

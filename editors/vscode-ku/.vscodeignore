@@ -4,3 +4,4 @@ test-*.js
 src/**
 tsconfig.json
 .vscode/**
+VERIFICATION.md

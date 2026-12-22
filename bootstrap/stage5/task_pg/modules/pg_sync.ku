@@ -1,0 +1,102 @@
+// A companion to PgServiceCode. Both emit from the same checked tree.
+// site is an ExprStmt index in the original declaration order.
+import { Op } from "./numeric.ku"
+import { PgServiceFacts, PgFact } from "./pg_service.ku"
+import { PgParents, PgDefinition, PgOuter } from "./pg_tree.ku"
+import { HttpRouteOwner, HttpRouteArity } from "./http_service.ku"
+import { HttpJsonCode } from "./http_json.ku"
+import { SyncAtom, SyncNamespace, SyncMethod, SyncServer, SyncReturn } from "./sync_shape.ku"
+import { SyncFileBody, SyncCapture, SyncRouteCode } from "./sync_route.ku"
+import { SyncQueryBody } from "./sync_query.ku"
+
+fn syncHandler(&ops:[Op],&up:[int],&facts:[PgFact],site:int,&verb:str):str! {
+    owner=HttpRouteOwner(ops,site)?
+    arity=HttpRouteArity(ops,owner)?
+    if (ops[owner].kind!="FunctionExpr" || ops[owner].other.len()!=0 || ops[owner].args.len()>1 ||
+        arity!=0) fail "pg sync expected anonymous zero-argument response"
+    for ty in ops[owner].args.clone() {
+        if (!SyncAtom(ops[ty],"TypeName",0) || ops[ty].text!="HttpResponse")
+            fail "pg sync wrong handler return type"
+    }
+    ret=SyncReturn(ops,owner)?
+    kind=SyncMethod(ops,ret,"http")?
+    if (kind=="json") {
+        code=HttpJsonCode(ops,owner,ret,0)?
+        return SyncRouteCode(ops,site,verb,kind,code)
+    }
+    if (ops[ret].args.len()!=2) fail "pg sync expected a single response value"
+    value=ops[ret].args[1]
+    if (kind=="html" && ops[owner].body.len()==1) {
+        code=SyncFileBody(ops,up,value)?
+        return SyncRouteCode(ops,site,verb,kind,code)
+    }
+    if (kind=="text") {
+        SyncNamespace(ops,"json")?
+        code=SyncQueryBody(ops,up,facts,owner,value)?
+        return SyncRouteCode(ops,site,verb,kind,code)
+    }
+    fail "pg sync unsupported response"
+}
+
+fn PgSyncRoutes(&ops:[Op]):str! {
+    facts=PgServiceFacts(ops)?
+    up=PgParents(ops)?
+    proc=facts[0].procedure
+    SyncNamespace(ops,"http")?
+    server=SyncServer(ops,up,proc)?
+    captured=false
+    for i in facts.len() {
+        if (facts[i].action=="query" && !facts[i].suspended) captured=true
+    }
+    code=""
+    if (captured) code=SyncCapture()
+    count=0
+    handled=0
+    listening=false
+    end=ops[proc].body.len()
+    if (end<4 || ops[proc].body[0]!=facts[0].binding || ops[proc].body[1]!=server)
+        fail "pg sync non-linear service prefix"
+    for site in ops[proc].body.clone() {
+        if (site==facts[0].binding || site==server || ops[site].kind=="AsyncFunction") continue
+        if (site==ops[proc].body[end-1] && SyncAtom(ops[site],"Return",1)) continue
+        if (listening) fail "pg sync operation after listen"
+        if (!SyncAtom(ops[site],"ExprStmt",1)) fail "pg sync expected registration"
+        route=ops[site].args[0]
+        if (SyncAtom(ops[route],"TryUnwrap",1)) {
+            listener=ops[route].args[0]
+            method=SyncMethod(ops,listener,ops[server].text)?
+            if (method!="listen" || ops[listener].args.len()!=2)
+                fail "pg sync unexpected checked statement"
+            recv=ops[ops[listener].args[0]].args[0]
+            if (PgDefinition(ops,up,recv)!=server) fail "pg sync unbound listener"
+            listening=true
+            continue
+        }
+        method=SyncMethod(ops,route,ops[server].text)?
+        selector=ops[route].args[0]
+        receiver=ops[selector].args[0]
+        if (ops[route].args.len()!=3 || (method!="get" && method!="post") ||
+            PgDefinition(ops,up,receiver)!=server || site<=facts[0].binding)
+            fail "pg sync bad registration"
+        handler=ops[route].args[2]
+        if (SyncAtom(ops[handler],"Variable",0)) {
+            named=PgDefinition(ops,up,handler)
+            if (named<0 || ops[named].kind!="AsyncFunction" || PgOuter(up,named)!=proc)
+                fail "pg sync unknown handler"
+            continue
+        }
+        verb="GET"
+        if (method=="post") verb="POST"
+        code+=syncHandler(ops,up,facts,site,verb)?
+        if (code.byte_len()>2097152) fail "pg sync generated source limit"
+        count+=1
+        for i in facts.len() {
+            if (facts[i].procedure==handler && facts[i].action=="query" && !facts[i].suspended) handled+=1
+        }
+    }
+    for i in facts.len() {
+        if (facts[i].action=="query" && !facts[i].suspended) handled-=1
+    }
+    if (!listening || count==0 || handled!=0) fail "pg sync unbound route"
+    return ok(code)
+}

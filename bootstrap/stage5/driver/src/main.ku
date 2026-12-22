@@ -1,0 +1,261 @@
+import { IsTaskClient, CompileTaskClient } from "./task_runtime.ku"
+import { Unit } from "./plan.ku"
+import { cli, fs, string } from "std"
+import { Real, Missing, Publish, Executable, Unlink } from "./host.ku"
+import { Full, Parent, Split } from "./common.ku"
+import { BindFileBase, EnableFileHeaders } from "./locator.ku"
+import { WriteUnits, Compile, Folder } from "./link.ku"
+import { StageNative } from "./interop.ku"
+import { ReaderProject } from "./frontend.ku"
+import { BuildCore } from "./core.ku"
+import { Application } from "./http_bundle.ku"
+import { Project, Snapshot, Order } from "./project.ku"
+import { Wrapper, Caller } from "./wrapper.ku"
+import { Plan, PlanWithReader, Display } from "./ir.ku"
+
+struct Options {
+    action: str
+    entry: str
+    root: str
+    output: str
+    cc: str
+    producer: str
+    probe: bool
+}
+
+fn environment(name: str, fallback: str): str! {
+    try {
+        return ok(cli.env(name)?)
+    } catch (issue) {
+        if (issue.code != "not_found") fail issue.message
+        return ok(fallback)
+    }
+}
+
+fn parse(args: [str]): Options! {
+    options = Options { action: "", entry: "", root: "", output: "", cc: "", producer: "", probe: false }
+    flags = true
+    consumed = false
+    for i in args.len() {
+        if (consumed) {
+            consumed = false
+            continue
+        }
+        word = args[i].clone()
+        if (flags && word == "--") {
+            flags = false
+            continue
+        }
+        if (flags && (word == "-h" || word == "--help")) {
+            options.action = "help"
+            return ok(options)
+        }
+        if (flags && word == "--host-check") {
+            options.probe = true
+            continue
+        }
+        if (flags && word.starts_with("-")) {
+            flag = word.clone()
+            value = ""
+            if (word.contains("=")) {
+                split = Split(word, "=")
+                flag = split[0].clone()
+                value = string.slice(word, flag.len() + 1, word.len())?
+            } else if (word.starts_with("-o") && word.len() > 2) {
+                flag = "-o"
+                value = string.slice(word, 2, word.len())?
+            } else {
+                if (i + 1 >= args.len()) fail "missing argument for " + flag
+                value = args[i + 1].clone()
+                consumed = true
+            }
+            if (value == "") fail "empty argument for " + flag
+            if (flag == "--producer") { options.producer = value }
+            else if (flag == "--root") { options.root = value }
+            else if (flag == "--cc") { options.cc = value }
+            else if (flag == "-o" || flag == "--output") { options.output = value }
+            else fail "unrecognized option " + flag
+        } else if (options.action == "") { options.action = word }
+        else if (options.entry == "") { options.entry = word }
+        else fail "unexpected argument " + word
+    }
+    if (options.action == "build-core") {
+        if (options.entry != "" || options.root != "") fail "build-core uses the installed frozen sources"
+        if (options.probe == (options.output != "")) fail "build-core requires either --host-check or -o"
+        if (options.output != "") {
+            options.output = Full(options.output)?
+            available = Missing(options.output)?
+            if (!available) fail "output already exists: " + options.output
+        }
+        if (options.cc == "") options.cc = environment("CC", "clang")?
+        return ok(options)
+    }
+    if (options.probe || options.producer != "") fail "--host-check and --producer require build-core"
+    if (options.action == "build-flow") {
+        if (options.entry != "" || options.root != "" || options.output == "") fail "build-flow requires -o and uses installed sources"
+        options.output = Full(options.output)?
+        available = Missing(options.output)?
+        if (!available) fail "output already exists: " + options.output
+        if (options.cc == "") options.cc = environment("CC", "cc")?
+        options.entry = "flow.ku"
+        return ok(options)
+    }
+    if (options.action != "check" && options.action != "ir" && options.action != "build" && options.action != "emit-c") {
+        fail "expected check, ir, emit-c, build, build-flow or build-core"
+    }
+    if ((options.action == "emit-c" || options.action == "build") != (options.output != "")) {
+        fail "only emit-c and build require -o"
+    }
+    if (options.output != "") {
+        options.output = Full(options.output)?
+        available = Missing(options.output)?
+        if (!available) fail "output already exists: " + options.output
+    }
+    if (options.entry == "") fail "missing entry"
+    path = Full(options.entry)?
+    root = Parent(path)?
+    if (options.root != "") root = Real(options.root)?
+    if (root != "/") root += "/"
+    if (!path.starts_with(root)) fail "entry must be inside the project root"
+    options.entry = string.slice(path, root.len(), path.len())?
+    options.root = root
+    if (options.cc == "" && options.action == "build") options.cc = environment("CC", "cc")?
+    return ok(options)
+}
+
+// Only called with a fresh, private directory. Never follow a link during
+// cleanup, including a link created by a failing C compiler.
+fn clean(dir: str, depth: int): null! {
+    if (depth > 260) fail "unexpected temporary directory depth"
+    for item in fs.read_dir(dir)? {
+        if (fs.is_dir(item)) { clean(item, depth + 1)? }
+        else if (fs.is_file(item)) { fs.remove_file(item)? }
+        else { Unlink(item)? }
+    }
+    fs.remove_empty_dir(dir)?
+    return ok(null)
+}
+
+fn publishApplication(&options: Options, &p: Project, &paths: [str], &units: [Unit], &order: [int], &stage: str): null! {
+    dest = stage.clone() + "/out"
+    fs.mkdir(dest)?
+    WriteUnits(dest, units, order, Caller(units))?
+    extra = StageNative(p.source,dest,units)?
+    if (options.action == "emit-c") {
+        Plan(p, paths, units, order, dest.clone() + "/link-plan.json")?
+        Publish(dest, options.output)?
+    } else {
+        // A program may have several filesystem providers. Bind one
+        // shared locator, and enable the POSIX interfaces per C unit.
+        bound = false
+        for i in order.len() {
+            at = order[i]
+            if (!units[at].builtin) continue
+            name = units[at].decl.symbol.clone()
+            // The compiler tool receives mode and module.ku in its caller's private cwd.
+            if (options.action != "build-flow" && (name == "KuBootstrapFsRead" || name == "KuBootstrapFsWrite" || name == "KuBootstrapFsMkdir" ||
+            name == "KuBootstrapFsWriteNew" || name == "KuBootstrapFsWritePair" || name == "KuBootstrapFsReadDir" ||
+            name == "KuBootstrapFsTempDir" || name == "KuBootstrapFsTempFile" ||
+            name == "KuBootstrapFsCopyNew" || name == "KuBootstrapFsMoveNew" ||
+            name == "KuBootstrapFsRemoveFile" || name == "KuBootstrapFsRemoveEmptyDir" ||
+            name == "KuBootstrapFsIsFile" || name == "KuBootstrapFsIsDir" || name == "KuBootstrapFsExists")) {
+                if (!bound) {
+                    BindFileBase(dest, Parent(p.core)? + "/runtime",
+                    options.root.clone() + options.entry.clone(), options.output)?
+                    bound = true
+                }
+                EnableFileHeaders(Folder(dest, i))?
+            }
+        }
+        if (options.action == "build-flow") {
+            // The manifest-bound inputs are checked by the core before lowering.
+            // Run the full IR check with the private result before publishing.
+            reader = stage.clone() + "/ku-flow"
+            Compile(dest, units.len()+extra, options.cc, reader, false)?
+            PlanWithReader(p, paths, units, order, "", reader)?
+            fs.move_new(reader, options.output.clone())?
+        } else {
+            if (IsTaskClient(units[0])) {
+                if (extra!=0 || paths.len()!=1 || units.len()!=1) fail "HTTP task requires a closed module"
+                CompileTaskClient(p.core,dest,Folder(dest,0)+"/unit.c",options.cc,options.output)?
+            } else Compile(dest, units.len()+extra, options.cc, options.output, false)?
+        }
+    }
+    return ok(null)
+}
+
+fn execute(&options: Options, &p: Project): null! {
+    if (options.action == "build-core") {
+        base = p.work.clone()
+        if (!options.probe) base = Parent(options.output)?
+        staging = fs.temp_dir(base)?
+        try {
+            BuildCore(p, options.cc, options.producer, staging, options.output, options.probe)?
+        } finally {
+            clean(staging, 0)?
+        }
+        return ok(null)
+    }
+    paths = Snapshot(p, options.entry, false)?
+    units = Application(p, paths)?
+    order = Order(units)?
+    if (options.action == "check" || options.action == "build") {
+        Plan(p, paths, units, order, "")?
+    }
+    if (options.action == "ir" || options.action == "check") {
+        for i in order.clone() { Wrapper(units[i], units, i == 0)? }
+        if (options.action == "check") return ok(null)
+        output = p.work.clone() + "/plan"
+        Plan(p, paths, units, order, output)?
+        Display(output)?
+    } else {
+        // Same-volume publication, with an exclusive final rename. An
+        // existing file or symlink is never overwritten, even on a race.
+        stage = fs.temp_dir(Parent(options.output)?)?
+        try {
+            publishApplication(options, p, paths, units, order, stage)?
+        } finally {
+            clean(stage, 0)?
+        }
+    }
+    return ok(null)
+}
+
+fn runInWorkspace(&options: Options, &bin: str, &core: str, &work: str): null! {
+    project = Project { bin: bin.clone(), core: core.clone(), root: options.root.clone(), work: work.clone(), source: work.clone() + "/source" }
+    if (options.action == "build-flow") project = ReaderProject(project)?
+    execute(options, project)?
+    return ok(null)
+}
+
+fn start(): null! {
+    options = parse(cli.args()?)?
+    if (options.action == "help") {
+        println("usage: ku-stage5 {check,ir,emit-c,build} ENTRY [--root DIR] [-o OUTPUT] [--cc CC]")
+        println("       ku-stage5 build-flow -o FILE [--cc CC]")
+        println("       ku-stage5 build-core (--host-check | -o DIR) [--producer FILE] [--cc CC]")
+        println("The entry directory is the default root. emit-c and build require a new output path.")
+        return ok(null)
+    }
+    bin = Parent(Executable()?)?
+    core = Parent(bin)? + "/bootstrap/stage5/core"
+    if (options.action == "build-core") options.root = core.clone() + "/bootstrap/"
+    base = environment("TMPDIR", "/tmp")?
+    if (base == "") base = "/tmp"
+    work = fs.temp_dir(Real(base)?)?
+    try {
+        runInWorkspace(options, bin, core, work)?
+    } finally {
+        clean(work, 0)?
+    }
+    return ok(null)
+}
+
+fn main(): null! {
+    try {
+        start()?
+    } catch (issue) {
+        fail "ku-stage5: " + issue.message
+    }
+    return ok(null)
+}

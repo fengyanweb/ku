@@ -293,7 +293,8 @@ fn main() {
         "the genuine outer capture must be forwarded:\n{text}"
     );
     assert!(
-        !text.contains("cell_new fresh") && text.contains("let fresh: unknown = 34"),
+        !text.contains("cell_new fresh")
+            && text.contains("let fresh: __ku_value = __ku_union_inject(34)"),
         "a closure-local assignment must not box a later outer homonym:\n{text}"
     );
     assert!(

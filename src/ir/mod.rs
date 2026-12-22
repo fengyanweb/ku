@@ -16,6 +16,8 @@ use crate::{
 };
 
 mod borrow;
+#[cfg(test)]
+mod borrow_roots;
 mod budget;
 pub(crate) mod input;
 use budget::{LowerBudget, LowerLimits};
@@ -37,6 +39,7 @@ mod optional_field;
 pub mod task;
 /// Experimental bounded source Task lowering, distinct from synchronous IR.
 pub mod task_lower;
+pub(crate) mod union;
 pub use borrow::verify_borrow_contract;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -363,10 +366,21 @@ fn ir_expr_is_place(expr: &IrExpr) -> bool {
 
 /// A fresh root created while evaluating this call must outlive its borrowed
 /// projection, but not an argument evaluation that exits through `?`.
-fn borrow_temporary_owner(expr: &IrExpr, first_argument_temp: usize) -> Option<&IrExpr> {
+fn borrow_temporary_owner<'a>(
+    expr: &'a IrExpr,
+    first_argument_temp: usize,
+    index_roots: &'a HashMap<TempId, Option<IrExpr>>,
+) -> Option<&'a IrExpr> {
     let mut owner = expr;
     while let IrExprKind::Field { target, .. } | IrExprKind::Index { target, .. } = &owner.kind {
         owner = target;
+    }
+    // A materialized array lookup copies a header, not the element's ownership.
+    // Its source may be an earlier argument or an outer call's temporary.
+    if let IrExprKind::Temp(id) = owner.kind {
+        if let Some(root) = index_roots.get(&id) {
+            owner = root.as_ref()?;
+        }
     }
     match owner.kind {
         IrExprKind::Temp(id) if id.0 >= first_argument_temp && ir_type_is_owned(&owner.ty) => {
@@ -418,7 +432,7 @@ fn ir_type_is_owned(ty: &IrType) -> bool {
         IrType::Nullable(inner) => ir_type_is_owned(inner),
         // Native Time/Duration are tagged, by-value pairs, distinct from
         // dynamic objects and carrying no heap ownership.
-        IrType::Named(name) => name != TIME_TYPE && name != DURATION_TYPE,
+        IrType::Named(name) => name != TIME_TYPE && name != DURATION_TYPE && !union::copy_sum(ty),
         _ => false,
     }
 }
@@ -479,6 +493,18 @@ fn async_signature_placeholder(span: Span) -> Vec<Stmt> {
     }]
 }
 
+pub(crate) fn lower_sync_with_fields(
+    program: &Program,
+    fields: crate::checker::NativeFieldFacts,
+) -> KuResult<IrProgram> {
+    lower_program_mode(
+        program,
+        Rc::new(RefCell::new(LowerBudget::new(LowerLimits::default()))),
+        None,
+        Rc::new(fields),
+    )
+}
+
 fn lower_program_with_budget(
     program: &Program,
     budget: Rc<RefCell<LowerBudget>>,
@@ -498,7 +524,8 @@ fn lower_program_mode(
             "async/await is not supported by IR/native lowering yet",
         )?;
     }
-    let specialized = monomorph::specialize(program)?;
+    let mut fields = fields;
+    let specialized = monomorph::specialize_with_fields(program, Some(&mut fields))?;
     let program = specialized.as_ref().unwrap_or(program);
     let mut layouts = lower_layouts(program);
     let mut signatures = HashMap::new();
@@ -540,21 +567,41 @@ fn lower_program_mode(
     // `Closure { ret: void }` the C backend cannot emit. The checker already
     // infers unannotated returns, so this keeps native == checker (rule 8).
     //
-    // Each unannotated body is lowered once in a throwaway probe (Unknown seed,
+    // Lower each unannotated body in a throwaway probe (Unknown seed,
     // like a closure literal, so `try`/`finally` return slots are still created)
     // and the first concrete `return` type is recovered. Non-resource probe
     // failures and value-less bodies retain the previous `void` fallback.
     // Resource refusal is sticky and aborts before real lowering repeats it.
-    // Functions are visited in source
-    // order and their signatures updated in place, so a later function that
-    // returns an earlier one's result sees the inferred type.
-    for item in &program.items {
-        let Item::Function(function) = item else {
-            continue;
-        };
-        if function.return_type.is_some() {
+    // A forward reference can still have the provisional void ABI. Observe
+    // such uses in the original probe, including through aliases and lifted
+    // bodies. Only re-probe dependents of pending declarations. Edges
+    // use dense top-level FunctionIds, never lifted ids or names alone.
+    let declarations: Vec<_> = program
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Function(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    // Postorder handles forward references without repeatedly probing a
+    // whole chain. In recursive components a caller may already be resolved
+    // when a callee gets its first concrete return ABI. Revisit only those
+    // callers on changes, using the same lowering budget as the initial pass.
+    let mut callers = vec![Vec::new(); declarations.len()];
+    let mut revisions = vec![0usize; declarations.len()];
+    let mut work: Vec<_> = (0..declarations.len()).rev().collect();
+    let mut visiting = vec![false; declarations.len()];
+    let mut resolved: Vec<_> = declarations
+        .iter()
+        .map(|f| f.return_type.is_some())
+        .collect();
+    while let Some(index) = work.pop() {
+        if resolved[index] {
             continue;
         }
+        let function = declarations[index];
+        let mut pending = Vec::new();
         let saved_id = next_function_id.get();
         let inferred = {
             let throwaway_lifted: Rc<RefCell<Vec<IrFunction>>> = Rc::new(RefCell::new(Vec::new()));
@@ -567,7 +614,12 @@ fn lower_program_mode(
                 budget.clone(),
                 function.span,
             )?;
-            probe.mixed_async = mixed_async.clone();
+            // Probe-only nested handlers must not escape into real lowering.
+            probe.mixed_async = mixed_async.as_ref().map(|_| Rc::default());
+            if !visiting[index] {
+                probe.pending_signatures = Some(Rc::default());
+            }
+            probe.inferred_closure_returns = Some(Vec::new());
             probe.native_fields = fields.clone();
             if let Some(sig) = signatures.get(&function.name) {
                 budget
@@ -581,6 +633,9 @@ fn lower_program_mode(
             // Inference may retain its old unsupported-type fallback, but must
             // never swallow a resource refusal and repeat expensive lowering.
             budget.borrow().check()?;
+            if let Some(dependencies) = &probe.pending_signatures {
+                pending = dependencies.take();
+            }
             if probe_result.is_ok() {
                 // Fold the body's `return <value>` types the way the checker's
                 // merge_return_types does: `null` is the identity element, so a
@@ -617,6 +672,23 @@ fn lower_program_mode(
                     found = value.ty.clone();
                     break;
                 }
+                if matches!(found, IrType::Void | IrType::Null) {
+                    // A finally slot with an Unknown seed can hide the
+                    // actual return type. Inspect source returns on live
+                    // blocks only, excluding synthetic timeout zeroes.
+                    let observed = probe.inferred_closure_returns.unwrap_or_default();
+                    if !observed.is_empty() {
+                        let live = reachable_block_ids(&probe.blocks);
+                        for (block, ty) in observed {
+                            if live.contains(&block)
+                                && !matches!(ty, IrType::Null | IrType::Void | IrType::Unknown)
+                            {
+                                found = ty;
+                                break;
+                            }
+                        }
+                    }
+                }
                 found
             } else {
                 IrType::Void
@@ -626,94 +698,157 @@ fn lower_program_mode(
         // so the real lowering re-allocates identical ids; the probe's lifted
         // bodies and blocks are dropped.
         next_function_id.set(saved_id);
-        if inferred != IrType::Void {
-            if let Some(sig) = signatures.get_mut(&function.name) {
-                sig.returns = inferred;
+        if !visiting[index] {
+            visiting[index] = true;
+            pending.retain(|id| {
+                declarations
+                    .get(id.0)
+                    .is_some_and(|f| f.return_type.is_none())
+            });
+            pending.sort_unstable_by_key(|id| id.0);
+            pending.dedup();
+            for id in &pending {
+                callers[id.0].push(index);
+            }
+            pending.retain(|id| !resolved[id.0] && !visiting[id.0]);
+            if !pending.is_empty() {
+                work.push(index);
+                work.extend(pending.into_iter().rev().map(|id| id.0));
+                continue;
             }
         }
+        let sig = signatures
+            .get_mut(&function.name)
+            .ok_or_else(|| KuError::runtime("missing function signature", function.span))?;
+        if sig.returns != inferred {
+            // Reject a recursively expanding type rather than emitting a
+            // stale signature. Self references also have to reach a fixed point.
+            borrow::check_type(&inferred)?;
+            revisions[index] += 1;
+            if revisions[index] > declarations.len().saturating_add(1) {
+                return Err(KuError::runtime(
+                    "recursive return type does not converge",
+                    function.span,
+                ));
+            }
+            sig.returns = inferred;
+            resolved[index] = true;
+            for &caller in &callers[index] {
+                if resolved[caller] {
+                    resolved[caller] = false;
+                    work.push(caller);
+                }
+            }
+            continue;
+        }
+        resolved[index] = true;
     }
 
-    let mut functions = Vec::new();
-    for item in &program.items {
-        if let Item::Function(function) = item {
-            let signature = signatures
-                .get(&function.name)
-                .ok_or_else(|| KuError::runtime("missing function signature", function.span))?;
-            budget
-                .borrow_mut()
-                .spend(function.params.len(), function.span)?;
-            let params = function
-                .params
-                .iter()
-                .zip(signature.params.iter())
-                .map(|(param, ty)| IrParam {
-                    name: param.name.clone(),
-                    ty: ty.clone(),
-                    mode: param.mode,
-                })
-                .collect::<Vec<_>>();
-            let mut lower = FunctionLowerer::new(
-                &signatures,
-                &layouts,
-                signature.returns.clone(),
-                next_function_id.clone(),
-                lifted_functions.clone(),
-                budget.clone(),
-                function.span,
-            )?;
-            lower.mixed_async = mixed_async.clone();
-            lower.native_fields = fields.clone();
-            for param in &params {
-                lower.locals.insert(param.name.clone(), param.ty.clone());
-            }
-            if let Some(handlers) = mixed_async.as_ref().filter(|_| function.is_async) {
-                handlers.borrow_mut().push(MixedAsyncHandler {
-                    declaration: function.clone(),
+    // Direct arithmetic on a numeric sum can produce either an integer or
+    // a float. Preserve that runtime tag across annotated call boundaries.
+    let callbacks = Rc::new(RefCell::new(union::CallbackRules::default()));
+    let mut numeric_sites: HashMap<String, union::Sites> = HashMap::new();
+    let functions = loop {
+        let mut locals_changed = false;
+        let seed = next_function_id.get();
+        let prior_handlers = mixed_async.as_ref().map_or(0, |h| h.borrow().len());
+        let mut functions = Vec::new();
+        for item in &program.items {
+            if let Item::Function(function) = item {
+                let signature = signatures
+                    .get(&function.name)
+                    .ok_or_else(|| KuError::runtime("missing function signature", function.span))?;
+                budget
+                    .borrow_mut()
+                    .spend(function.params.len(), function.span)?;
+                let params = function
+                    .params
+                    .iter()
+                    .zip(signature.params.iter())
+                    .map(|(param, ty)| IrParam {
+                        name: param.name.clone(),
+                        ty: ty.clone(),
+                        mode: param.mode,
+                    })
+                    .collect::<Vec<_>>();
+                let mut lower = FunctionLowerer::new(
+                    &signatures,
+                    &layouts,
+                    signature.returns.clone(),
+                    next_function_id.clone(),
+                    lifted_functions.clone(),
+                    budget.clone(),
+                    function.span,
+                )?;
+                lower.mixed_async = mixed_async.clone();
+                lower.native_fields = fields.clone();
+                let sites = numeric_sites.entry(function.name.clone()).or_default();
+                let previous = sites.borrow().len();
+                lower.numeric_locals.begin(sites.clone());
+                lower.numeric_locals.callbacks = Some(callbacks.clone());
+                for param in &params {
+                    lower.locals.insert(param.name.clone(), param.ty.clone());
+                }
+                if let Some(handlers) = mixed_async.as_ref().filter(|_| function.is_async) {
+                    handlers.borrow_mut().push(MixedAsyncHandler {
+                        declaration: function.clone(),
+                        captures: Vec::new(),
+                    });
+                    lower.lower_block_body(
+                        "entry",
+                        &async_signature_placeholder(function.span),
+                        &function.params,
+                    )?;
+                } else {
+                    lower.lower_block_body("entry", &function.body, &function.params)?;
+                }
+                locals_changed |= sites.borrow().len() != previous;
+                functions.push(IrFunction {
+                    id: signature.id,
+                    name: function.name.clone(),
+                    params,
+                    return_type: signature.returns.clone(),
+                    blocks: lower.blocks,
+                    is_closure_body: false,
                     captures: Vec::new(),
                 });
-                lower.lower_block_body(
-                    "entry",
-                    &async_signature_placeholder(function.span),
-                    &function.params,
-                )?;
-            } else {
-                lower.lower_block_body("entry", &function.body, &function.params)?;
             }
-            functions.push(IrFunction {
-                id: signature.id,
-                name: function.name.clone(),
-                params,
-                return_type: signature.returns.clone(),
-                blocks: lower.blocks,
-                is_closure_body: false,
-                captures: Vec::new(),
-            });
         }
-    }
-    functions.append(&mut lifted_functions.borrow_mut());
+        functions.append(&mut lifted_functions.borrow_mut());
+        if !union::refine_numeric(&functions, &mut signatures, &mut callbacks.borrow_mut())
+            && !locals_changed
+        {
+            break functions;
+        }
+        next_function_id.set(seed);
+        if let Some(h) = &mixed_async {
+            h.borrow_mut().truncate(prior_handlers);
+        }
+    };
     input::register_layouts(&functions, &mut layouts);
-    let program = IrProgram { functions, layouts };
+    let mut program = IrProgram { functions, layouts };
+    union::register(&mut program)?;
     verify_borrow_contract(&program)?;
     Ok(program)
 }
 
 pub fn optimize_program(program: &IrProgram) -> IrProgram {
-    IrProgram {
-        functions: program.functions.iter().map(optimize_function).collect(),
-        layouts: program.layouts.clone(),
-    }
+    optimize_owned_program(program.clone())
 }
 
-fn optimize_function(function: &IrFunction) -> IrFunction {
-    let mut optimized = function.clone();
-    for block in &mut optimized.blocks {
-        for inst in &mut block.instructions {
-            optimize_inst(inst);
+/// CLI lowering transfers the IR to the optimizer. Reuse the block, layout
+/// and expression storage instead of holding two full trees through codegen.
+pub(crate) fn optimize_owned_program(mut program: IrProgram) -> IrProgram {
+    for function in &mut program.functions {
+        for block in &mut function.blocks {
+            for inst in &mut block.instructions {
+                optimize_inst(inst);
+            }
+            optimize_terminator(&mut block.terminator);
         }
-        optimize_terminator(&mut block.terminator);
+        remove_unreachable_blocks(function);
     }
-    remove_unreachable_blocks(&mut optimized);
-    optimized
+    program
 }
 
 fn optimize_inst(inst: &mut IrInst) {
@@ -726,14 +861,14 @@ fn optimize_inst(inst: &mut IrInst) {
         | IrInst::Expr(value)
         | IrInst::Fail(value)
         | IrInst::Panic(value) => {
-            *value = optimize_expr(value.clone());
+            optimize_expr(value);
         }
         IrInst::CellNew { init, .. } => {
-            *init = optimize_expr(init.clone());
+            optimize_expr(init);
         }
         IrInst::CellStore { cell, value } => {
-            *cell = optimize_expr(cell.clone());
-            *value = optimize_expr(value.clone());
+            optimize_expr(cell);
+            optimize_expr(value);
         }
         IrInst::BeginTry { .. }
         | IrInst::EndTry
@@ -751,19 +886,19 @@ fn optimize_terminator(terminator: &mut IrTerminator) {
             then_block,
             else_block,
         } => {
-            *condition = optimize_expr(condition.clone());
+            optimize_expr(condition);
             if let Some(value) = bool_literal_value(condition) {
                 *terminator = IrTerminator::Jump(if value { *then_block } else { *else_block });
             }
         }
         IrTerminator::ForEach { iterable, .. } => {
-            *iterable = optimize_expr(iterable.clone());
+            optimize_expr(iterable);
         }
         IrTerminator::ResultBranch { result, .. }
         | IrTerminator::JumpErr { result, .. }
         | IrTerminator::PropagateErr(result)
         | IrTerminator::Return(Some(result)) => {
-            *result = optimize_expr(result.clone());
+            optimize_expr(result);
         }
         IrTerminator::Next
         | IrTerminator::Jump(_)
@@ -774,108 +909,59 @@ fn optimize_terminator(terminator: &mut IrTerminator) {
     }
 }
 
-fn optimize_expr(expr: IrExpr) -> IrExpr {
-    match expr.kind {
+fn optimize_expr(expr: &mut IrExpr) {
+    match &mut expr.kind {
         IrExprKind::Unary { op, expr: inner } => {
-            let inner = optimize_expr(*inner);
-            fold_unary(op, inner).unwrap_or_else(|inner| IrExpr {
-                ty: expr.ty,
-                kind: IrExprKind::Unary {
-                    op,
-                    expr: Box::new(inner),
-                },
-            })
-        }
-        IrExprKind::Binary { left, op, right } => {
-            let left = optimize_expr(*left);
-            let right = optimize_expr(*right);
-            if let Some(folded) = fold_binary(&left, op, &right) {
-                folded
-            } else {
-                IrExpr {
-                    ty: expr.ty,
-                    kind: IrExprKind::Binary {
-                        left: Box::new(left),
-                        op,
-                        right: Box::new(right),
-                    },
-                }
+            optimize_expr(inner);
+            let replacement = match op {
+                UnaryOp::Negate => int_literal_value(inner)
+                    .and_then(i64::checked_neg)
+                    .map(int_literal),
+                UnaryOp::Not => bool_literal_value(inner).map(|v| bool_literal(!v)),
+            };
+            if let Some(folded) = replacement {
+                *expr = folded;
             }
         }
-        IrExprKind::Call { callee, args, kind } => IrExpr {
-            ty: expr.ty,
-            kind: IrExprKind::Call {
-                callee: Box::new(optimize_expr(*callee)),
-                args: args.into_iter().map(optimize_expr).collect(),
-                kind,
-            },
-        },
-        IrExprKind::Array(values) => IrExpr {
-            ty: expr.ty,
-            kind: IrExprKind::Array(values.into_iter().map(optimize_expr).collect()),
-        },
-        IrExprKind::Index { target, index } => IrExpr {
-            ty: expr.ty,
-            kind: IrExprKind::Index {
-                target: Box::new(optimize_expr(*target)),
-                index: Box::new(optimize_expr(*index)),
-            },
-        },
-        IrExprKind::Field { target, name } => IrExpr {
-            ty: expr.ty,
-            kind: IrExprKind::Field {
-                target: Box::new(optimize_expr(*target)),
-                name,
-            },
-        },
-        IrExprKind::StructLiteral { name, fields } => IrExpr {
-            ty: expr.ty,
-            kind: IrExprKind::StructLiteral {
-                name,
-                fields: fields
-                    .into_iter()
-                    .map(|(name, value)| (name, optimize_expr(value)))
-                    .collect(),
-            },
-        },
-        IrExprKind::TryUnwrap(value) => IrExpr {
-            ty: expr.ty,
-            kind: IrExprKind::TryUnwrap(Box::new(optimize_expr(*value))),
-        },
-        IrExprKind::CellLoad(inner) => IrExpr {
-            ty: expr.ty,
-            kind: IrExprKind::CellLoad(Box::new(optimize_expr(*inner))),
-        },
-        IrExprKind::Borrow(inner) => IrExpr {
-            ty: expr.ty,
-            kind: IrExprKind::Borrow(Box::new(optimize_expr(*inner))),
-        },
+        IrExprKind::Binary { left, op, right } => {
+            optimize_expr(left);
+            optimize_expr(right);
+            if let Some(folded) = fold_binary(left, *op, right) {
+                *expr = folded;
+            }
+        }
+        IrExprKind::Call { callee, args, .. } => {
+            optimize_expr(callee);
+            for arg in args {
+                optimize_expr(arg);
+            }
+        }
+        IrExprKind::Array(values) => {
+            for value in values {
+                optimize_expr(value);
+            }
+        }
+        IrExprKind::Index { target, index } => {
+            optimize_expr(target);
+            optimize_expr(index);
+        }
+        IrExprKind::Field { target, .. }
+        | IrExprKind::TryUnwrap(target)
+        | IrExprKind::CellLoad(target)
+        | IrExprKind::Borrow(target) => optimize_expr(target),
+        IrExprKind::StructLiteral { fields, .. } => {
+            for (_, value) in fields {
+                optimize_expr(value);
+            }
+        }
         IrExprKind::Literal(_)
         | IrExprKind::BorrowedParam(_)
         | IrExprKind::BorrowedTemp(_)
         | IrExprKind::Local(_)
         | IrExprKind::Temp(_)
         | IrExprKind::MakeClosure { .. }
-        | IrExprKind::CapturedCell(_) => expr,
+        | IrExprKind::CapturedCell(_) => {}
     }
-}
-
-fn fold_unary(op: UnaryOp, expr: IrExpr) -> Result<IrExpr, IrExpr> {
-    match op {
-        UnaryOp::Negate => {
-            if let Some(value) = int_literal_value(&expr) {
-                if let Some(value) = value.checked_neg() {
-                    return Ok(int_literal(value));
-                }
-            }
-        }
-        UnaryOp::Not => {
-            if let Some(value) = bool_literal_value(&expr) {
-                return Ok(bool_literal(!value));
-            }
-        }
-    }
-    Err(expr)
 }
 
 fn fold_binary(left: &IrExpr, op: BinaryOp, right: &IrExpr) -> Option<IrExpr> {
@@ -1286,7 +1372,9 @@ struct FunctionLowerer<'a> {
     native_fields: Rc<crate::checker::NativeFieldFacts>,
     return_type: IrType,
     inferred_closure_returns: Option<Vec<(BlockId, IrType)>>,
+    pending_signatures: Option<Rc<RefCell<Vec<FunctionId>>>>,
     locals: HashMap<String, IrType>,
+    numeric_locals: union::NumericLocals,
     borrowed_params: HashSet<String>,
     /// Source spellings resolve to unique C/IR names while a lexical binding is
     /// visible. The type table keeps emitted bindings for place/cleanup typing.
@@ -1304,6 +1392,9 @@ struct FunctionLowerer<'a> {
     /// Declaration order, including temporary owners. The C emitter applies
     /// its final owning/borrowed classification to cleanup markers.
     scope_owners: Vec<String>,
+    /// Sparse, flattened roots for shallow indexed temps. None denotes a
+    /// projection from a binding or loan with no temporary to release here.
+    index_roots: HashMap<TempId, Option<IrExpr>>,
     pending_borrow_temporaries: Vec<PendingBorrowTemporary>,
     pattern_bindings: HashMap<String, IrExpr>,
     /// Program-global FunctionId allocator, shared between the top-level lowerer
@@ -1462,7 +1553,9 @@ impl<'a> FunctionLowerer<'a> {
             native_fields: Default::default(),
             return_type,
             inferred_closure_returns: None,
+            pending_signatures: None,
             locals: HashMap::new(),
+            numeric_locals: Default::default(),
             borrowed_params: HashSet::new(),
             local_names: HashMap::new(),
             local_scopes: Vec::new(),
@@ -1479,6 +1572,7 @@ impl<'a> FunctionLowerer<'a> {
             cleanup_attempts: Vec::new(),
             loops: Vec::new(),
             scope_owners: Vec::new(),
+            index_roots: HashMap::new(),
             pending_borrow_temporaries: Vec::new(),
             pattern_bindings: HashMap::new(),
             next_function_id,
@@ -1656,6 +1750,26 @@ impl<'a> FunctionLowerer<'a> {
         self.with_local_scope(|lower| lower.lower_statements(body))
     }
 
+    fn lower_compound(&mut self, op: BinaryOp, left: IrExpr, right: IrExpr) -> KuResult<IrExpr> {
+        if let Some((opcode, ty)) = union::numeric(op, &left.ty, &right.ty) {
+            let stored = left.ty.clone();
+            let value = self.emit_temp(intrinsic_expr(
+                "__ku_union_math",
+                vec![opcode, left, right],
+                ty,
+            ))?;
+            return Ok(nullable::coerce(value, Some(&stored)));
+        }
+        self.emit_temp(IrExpr {
+            ty: binary_type(op, &left.ty, &right.ty),
+            kind: IrExprKind::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            },
+        })
+    }
+
     fn lower_stmt(&mut self, stmt: &Stmt) -> KuResult<()> {
         self.budget.borrow_mut().spend(1, self.span)?;
         match stmt {
@@ -1667,14 +1781,28 @@ impl<'a> FunctionLowerer<'a> {
                 ..
             } => {
                 let span = value.span;
-                let declared = ty.as_ref().map(|ty| lower_type(ty, self.layouts));
+                let declared = ty
+                    .as_ref()
+                    .map(|ty| self.numeric_locals.binding(lower_type(ty, self.layouts)));
                 let value = self.lower_expr_with_expected(value, declared.as_ref())?;
-                let ty = declared.unwrap_or_else(|| value.ty.clone());
+                let value = if declared == Some(IrType::Float) {
+                    self.numeric_locals.initializer(name, *stmt_span, value)
+                } else {
+                    value
+                };
+                let ty = declared
+                    .filter(|t| *t != IrType::Float || !union::copy_sum(&value.ty))
+                    .unwrap_or_else(|| value.ty.clone());
+                let track = ty == IrType::Float;
                 if self.binding_is_boxed(name, *stmt_span) {
                     self.push_cell_new(name.clone(), ty, value, span)?;
                 } else {
                     let name = self.define_local(name, ty.clone());
                     emit_ir_instruction!(self, IrInst::Let { name, ty, value });
+                }
+                if track {
+                    let ir_name = self.local_ir_name(name).to_owned();
+                    self.numeric_locals.remember(name, *stmt_span, &ir_name);
                 }
             }
             Stmt::Assign {
@@ -1714,6 +1842,9 @@ impl<'a> FunctionLowerer<'a> {
                 // prevents a later target-side effect from changing a local/field
                 // that the RHS merely referenced.
                 let value = self.emit_temp(value)?;
+                if self.lower_nested_object_write(target, &value)? {
+                    return Ok(());
+                }
                 let target = self.lower_lvalue(target)?;
                 let value = nullable::coerce(value, Some(&self.lvalue_read_expr(&target).ty));
                 emit_ir_instruction!(self, IrInst::Store { target, value });
@@ -1726,6 +1857,9 @@ impl<'a> FunctionLowerer<'a> {
                 // its indexes are resolved exactly once.
                 let right = self.lower_expr(value)?;
                 let right = self.emit_temp(right)?;
+                if self.lower_object_compound(target, *op, &right)? {
+                    return Ok(());
+                }
                 if let AssignTarget::Variable(name) = target {
                     if *op == BinaryOp::Add
                         && right.ty == IrType::Str
@@ -1756,14 +1890,7 @@ impl<'a> FunctionLowerer<'a> {
                             kind: IrExprKind::CellLoad(Box::new(cell.clone())),
                             ty: inner,
                         };
-                        let value = self.emit_temp(IrExpr {
-                            ty: binary_type(*op, &left.ty, &right.ty),
-                            kind: IrExprKind::Binary {
-                                left: Box::new(left),
-                                op: *op,
-                                right: Box::new(right),
-                            },
-                        })?;
+                        let value = self.lower_compound(*op, left, right)?;
                         emit_ir_instruction!(self, IrInst::CellStore { cell, value });
                         return Ok(());
                     }
@@ -1777,14 +1904,7 @@ impl<'a> FunctionLowerer<'a> {
                     // it before arithmetic/store, including signal exits.
                     left = self.emit_temp(left)?;
                 }
-                let value = self.emit_temp(IrExpr {
-                    ty: binary_type(*op, &left.ty, &right.ty),
-                    kind: IrExprKind::Binary {
-                        left: Box::new(left),
-                        op: *op,
-                        right: Box::new(right),
-                    },
-                })?;
+                let value = self.lower_compound(*op, left, right)?;
                 emit_ir_instruction!(self, IrInst::Store { target, value });
             }
             Stmt::DestructureAssign {
@@ -1916,7 +2036,8 @@ impl<'a> FunctionLowerer<'a> {
                 self.current.terminator = self.return_terminator(value)?;
             }
             Stmt::Print { value, .. } => {
-                let mut value = self.lower_expr(value)?;
+                let value = self.lower_unconstrained(value)?;
+                let mut value = self.procedure_operand(value, None)?;
                 if value.ty == IrType::Named(HTTP_RESPONSE_TYPE.into()) {
                     value = self.emit_temp(intrinsic_expr(
                         "__ku_http_response_public_value",
@@ -1926,8 +2047,9 @@ impl<'a> FunctionLowerer<'a> {
                 }
                 emit_ir_instruction!(self, IrInst::Print(value));
             }
-            Stmt::Expr { expr: value, .. } => {
-                let value = self.lower_expr(value)?;
+            Stmt::Expr { expr, .. } => {
+                let value = self.lower_unconstrained(expr)?;
+                let value = self.project_object_operand(expr, value)?;
                 let needs_safepoint = ir_expr_needs_post_call_safepoint(&value);
                 let needs_sync_guard = ir_expr_needs_sync_guard(&value);
                 emit_ir_instruction!(self, IrInst::Expr(value));
@@ -2238,6 +2360,14 @@ impl<'a> FunctionLowerer<'a> {
     }
 
     fn record_scope_owner(&mut self, instruction: &IrInst) {
+        if let IrInst::Temp { id, ty, value } = instruction {
+            if matches!(value.kind, IrExprKind::Index { .. }) && ir_type_is_owned(ty) {
+                // Record provenance at the definition, preserving evaluation
+                // order and bounds checks even when a later argument fails.
+                let root = borrow_temporary_owner(value, 0, &self.index_roots).cloned();
+                self.index_roots.insert(*id, root);
+            }
+        }
         let name = match instruction {
             IrInst::Temp { id, ty, .. } | IrInst::BindOk { id, ty, .. } if ir_type_is_owned(ty) => {
                 format!("%t{}", id.0)
@@ -3141,6 +3271,107 @@ impl<'a> FunctionLowerer<'a> {
         })
     }
 
+    fn comparison_needs_context(expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Array(items) => {
+                items.is_empty() || items.iter().any(Self::comparison_needs_context)
+            }
+            ExprKind::Call { callee, args } if args.len() == 1 => {
+                matches!(&callee.kind, ExprKind::Variable(name) if name == "err"
+                    || (name == "ok" && Self::comparison_needs_context(&args[0])))
+            }
+            _ => false,
+        }
+    }
+
+    // Learn a missing element or success type without executing the RHS or
+    // changing operand evaluation order. An untyped peer supplies no evidence.
+    fn comparison_context(&self, expr: &Expr) -> Option<IrType> {
+        match &expr.kind {
+            ExprKind::Array(items) => items
+                .iter()
+                .find_map(|item| self.comparison_context(item))
+                .map(|ty| IrType::Array(Box::new(ty))),
+            ExprKind::Call { callee, args }
+                if args.len() == 1
+                    && matches!(&callee.kind, ExprKind::Variable(name) if name == "ok"
+                        && !self.signatures.contains_key(name)
+                        && self.static_place_type(callee).is_none()) =>
+            {
+                Some(IrType::Result(Box::new(self.comparison_context(&args[0])?)))
+            }
+            _ => self
+                .borrow_projection_type(expr)
+                .filter(|ty| *ty != IrType::Unknown),
+        }
+    }
+
+    // Both sides may lack a concrete payload (e.g. [] == [[]] or two
+    // failures). Unify only the constructors. Null occupies an unused slot
+    // until a nested constructor refines it. No active value may enter a
+    // placeholder, and the normal lowering still evaluates every argument.
+    fn vacant_comparison_shape(&self, expr: &Expr, slot: &mut IrType) -> bool {
+        match &expr.kind {
+            ExprKind::Array(items) => {
+                if *slot == IrType::Null {
+                    *slot = IrType::Array(Box::new(IrType::Null));
+                }
+                let IrType::Array(inner) = slot else {
+                    return false;
+                };
+                items
+                    .iter()
+                    .all(|item| self.vacant_comparison_shape(item, inner))
+            }
+            ExprKind::Call { callee, args } if args.len() == 1 => {
+                let ExprKind::Variable(name) = &callee.kind else {
+                    return false;
+                };
+                if !matches!(name.as_str(), "ok" | "err")
+                    || self.signatures.contains_key(name)
+                    || self.static_place_type(callee).is_some()
+                {
+                    return false;
+                }
+                if *slot == IrType::Null {
+                    *slot = IrType::Result(Box::new(IrType::Null));
+                }
+                let IrType::Result(inner) = slot else {
+                    return false;
+                };
+                name == "err" || self.vacant_comparison_shape(&args[0], inner)
+            }
+            _ => false,
+        }
+    }
+
+    fn captured_comparison_operand(&self, expr: &IrExpr) -> bool {
+        let place = match &expr.kind {
+            IrExprKind::Call {
+                kind: IrCallKind::Intrinsic(name),
+                args,
+                ..
+            } if name == "__ku_nullable_get" && args.len() == 1 => &args[0],
+            _ => expr,
+        };
+        if !matches!(place.kind, IrExprKind::CellLoad(_)) || !ir_type_is_owned(&expr.ty) {
+            return false;
+        }
+        match &expr.ty {
+            IrType::Array(_) | IrType::Result(_) | IrType::Nullable(_) => true,
+            IrType::Named(name) => {
+                name == "__ku_object"
+                    || enum_type_name(name).is_some()
+                    || self
+                        .layouts
+                        .structs
+                        .iter()
+                        .any(|layout| &layout.name == name)
+            }
+            _ => false,
+        }
+    }
+
     fn object_record_field_read(&self, target: &IrExpr, name: &str) -> Option<IrExpr> {
         if !matches!(&target.ty,IrType::Named(marker) if matches!(marker.as_str(),"__ku_calendar_date"|"__ku_calendar_parts"|"__ku_http_client_config"))
         {
@@ -3407,10 +3638,11 @@ impl<'a> FunctionLowerer<'a> {
             remaining_effects -= usize::from(has_effects);
             let view = modes.and_then(|m| m.get(index)) == Some(&ParamMode::View);
             let mut deferred_safepoint = false;
+            let parameter = expected.and_then(|params| params.get(index));
             let mut value = if view {
                 self.lower_borrow_argument(
                     arg,
-                    expected.and_then(|params| params.get(index)),
+                    parameter,
                     &mut deferred_safepoint,
                     allow_request_string_projection,
                 )?
@@ -3440,7 +3672,9 @@ impl<'a> FunctionLowerer<'a> {
                 {
                     value = self.emit_temp(value)?;
                 }
-                if let Some(owner) = borrow_temporary_owner(&value, first_argument_temp) {
+                if let Some(owner) =
+                    borrow_temporary_owner(&value, first_argument_temp, &self.index_roots)
+                {
                     if !self
                         .pending_borrow_temporaries
                         .iter()
@@ -3462,8 +3696,21 @@ impl<'a> FunctionLowerer<'a> {
                     // only after registration so timeout-finally also drops it.
                     self.emit_safepoint()?;
                 }
+                // A borrowed sum is a stack view of the original argument.
+                // Stage the owner above, never move its string into a temporary.
+                let ty = if let Some(expected) = parameter.filter(|ty| {
+                    union::needs_tag(&value.ty, Some(ty))
+                        || (union::copy_sum(&value.ty)
+                            && matches!(ty, IrType::Named(n) if n == "__ku_value"))
+                        || union::tag(ty, &value.ty).is_some()
+                        || union::repack(&value.ty, ty)
+                }) {
+                    expected.clone()
+                } else {
+                    value.ty.clone()
+                };
                 values.push(IrExpr {
-                    ty: value.ty.clone(),
+                    ty,
                     kind: IrExprKind::Borrow(Box::new(value)),
                 });
                 continue;
@@ -3495,7 +3742,9 @@ impl<'a> FunctionLowerer<'a> {
                 let IrExprKind::Borrow(value) = &arg.kind else {
                     continue;
                 };
-                if let Some(owner) = borrow_temporary_owner(value, first_argument_temp) {
+                if let Some(owner) =
+                    borrow_temporary_owner(value, first_argument_temp, &self.index_roots)
+                {
                     if !cleanup
                         .iter()
                         .any(|existing: &IrExpr| existing.kind == owner.kind)
@@ -3600,6 +3849,14 @@ impl<'a> FunctionLowerer<'a> {
             })
         );
         Ok(())
+    }
+
+    // The generic object ABI erases the homogeneous StringMap constraint.
+    // Preserve it only for projections of a proven request type.
+    fn request_string_map(&self, expr: &Expr) -> bool {
+        matches!(&expr.kind, ExprKind::Field { target, name }
+            if matches!(name.as_str(), "query" | "headers" | "params")
+            && matches!(self.static_place_type(target), Some(IrType::Named(n)) if n == HTTP_REQUEST_TYPE))
     }
 
     /// Dispatch an already-evaluated receiver by its actual IR type. The caller
@@ -3740,7 +3997,13 @@ impl<'a> FunctionLowerer<'a> {
         let mut all_args = Vec::with_capacity(lowered_args.len() + 1);
         all_args.push(receiver);
         all_args.extend(lowered_args);
-        let ty = if module == "object" {
+        let ty = if module == "object"
+            && name == "get_or"
+            && matches!(all_args.get(2).map(|arg| &arg.ty), Some(IrType::Str))
+            && self.request_string_map(target)
+        {
+            IrType::Str
+        } else if module == "object" {
             IrType::Named("__ku_value".to_string())
         } else {
             signature_return_type(&signature, &all_args)
@@ -3762,7 +4025,48 @@ impl<'a> FunctionLowerer<'a> {
         .map(Some)
     }
 
+    // A procedure has C ABI void but its Ku value is null. Execute the
+    // effect before constructing any enclosing expression. Statement calls
+    // and void tail returns already have their own guard and poll paths.
+    fn procedure_operand(
+        &mut self,
+        value: IrExpr,
+        deferred: Option<&mut bool>,
+    ) -> KuResult<IrExpr> {
+        if value.ty != IrType::Void {
+            return Ok(value);
+        }
+        match &value.kind {
+            IrExprKind::Call {
+                kind: IrCallKind::Direct(_) | IrCallKind::Indirect,
+                ..
+            } => {
+                emit_ir_instruction!(self, IrInst::Expr(value));
+                self.emit_sync_guard(None)?;
+                if let Some(poll) = deferred {
+                    *poll = true;
+                } else {
+                    self.emit_safepoint()?;
+                }
+            }
+            // finish_borrowing_call already executed the effect, guarded it
+            // and released its owned temporaries before returning this marker.
+            IrExprKind::Literal(marker) if marker == "0" => {}
+            _ => return Ok(value),
+        }
+        Ok(IrExpr {
+            ty: IrType::Null,
+            kind: IrExprKind::Literal("null".into()),
+        })
+    }
+
     fn lower_expr(&mut self, expr: &Expr) -> KuResult<IrExpr> {
+        let value = self.lower_unconstrained(expr)?;
+        let value = self.procedure_operand(value, None)?;
+        self.project_object_operand(expr, value)
+    }
+
+    fn lower_unconstrained(&mut self, expr: &Expr) -> KuResult<IrExpr> {
         let value = self.lower_expr_impl(expr, None)?;
         let value = self.nullable_read(expr, value);
         self.invalidate_nullable_call(expr);
@@ -3775,13 +4079,49 @@ impl<'a> FunctionLowerer<'a> {
         index: &Expr,
         optional: bool,
     ) -> KuResult<IrExpr> {
+        // The request ABI stores a StringMap as a KuObject. Dispatch
+        // before erasing its element type, without moving the field out
+        // of the request. As for any receiver, evaluate the key once.
+        if !optional && self.request_string_map(target) {
+            if let ExprKind::Field { target: req, name } = &target.kind {
+                let map = IrExpr {
+                    kind: IrExprKind::Field {
+                        target: Box::new(self.lower_field_target(req)?),
+                        name: name.clone(),
+                    },
+                    ty: IrType::Named("__ku_object".into()),
+                };
+                let map = self
+                    .snapshot_receiver_before_effects(map, !is_pure_append_argument(index, ""))?;
+                let key = self.lower_expr(index)?;
+                return self.emit_temp(intrinsic_expr(
+                    "__ku_http_map_get",
+                    vec![map, key],
+                    IrType::Str,
+                ));
+            }
+        }
         let target = self.lower_expr(target)?;
         let target =
             self.snapshot_receiver_before_effects(target, !is_pure_append_argument(index, ""))?;
         let index = self.lower_expr(index)?;
-        // `obj[key]` on a dynamic object yields Result<KuValue>: Ok(value)
-        // when present, Err{object, missing_key} when absent. `?` unwraps
-        // it to a KuValue.
+        if !optional && target.ty == IrType::Str && index.ty == IrType::Int {
+            return self.emit_temp(intrinsic_expr(
+                "__ku_string_at",
+                vec![target, index],
+                IrType::Str,
+            ));
+        }
+        // Plain reads require the key. Do not leave a silently ignored
+        // missing-key Result in a value position. The checked projection
+        // returns an owned value; only `obj[key]?` uses the Result path below.
+        if !optional && matches!(&target.ty, IrType::Named(name) if name == "__ku_object") {
+            return self.emit_temp(intrinsic_expr(
+                "__ku_object_required_field",
+                vec![target, index],
+                IrType::Named("__ku_value".into()),
+            ));
+        }
         if !optional && target.ty == IrType::Named("__ku_http_headers".into()) {
             return self.emit_temp(intrinsic_expr(
                 "__ku_http_headers_get",
@@ -3893,6 +4233,10 @@ impl<'a> FunctionLowerer<'a> {
                 // closure over that function via its `__thunk` (Stage 6a).
                 if !self.locals.contains_key(name) {
                     if let Some(signature) = self.signatures.get(name) {
+                        if let Some(ids) = &self.pending_signatures {
+                            ids.borrow_mut().push(signature.id);
+                        }
+                        self.numeric_locals.reference(signature.id);
                         let params = signature.params.clone();
                         let param_modes = signature.param_modes.clone();
                         let ret = Box::new(signature.returns.clone());
@@ -3916,6 +4260,20 @@ impl<'a> FunctionLowerer<'a> {
             }
             ExprKind::Unary { op, expr } => {
                 let expr = self.lower_expr(expr)?;
+                // A statically float expression can retain an integer tag after
+                // widening. Checked multiplication preserves that tag, detects
+                // negation of i64::MIN and flips both signs of floating zero.
+                if matches!(op, UnaryOp::Negate) && union::copy_sum(&expr.ty) {
+                    if let Some((mul, ty)) =
+                        union::numeric(BinaryOp::Multiply, &expr.ty, &IrType::Int)
+                    {
+                        return self.emit_temp(intrinsic_expr(
+                            "__ku_union_math",
+                            vec![mul, expr, int_literal(-1)],
+                            ty,
+                        ));
+                    }
+                }
                 let ty = match op {
                     UnaryOp::Negate => expr.ty.clone(),
                     UnaryOp::Not => IrType::Bool,
@@ -3933,7 +4291,20 @@ impl<'a> FunctionLowerer<'a> {
             }
             ExprKind::Binary { left, op, right } => {
                 let equality = matches!(op, BinaryOp::Equal | BinaryOp::NotEqual);
-                let mut left = if equality
+                let mut left = if equality && Self::comparison_needs_context(left) {
+                    // A concrete sibling fixes the literal's own layout before
+                    // the peer can supply a wider, nullable element type.
+                    let expected = self
+                        .comparison_context(left)
+                        .or_else(|| self.comparison_context(right))
+                        .or_else(|| {
+                            let mut slot = IrType::Null;
+                            (self.vacant_comparison_shape(left, &mut slot)
+                                && self.vacant_comparison_shape(right, &mut slot))
+                            .then_some(slot)
+                        });
+                    self.lower_expr_with_expected(left, expected.as_ref())?
+                } else if equality
                     && matches!(right.kind, ExprKind::Literal(Literal::Null))
                     && matches!(left.kind, ExprKind::Variable(_))
                 {
@@ -3950,11 +4321,21 @@ impl<'a> FunctionLowerer<'a> {
                         // An owned enum read takes its value here. Save only
                         // the tag before a RHS call can rebind a captured slot.
                         left_tag = Some(self.emit_temp(enum_tag_expr(left.clone()))?);
+                    } else if equality && self.captured_comparison_operand(&left) {
+                        // The RHS may replace this captured binding. Compare
+                        // the value read before the callback, not the new cell.
+                        left = self.snapshot_receiver_before_effects(left, true)?;
                     } else if !ir_type_is_owned(&left.ty) {
                         left = self.emit_temp(left)?;
                     }
                 }
-                let right = if equality
+                let right = if equality && Self::comparison_needs_context(right) {
+                    let expected = self.comparison_context(right);
+                    self.lower_expr_with_expected(
+                        right,
+                        Some(expected.as_ref().unwrap_or(&left.ty)),
+                    )?
+                } else if equality
                     && matches!(left.ty, IrType::Null)
                     && matches!(right.kind, ExprKind::Variable(_))
                 {
@@ -3992,6 +4373,27 @@ impl<'a> FunctionLowerer<'a> {
                 } else {
                     (left, right)
                 };
+                // The checker accepts mixed numeric/string addition only in
+                // template expressions. Preserve both evaluation points above
+                // and use the ordinary owning str temporary for the number.
+                let (left, right) = match (op, &left.ty, &right.ty) {
+                    (BinaryOp::Add, IrType::Str, IrType::Int | IrType::Float) => (
+                        left,
+                        self.emit_temp(intrinsic_expr("str", vec![right], IrType::Str))?,
+                    ),
+                    (BinaryOp::Add, IrType::Int | IrType::Float, IrType::Str) => (
+                        self.emit_temp(intrinsic_expr("str", vec![left], IrType::Str))?,
+                        right,
+                    ),
+                    _ => (left, right),
+                };
+                if let Some((op, ty)) = union::numeric(*op, &left.ty, &right.ty) {
+                    return self.emit_temp(intrinsic_expr(
+                        "__ku_union_math",
+                        vec![op, left, right],
+                        ty,
+                    ));
+                }
                 let ty = binary_type(*op, &left.ty, &right.ty);
                 self.emit_temp(IrExpr {
                     kind: IrExprKind::Binary {
@@ -4077,6 +4479,11 @@ impl<'a> FunctionLowerer<'a> {
                             receiver
                         };
                         if name == "clone" && args.is_empty() {
+                            // Dynamic table reads are already independent owners:
+                            // avoid recursively cloning an object snapshot twice.
+                            if self.is_owned_projection(target, &receiver) {
+                                return Ok(receiver);
+                            }
                             let ty = receiver.ty.clone();
                             return self.emit_temp(IrExpr {
                                 kind: IrExprKind::Call {
@@ -4240,7 +4647,9 @@ impl<'a> FunctionLowerer<'a> {
                         .fields
                         .iter()
                         .zip(lowered_args)
-                        .map(|(field, value)| (field.name.clone(), value))
+                        .map(|(field, value)| {
+                            (field.name.clone(), nullable::coerce(value, Some(&field.ty)))
+                        })
                         .collect::<Vec<_>>();
                     let field_names = fields
                         .iter()
@@ -4271,6 +4680,20 @@ impl<'a> FunctionLowerer<'a> {
                 } else {
                     call_kind_and_type(callee, &lowered_args, self.signatures)
                 };
+                if let (Some(ids), IrCallKind::Direct(id)) = (&self.pending_signatures, &kind) {
+                    ids.borrow_mut().push(*id);
+                }
+                if matches!(&kind, IrCallKind::Intrinsic(name) if name == "object.get_or") {
+                    // Match receiver syntax. Only HTTP string maps with a
+                    // string default have a statically homogeneous result.
+                    ty = if matches!(lowered_args.get(2).map(|arg| &arg.ty), Some(IrType::Str))
+                        && args.first().is_some_and(|arg| self.request_string_map(arg))
+                    {
+                        IrType::Str
+                    } else {
+                        IrType::Named("__ku_value".into())
+                    };
+                }
                 if matches!(&kind,IrCallKind::Intrinsic(name) if name=="println")
                     && lowered_args
                         .first()
@@ -4502,6 +4925,9 @@ impl<'a> FunctionLowerer<'a> {
                             });
                         }
                     }
+                }
+                if let Some(read) = self.lower_checked_object_path(expr)? {
+                    return Ok(read);
                 }
                 // Lower the target in place: a nested struct-field read
                 // (`c.user.name`) must NOT materialize the intermediate struct
@@ -4796,17 +5222,22 @@ impl<'a> FunctionLowerer<'a> {
                 }
             }
         }
+        let array_context = match expected {
+            Some(IrType::Nullable(inner)) => Some(inner.as_ref()),
+            other => other,
+        };
         if let (ExprKind::Array(values), Some(IrType::Array(expected_element))) =
-            (&expr.kind, expected)
+            (&expr.kind, array_context)
         {
             let values = values
                 .iter()
                 .map(|value| self.lower_expr_with_expected(value, Some(expected_element)))
                 .collect::<KuResult<Vec<_>>>()?;
-            return self.emit_temp(IrExpr {
+            let array = self.emit_temp(IrExpr {
                 kind: IrExprKind::Array(values),
                 ty: IrType::Array(expected_element.clone()),
-            });
+            })?;
+            return Ok(nullable::coerce(array, expected));
         }
         if let ExprKind::Function {
             params,
@@ -4827,8 +5258,14 @@ impl<'a> FunctionLowerer<'a> {
             );
         }
         let value = self.lower_expr_impl(expr, deferred_safepoint.as_deref_mut())?;
+        let value = if matches!(expected, Some(IrType::Void | IrType::Unknown)) {
+            value
+        } else {
+            self.procedure_operand(value, deferred_safepoint.as_deref_mut())?
+        };
         let value = self.nullable_read(expr, value);
         self.invalidate_nullable_call(expr);
+        let value = self.project_object_argument(expr, value, expected)?;
         if expected == Some(&IrType::Named(HTTP_RESPONSE_TYPE.into()))
             && matches!(&value.ty,IrType::Named(name) if name=="__ku_object" || name=="__ku_value")
         {
@@ -4847,6 +5284,14 @@ impl<'a> FunctionLowerer<'a> {
                 ),
                 deferred_safepoint,
             );
+        }
+        if deferred_safepoint.is_some()
+            && (union::needs_tag(&value.ty, expected)
+                || expected.is_some_and(|ty| {
+                    union::tag(ty, &value.ty).is_some() || union::repack(&value.ty, ty)
+                }))
+        {
+            return Ok(value);
         }
         Ok(nullable::coerce(value, expected))
     }
@@ -4981,6 +5426,10 @@ impl<'a> FunctionLowerer<'a> {
             });
         }
 
+        let mut declared_return = declared_return.map(|ty| lower_type(ty, self.layouts));
+        if let Some(ret) = &mut declared_return {
+            self.numeric_locals.closure(&mut ir_params, ret);
+        }
         // Stage 6b: the cells this closure captures = its free variables that
         // are boxed cells in the enclosing scope (a boxed local, or — for nested
         // closures — a cell already captured here). Sorted for a stable env-field
@@ -5009,7 +5458,9 @@ impl<'a> FunctionLowerer<'a> {
             )?;
             child.inferred_closure_returns = observe_returns;
             child.mixed_async = self.mixed_async.clone();
+            child.pending_signatures = self.pending_signatures.clone();
             child.native_fields = self.native_fields.clone();
+            child.numeric_locals = self.numeric_locals.for_child(&function_captures);
             child.captures = function_captures.iter().cloned().collect();
             child.local_names = aliases.clone();
             for param in &ir_params {
@@ -5019,7 +5470,6 @@ impl<'a> FunctionLowerer<'a> {
             Ok::<_, KuError>(child)
         };
 
-        let declared_return = declared_return.map(|ty| lower_type(ty, self.layouts));
         let saved_id = self.next_function_id.get();
         let saved_lifted = self.lifted_functions.borrow().len();
         let saved_handlers = self
@@ -5126,17 +5576,16 @@ impl<'a> FunctionLowerer<'a> {
                 mode: param.mode,
             });
         }
-        let param_types = ir_params
-            .iter()
-            .map(|param| param.ty.clone())
-            .collect::<Vec<_>>();
         // A named function without a return declaration defaults to Null.
-        let return_type = function
+        let mut return_type = function
             .return_type
             .as_ref()
             .map(|ty| lower_type(ty, self.layouts))
             .unwrap_or(IrType::Null);
 
+        self.numeric_locals
+            .closure(&mut ir_params, &mut return_type);
+        let param_types = ir_params.iter().map(|p| p.ty.clone()).collect::<Vec<_>>();
         // Captures = the function's free variables (its own name excluded) that
         // are boxed cells in the enclosing scope. Sorted for a stable env layout,
         // matching `lower_closure_literal`.
@@ -5162,7 +5611,9 @@ impl<'a> FunctionLowerer<'a> {
             function.span,
         )?;
         child.mixed_async = self.mixed_async.clone();
+        child.pending_signatures = self.pending_signatures.clone();
         child.native_fields = self.native_fields.clone();
+        child.numeric_locals = self.numeric_locals.for_child(&function_captures);
         child.captures = function_captures.iter().cloned().collect();
         child.local_names = aliases.clone();
         for param in &ir_params {
@@ -5272,8 +5723,7 @@ impl<'a> FunctionLowerer<'a> {
         let value = self.mark_nullable_clone(value);
         // A void value (a call to a function with no return) has no result to
         // bind — binding it would emit invalid `void t0 = f(...)`. Hand the value
-        // straight back; its only consumer is a statement position, which emits it
-        // as `f(...);`.
+        // back to its statement, return or value-context consumer.
         if value.ty == IrType::Void {
             return Ok(value);
         }
@@ -5486,7 +5936,16 @@ impl<'a> FunctionLowerer<'a> {
                 IrType::Cell(inner) => inner.as_ref(),
                 ty => ty,
             });
+        let track = expected.is_none() && value.ty == IrType::Float;
+        if expected == Some(&IrType::Float) && union::copy_sum(&value.ty) {
+            self.numeric_locals.assignment(self.local_ir_name(name));
+        }
         let value = nullable::coerce(value, expected);
+        let value = if track {
+            self.numeric_locals.initializer(name, span, value)
+        } else {
+            value
+        };
         if let Some(cell) = self.assignment_cell(name) {
             emit_ir_instruction!(self, IrInst::CellStore { cell, value });
         } else if define_boxed && !self.locals.contains_key(self.local_ir_name(name)) {
@@ -5505,6 +5964,10 @@ impl<'a> FunctionLowerer<'a> {
             let ty = value.ty.clone();
             let name = self.define_local(name, ty.clone());
             emit_ir_instruction!(self, IrInst::Let { name, ty, value });
+        }
+        if track {
+            let ir_name = self.local_ir_name(name).to_owned();
+            self.numeric_locals.remember(name, span, &ir_name);
         }
         Ok(())
     }
@@ -5647,7 +6110,9 @@ impl<'a> FunctionLowerer<'a> {
                 let temp = self.emit_temp(bound)?;
                 self.pattern_bindings.insert(name, temp);
             }
-            let arm_value = self.lower_expr(&arm.value)?;
+            // The checker uses the first arm as the result type and accepts
+            // both T and null in subsequent arms of a T | null match.
+            let arm_value = nullable::coerce(self.lower_expr(&arm.value)?, result_ty.as_ref());
             if let Some(expected) = &result_ty {
                 if expected != &arm_value.ty {
                     self.pop_pattern_bindings(pattern_undo);
@@ -6076,10 +6541,40 @@ fn http_response_clone_may_signal(ty: &IrType) -> bool {
     }
 }
 
+/// Scalar binary64 division (including int/float) must reject both signs
+/// of zero before C evaluates the operator. Keep statically nonzero literal
+/// divisors on the old path. Tagged arithmetic uses its own checked intrinsic.
+pub(crate) fn guarded_float_division(expr: &IrExpr) -> Option<(&IrExpr, &IrExpr)> {
+    let IrExprKind::Binary {
+        left,
+        op: BinaryOp::Divide,
+        right,
+    } = &expr.kind
+    else {
+        return None;
+    };
+    if expr.ty != IrType::Float
+        || !matches!(
+            (&left.ty, &right.ty),
+            (IrType::Float, IrType::Int | IrType::Float) | (IrType::Int, IrType::Float)
+        )
+    {
+        return None;
+    }
+    if let IrExprKind::Literal(raw) = &right.kind {
+        if raw.parse::<f64>().is_ok_and(|x| x.is_finite() && x != 0.0) {
+            return None;
+        }
+    }
+    Some((left, right))
+}
+
 /// Operations whose fresh native result cannot be used until the synchronous
-/// return mailbox has been consumed. This classifies only typed i64 arithmetic;
-/// float/mixed/dynamic expressions retain their separate existing semantics.
+/// return mailbox has been consumed.
 pub(crate) fn ir_expr_needs_sync_guard(expr: &IrExpr) -> bool {
+    if guarded_float_division(expr).is_some() {
+        return true;
+    }
     if let IrExprKind::Call {
         kind: IrCallKind::Intrinsic(name),
         args,
@@ -6096,10 +6591,11 @@ pub(crate) fn ir_expr_needs_sync_guard(expr: &IrExpr) -> bool {
     }
     if matches!(&expr.kind, IrExprKind::Call { kind: IrCallKind::Intrinsic(name), .. }
         if matches!(name.as_str(), "__ku_http_json_status" | "__ku_http_json_response" | "__ku_http_response_from_object_owned" | "__ku_http_response_from_object_view" | "__ku_http_response_from_value_owned" | "__ku_http_response_from_value_view" | "__ku_http_response_headers_read" | "__ku_http_headers_get" | "__ku_http_response_headers_prepare" | "__ku_http_client_config_field_int" | "__ku_http_client_config_field_str" | "__ku_http_response_public_value" | "http.get" | "http.post" | "http.request" | "http.client"
-            | "__ku_object_take_required" | "__ku_object_pattern_convert" | "__ku_object_required_field"
+            | "__ku_object_path_read" | "__ku_object_path_write" | "__ku_object_path_validate"
+            | "__ku_union_math" | "__ku_object_take_required" | "__ku_object_pattern_convert" | "__ku_object_required_field" | "__ku_string_at"
             | "__ku_object_optional_field" | "__ku_value_optional_field"
             | "__ku_object_optional_field_view" | "__ku_value_optional_field_view"
-            | "time.from_unix" | "time.from_millis" | "time.add" | "time.sub" | "time.diff"))
+            | "time.from_unix" | "time.from_millis" | "time.add" | "time.sub" | "time.diff" | "time.elapsed"))
     {
         return true;
     }
@@ -6130,6 +6626,15 @@ pub(crate) fn ir_expr_needs_sync_guard(expr: &IrExpr) -> bool {
     }
 }
 
+/// Indexing an object by key can produce a tagged value even when every
+/// element turns out to be a string. Only this join needs the dynamic type
+/// check, sync error guard and cooperative unwind. Keep [str] unchanged.
+pub(crate) fn is_tagged_array_join(name: &str, args: &[IrExpr]) -> bool {
+    name == "array.join"
+        && matches!(args, [IrExpr { ty: IrType::Array(inner), .. }, IrExpr { ty: IrType::Str, .. }]
+            if matches!(inner.as_ref(), IrType::Named(name) if name == "__ku_value"))
+}
+
 /// Calls into Ku code can discover a cooperative handler timeout in a deeper
 /// frame, so their caller must poll immediately afterward and continue the
 /// structured unwind. `array.map` is an intrinsic, but invokes a Ku closure from
@@ -6140,6 +6645,11 @@ fn ir_expr_needs_post_call_safepoint(expr: &IrExpr) -> bool {
             kind: IrCallKind::Direct(_) | IrCallKind::Indirect,
             ..
         } => true,
+        IrExprKind::Call {
+            kind: IrCallKind::Intrinsic(name),
+            args,
+            ..
+        } if is_tagged_array_join(name, args) => true,
         IrExprKind::Call {
             kind: IrCallKind::Intrinsic(name),
             ..
@@ -6288,17 +6798,11 @@ fn lower_type(ty: &TypeName, layouts: &IrLayoutTable) -> IrType {
             param_modes: param_modes.clone(),
             ret: Box::new(lower_type(return_type, layouts)),
         },
-        TypeName::Union(parts) => {
-            let non_null: Vec<_> = parts
-                .iter()
-                .filter(|part| !matches!(part, TypeName::Null))
-                .collect();
-            if non_null.len() == 1 && parts.iter().any(|part| matches!(part, TypeName::Null)) {
-                nullable::nullable_type(lower_type(non_null[0], layouts))
-            } else {
-                IrType::Unknown
-            }
+        TypeName::Union(parts) => union::lower(parts, |arm| lower_type(arm, layouts)),
+        TypeName::Custom(name) if name.starts_with("@ku_object_") => {
+            IrType::Named("__ku_object".into())
         }
+        TypeName::Custom(name) if name == "@ku_value" => IrType::Named("__ku_value".into()),
         TypeName::Custom(name) if layouts.enums.iter().any(|layout| layout.name == *name) => {
             enum_ir_type(name)
         }
@@ -6453,15 +6957,7 @@ fn lower_layout_type(
                 ret: Box::new(lower(return_type, enum_names, struct_names)),
             },
             TypeName::Union(parts) => {
-                let non_null: Vec<_> = parts
-                    .iter()
-                    .filter(|part| !matches!(part, TypeName::Null))
-                    .collect();
-                if non_null.len() == 1 && parts.iter().any(|part| matches!(part, TypeName::Null)) {
-                    nullable::nullable_type(lower(non_null[0], enum_names, struct_names))
-                } else {
-                    IrType::Unknown
-                }
+                union::lower(parts, |arm| lower(arm, enum_names, struct_names))
             }
             TypeName::Custom(name) if enum_names.contains(name) => enum_ir_type(name),
             TypeName::Custom(name) if name == "KuValue" && !struct_names.contains(name) => {
@@ -6747,6 +7243,7 @@ fn signature_return_type(signature: &Signature, args: &[IrExpr]) -> IrType {
 fn pattern_to_ir_type(pattern: &TypePattern, args: &[IrExpr]) -> Option<IrType> {
     match pattern {
         TypePattern::Int => Some(IrType::Int),
+        TypePattern::Float => Some(IrType::Float),
         TypePattern::Bool => Some(IrType::Bool),
         TypePattern::String => Some(IrType::Str),
         TypePattern::Null => Some(IrType::Null),
@@ -6800,6 +7297,9 @@ fn dotted_name(expr: &Expr) -> Option<String> {
 /// `push_cell_new` separately admits owned ABI types, whose generated cell
 /// helpers move/drop the payload.
 fn is_copy_ir_type(ty: &IrType) -> bool {
+    if union::copy_sum(ty) {
+        return true;
+    }
     if let IrType::Nullable(inner) = ty {
         return is_copy_ir_type(inner);
     }

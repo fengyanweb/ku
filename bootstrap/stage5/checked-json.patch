@@ -1,0 +1,183 @@
+--- a/bootstrap/semantics/linked_char_iter_c.ku
++++ b/bootstrap/semantics/linked_char_iter_c.ku
+@@ -152,8 +152,7 @@
+     equality = node.kind == "Binary" && node.edge_count == 2 && (node.text == "==" || node.text == "!=")
+     null_test = equality && LinkedChildKindIs(project, node, 1, "Null")
+-    invocation = node.kind == "TryUnwrap"
+-    if (!invocation) { invocation = LinkedOwnedStringPredicate(project, state, node)? }
++    invocation = LinkedOwnedStringPredicate(project, state, node)?
+     before = state.slots.len()
+-    if (invocation || null_test) {
++    if (node.kind == "TryUnwrap" || invocation || null_test) {
+         operand = id
+         if (null_test) { operand = LinkedNullChild(project, 1, node, 0) }
+@@ -164,41 +163,44 @@
+             RejectLayout("linked_guard_type", "expected a bool condition", DeclarationSpan(node))?
+         }
+-        done = DropLinkedNullScope(value.state, before)
+-        return ok(LinkedReadonlyExpression(done, result.ty, result.text))
+-    }
+-    if (!equality) {
+-        return LowerLinkedNullRead(project, state, id, 0)
+-    }
+-    left_id = LinkedNullChild(project, 1, node, 0)
+-    checked = project.supplied[0].named.parsed.arena.nodes[left_id - 1].kind == "TryUnwrap"
+-    if (!checked && ProjectionCloneSource(project.supplied[0].named.parsed.arena.nodes,
+-        project.supplied[0].named.parsed.arena.edges, left_id) == 0) {
+-        return LowerLinkedNullRead(project, state, id, 0)
+-    }
+-    left = LowerLinkedNullValue(project, state, left_id, 0)?
+-    right = LowerLinkedNullRead(project, left.state, LinkedNullChild(project, 1, node, 1), 0)?
+-    // Equality is tested after unwrapping, before dropping the temporaries.
+-    // A cloned operand still uses the existing string-only contract.
+-    prefix = "(("
+-    middle = ") == ("
+-    suffix = "))"
+-    if (!checked || !LinkedCopyResult(left.value.ty) || !SameLinkedType(left.value.ty, right.value.ty)) {
+-        if (!LinkedStringResult(left.value.ty) || !LinkedStringResult(right.value.ty)) {
+-            if (!checked) {
+-                RejectLayout("linked_cloned_comparison", "expected a cloned str and a readonly str", DeclarationSpan(node))?
++        return ok(LinkedReadonlyExpression(DropLinkedNullScope(value.state, before), result.ty, result.text))
++    }
++    if (equality) {
++        left_id = LinkedNullChild(project, 1, node, 0)
++        checked = LinkedChildKindIs(project, node, 0, "TryUnwrap")
++        if (checked || ProjectionCloneSource(project.supplied[0].named.parsed.arena.nodes,
++            project.supplied[0].named.parsed.arena.edges, left_id) != 0) {
++            // A checked value or explicit clone has a dedicated temporary.
++            // Publish it before evaluating a second fallible operand. Keep all
++            // other right operands on the readonly path.
++            right = LowerLinkedNullValue(project, state, left_id, 0)?
++            left = right.value
++            rhs = LinkedNullChild(project, 1, node, 1)
++            if (LinkedChildKindIs(project, node, 1, "TryUnwrap")) {
++                right = LowerLinkedNullValue(project, right.state, rhs, 0)?
++            } else {
++                right = LowerLinkedNullRead(project, right.state, rhs, 0)?
+             }
+-            RejectLayout("linked_checked_comparison", "expected a checked int, bool or str and a matching readonly value", DeclarationSpan(node))?
+-        }
+-        right.state.uses_string_equal = true
+-        prefix = "ku_guard_string_equal("
+-        middle = ", "
+-        suffix = ")"
+-    }
+-    compare = prefix + left.value.text + middle + right.value.text + suffix
+-    if (node.text == "!=") { compare = "!" + compare }
+-    name = "predicate" + str(id)
+-    right.state.code += "    const bool " + name.clone() + " = " + compare + ";\n"
+-    done = DropLinkedNullScope(right.state, before)
+-    return ok(LinkedReadonlyExpression(done, LinkedBuiltin("bool", DeclarationSpan(node)), name))
++            // Equality is tested after unwrapping, before dropping the temporaries.
++            // A cloned operand still uses the existing string-only contract.
++            compare = ""
++            if (checked && LinkedCopyResult(left.ty) && SameLinkedType(left.ty, right.value.ty)) {
++                compare = "((" + left.text + ") == (" + right.value.text + "))"
++            } else {
++                if (!LinkedStringResult(left.ty) || !LinkedStringResult(right.value.ty)) {
++                    if (!checked) {
++                        RejectLayout("linked_cloned_comparison", "expected a cloned str and a readonly str", DeclarationSpan(node))?
++                    }
++                    RejectLayout("linked_checked_comparison", "expected a checked int, bool or str and a matching readonly value", DeclarationSpan(node))?
++                }
++                right.state.uses_string_equal = true
++                compare = "ku_guard_string_equal(" + left.text + ", " + right.value.text + ")"
++            }
++            if (node.text == "!=") { compare = "!" + compare }
++            name = "predicate" + str(id)
++            right.state.code += "    const bool " + name.clone() + " = " + compare + ";\n"
++            return ok(LinkedReadonlyExpression(DropLinkedNullScope(right.state, before), LinkedBuiltin("bool", DeclarationSpan(node)), name))
++        }
++    }
++    return LowerLinkedNullRead(project, state, id, 0)
+ }
+
+--- a/bootstrap/semantics/scalar_string_replace.ku
++++ b/bootstrap/semantics/scalar_string_replace.ku
+@@ -1,3 +1,3 @@
+-import { LinkedNullProject, LinkedNullNode, LinkedNullChild, LinkedStringResult, LinkedBuiltin, SameLinkedType } from "./linked_null_types_c.ku"
++import { LinkedNullProject, LinkedNullNode, LinkedNullChild, LinkedStringResult, LinkedBuiltin, SameLinkedType, LowerLinkedNullLeaf } from "./linked_null_types_c.ku"
+ import { LinkedNullState, LinkedCheckedCall, LinkedNullExpression, LinkedNullBinding, LinkedLocalAppendIndex, ReadLinkedNullBinding, AppendLinkedCheckedInvocation } from "./link_plan_c.ku"
+ import { FindLinkedLocalRead } from "./call_contracts.ku"
+@@ -341,12 +341,21 @@
+     access = jsonOwner(project, receiver)
+     if (access.kind != "Index" || access.edge_count != 2) { return 0 }
+-    owner = jsonOwner(project, access)
+-    if (owner.kind != "Variable" || owner.edge_count != 0) { return 0 }
+-    slot = LinkedNullBinding(state.slots, owner.text)
+-    if (slot == 0 || state.slots[slot - 1].value.ty.declaration_kind != "LocalJson") { return 0 }
++    // Match only a sequence of checked indexes rooted at an owned
++    // local JSON value. Key expressions must remain side-effect free.
+     key = LinkedNullChild(project, 1, access, 1)
+-    input = LinkedNullNode(project, 1, key)
+-    if (input.kind != "String" && input.kind != "Variable") { return 0 }
+-    return key
++    for level in 32 {
++        input = LinkedNullNode(project, 1, LinkedNullChild(project, 1, access, 1))
++        if (input.edge_count != 0 || (input.kind != "String" && input.kind != "Variable")) { return 0 }
++        owner = jsonOwner(project, access)
++        if (owner.kind == "Variable" && owner.edge_count == 0) {
++            slot = LinkedNullBinding(state.slots, owner.text)
++            if (slot == 0 || state.slots[slot - 1].value.ty.declaration_kind != "LocalJson") { return 0 }
++            return key
++        }
++        if (owner.kind != "TryUnwrap" || owner.edge_count != 1) { return 0 }
++        access = jsonOwner(project, owner)
++        if (access.kind != "Index" || access.edge_count != 2) { return 0 }
++    }
++    return 0
+ }
+
+@@ -360,4 +369,5 @@
+     payload.declaration_kind = "LocalJson"
+     next = input.state
++    handoff = ""
+     if (target.text == "as_str" || target.text == "as_int") {
+         kind = "str"
+@@ -366,7 +376,33 @@
+         access = jsonOwner(project, receiver)
+         owner = jsonOwner(project, access)
++        keys: [int] = []
++        for step in 32 {
++            if (owner.kind != "TryUnwrap") { break }
++            parent = jsonOwner(project, owner)
++            keys = keys.push(LinkedNullChild(project, 1, parent, 1))
++            owner = jsonOwner(project, parent)
++        }
+         read = ReadLinkedNullBinding(next, owner)?
+-        expression = "ku_lj_project_" + kind.clone() + "(" + read.value.text + ", " + input.value.text.clone() + ")"
++        source = read.value.text
+         next = read.state
++        // Lower from root to leaf. Each checked lookup borrows its
++        // input and returns an owned value. Drop the previous temporary
++        // after its last read, including both success and error edges.
++        cursor = keys.len()
++        while (cursor > 0) {
++            key = keys[cursor-1]
++            part = LinkedNullNode(project, 1, key)
++            index = LowerLinkedNullLeaf(next, part)?
++            if (!LinkedStringResult(index.value.ty)) {
++                RejectLayout("linked_json_input", "JSON object keys must be strings", DeclarationSpan(part))?
++            }
++            name = "json_part" + str(key)
++            call = "ku_lj_value_get_result(" + source + ", " + index.value.text + ")"
++            next = AppendLinkedCheckedInvocation(index.state, "KuLJResult_kuvalue", name, call, handoff)
++            source = name + ".value"
++            handoff = "    ku_lj_value_drop(&" + source.clone() + ");\n"
++            cursor = cursor - 1
++        }
++        expression = "ku_lj_project_" + kind.clone() + "(" + source + ", " + input.value.text.clone() + ")"
+         payload = LinkedBuiltin(kind.clone(), DeclarationSpan(target))
+     }
+@@ -374,9 +410,9 @@
+     name = "dependency" + str(id)
+     if (tail) {
+-        next.code += "    " + carrier.clone() + " " + name.clone() + " = " + expression.clone() + ";\n"
++        next.code += "    " + carrier.clone() + " " + name.clone() + " = " + expression.clone() + ";\n" + handoff
+             + "    result.ok = " + name.clone() + ".ok;\n    result.value = " + name.clone()
+             + ".value;\n    result.error = " + name.clone() + ".error;\n    goto cleanup;\n"
+     } else {
+-        next = AppendLinkedCheckedInvocation(next, carrier, name, expression, "")
++        next = AppendLinkedCheckedInvocation(next, carrier, name, expression, handoff)
+     }
+     return ok(LinkedCheckedCall { state: next, result: payload, text: name, id: id })

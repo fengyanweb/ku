@@ -1,0 +1,29 @@
+import { Op } from "./numeric.ku"
+
+// The linked provider is already valid. Decline other grammars before
+// lowering, so a real I/O, budget or type failure is never discarded.
+fn StringPipeline(&ops:[Op]):bool {
+    functions=0
+    for i in ops.len() {
+        op=ops[i].clone()
+        kind=op.kind.clone()
+        if (kind=="Function") {
+            functions+=1
+            if (op.text!="main" || op.args.len()!=1 || ops[op.args[0]].kind!="TypeResult") return false
+        } else if (kind=="Import") {
+            if (op.text=="std.cli" && op.args.len()==0) continue
+            if (op.text!="std" || op.args.len()!=1 || ops[op.args[0]].text!="cli") return false
+        } else if (kind=="Field") {
+            if (op.text!="args" && op.text!="encode" && op.text!="clone" && op.text!="len") return false
+        } else if (kind=="Call") {
+            if (op.args.len()==0) return false
+            callee=ops[op.args[0]].clone()
+            if (callee.kind!="Field" && !(callee.kind=="Variable" && (callee.text=="ok" || callee.text=="println"))) return false
+        } else if (kind!="Program" && kind!="ImportName" && kind!="TypeName" &&
+            kind!="TypeResult" && kind!="TypeArray" && kind!="Assign" && kind!="VarDecl" &&
+            kind!="TryUnwrap" && kind!="Print" && kind!="ExprStmt" && kind!="Return" &&
+            kind!="Variable" && kind!="Null" && kind!="String" && kind!="Array" &&
+            kind!="Index" && kind!="Int") return false
+    }
+    return functions==1
+}

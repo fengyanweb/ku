@@ -1,0 +1,72 @@
+import { FindIndex } from "array"
+
+// Return an independent match only when requested. FindIndex is preferable
+// for large records, nullable elements and inputs that cannot be cloned.
+fn Find<T>(&values: [T], &test: fn(&T): bool): T | null {
+    position = FindIndex(values, test)
+    if (position < 0) return null
+    return values[position].clone()
+}
+
+// The caller chooses the result, so indexed iteration does not have to
+// allocate pairs or duplicate the original records.
+fn Enumerate<T, R>(&values: [T], &project: fn(int, &T): R): [R] {
+    result: [R] = []
+    for i in values.len() {
+        item = project(i, values[i])
+        result = result.push(item)
+    }
+    return result
+}
+
+// Bottom-up stable merge. Only move an index from the right run if its
+// element is strictly earlier. A tie always stays in input order.
+fn merge<T>(&values: [T], positions: [int], &less: fn(&T, &T): bool): [int] {
+    order = positions
+    n = order.len()
+    width = 1
+    while (width < n) {
+        next: [int] = []
+        start = 0
+        while (start < n) {
+            middle = start + width
+            if (middle > n) middle = n
+            end = middle + width
+            if (end > n) end = n
+            left = start
+            right = middle
+            while (left < middle || right < end) {
+                takeRight = left == middle
+                if (left < middle && right < end) {
+                    takeRight = less(values[order[right]], values[order[left]])
+                }
+                if (takeRight) {
+                    next = next.push(order[right])
+                    right += 1
+                } else {
+                    next = next.push(order[left])
+                    left += 1
+                }
+            }
+            start = end
+        }
+        order = next
+        width = width * 2
+    }
+    return order
+}
+
+fn SortIndices<T>(&values: [T], &less: fn(&T, &T): bool): [int] {
+    positions: [int] = []
+    for i in values.len() positions = positions.push(i)
+    return merge(values, positions, less)
+}
+
+// Consume a FilterIndices result directly. Validate all positions before
+// invoking the callback. Ties and repeated indices retain the supplied order.
+fn SortSubset<T>(&values: [T], positions: [int], &less: fn(&T, &T): bool): [int]! {
+    for i in positions.len() {
+        if (positions[i] < 0 || positions[i] >= values.len()) fail "sort index out of bounds at " + str(i)
+    }
+    return ok(merge(values, positions, less))
+}

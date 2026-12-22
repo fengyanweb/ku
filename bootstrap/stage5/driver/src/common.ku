@@ -1,0 +1,94 @@
+import { fs, string } from "std"
+import { Real, Sha256 } from "./host.ku"
+
+fn Split(&text: str, &sep: str): [str] {
+    pieces: [str] = []
+    word = ""
+    for ch in text.clone().chars() {
+        if (ch == sep) {
+            pieces = pieces.push(word)
+            word = ""
+        } else { word += ch }
+    }
+    pieces = pieces.push(word)
+    return pieces
+}
+
+fn Parent(&path: str): str! {
+    chars = path.clone().chars()
+    i = chars.len()
+    while (i > 0 && chars[i - 1] != "/") { i -= 1 }
+    if (i == 0) return ok(".")
+    if (i == 1) return ok("/")
+    return string.slice(path.clone(), 0, i - 1)
+}
+
+fn Full(&path: str): str! {
+    if (path == "" || path.clone().ends_with("/")) fail "expected a file name"
+    parent = Parent(path)?
+    parts = Split(path, "/")
+    name = parts[parts.len() - 1].clone()
+    if (name == "." || name == "..") fail "expected a file name"
+    dir = Real(parent)?
+    if (!fs.is_dir(dir)) fail "expected a directory"
+    if (dir != "/") dir += "/"
+    return ok(dir + name)
+}
+
+fn Module(&path: str): null! {
+    if (!path.clone().ends_with(".ku") || path.byte_len() > 512 || path.clone().contains("\\")
+    || path.clone().contains(":") || path.clone().contains("\t") || path.clone().contains("\r") || path.clone().contains("\n")) {
+        fail "expected a normalized project-relative .ku path"
+    }
+    nul = json.decode("\"\\u0000\"")?
+    if (path.clone().contains(nul.as_str()?)) fail "NUL in module path"
+    for part in Split(path, "/") {
+        if (part == "" || part == "." || part == "..") fail "invalid module path component"
+    }
+    return ok(null)
+}
+
+fn Canonical(&path: str, node: int): str! {
+    Module(path)?
+    if (node <= 0) fail "expected a positive declaration node"
+    nul = json.decode("\"\\u0000\"")?
+    return ok("ku_bootstrap_link_" + Sha256(path.clone() + nul.as_str()? + str(node))?)
+}
+
+// KuValue has no native container length operation. Count only first-level
+// separators after the standard JSON decoder has validated the whole value.
+fn Count(&value: KuValue, &begin: str): int! {
+    text = json.encode(value)?
+    if (!text.starts_with(begin)) fail "unexpected JSON container"
+    if (text.byte_len() == 2) return ok(0)
+    n = 1
+    depth = 0
+    quoted = false
+    escaped = false
+    for ch in text.clone().chars() {
+        if (escaped) { escaped = false }
+        else if (quoted && ch == "\\") { escaped = true }
+        else if (ch == "\"") { quoted = !quoted }
+        else if (!quoted) {
+            if (ch == "[" || ch == "{") { depth += 1 }
+            if (ch == "]" || ch == "}") { depth -= 1 }
+            if (depth == 1 && ch == ",") { n += 1 }
+        }
+    }
+    return ok(n)
+}
+
+fn Fields(&value: KuValue, n: int): null! {
+    if (Count(value, "{")? != n) fail "unexpected link plan fields"
+    return ok(null)
+}
+
+fn Identifier(&text: str): null! {
+    if (text == "" || "0123456789".contains(text.clone()[0])) fail "invalid C identifier"
+    for ch in text.clone().chars() {
+        if (!"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789".contains(ch)) {
+            fail "invalid C identifier"
+        }
+    }
+    return ok(null)
+}

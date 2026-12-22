@@ -1,0 +1,281 @@
+// Merge direct local imports without rewriting sources.
+// The graph was already bound to the immutable project snapshot. Keep
+// local node numbers in exported IR and shift only internal arena edges.
+import {fs} from "std"
+import {Module,Parent,Split} from "./common.ku"
+import {Run,Sha256} from "./host.ku"
+import {Op} from "./numeric.ku"
+import {ProductTree} from "./products_read.ku"
+
+fn shift(ids:[int],base:int):[int] {
+    for i in ids.len() { ids[i]=ids[i]+base }
+    return ids
+}
+
+fn qualified(base:int,&name:str):str { return "@"+str(base)+"/"+name.clone() }
+
+fn exported(&name:str):bool {
+    if (name=="") return false
+    for ch in name.clone().chars() { return "ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(ch) }
+    return false
+}
+
+fn readTree(&bin:str,&source:str,&file:str,&work:str,index:int,growth:bool):[Op]! {
+    dir=work.clone()+"/decls"+str(index)
+    fs.mkdir(dir.clone())?
+    fs.write_new(dir.clone()+"/mode","declared")?
+    fs.copy_new(source.clone()+"/"+file.clone(),dir.clone()+"/module.ku")?
+    graph=work.clone()+"/products-flow-"+Sha256(file)?
+    Run([bin.clone()+"/ku-flow"],dir,graph,60)?
+    tree=ProductTree(graph,true,growth)?
+    if (tree.len()==0) fail "unsupported imported declaration"
+    return ok(tree)
+}
+
+fn dependency(&entry:str,&name:str,&paths:[str]):int! {
+    // The scanner already checked each traversal against the package
+    // root. Reconstruct its lexical key without reopening the filesystem.
+    path=Parent(entry)?
+    parts=Split(name,"/")
+    for i in parts.len() {
+        part=parts[i].clone()
+        if (part=="") fail "empty import path component"
+        if (part=="." || part=="..") {
+            if (i+1==parts.len()) fail "expected a module file"
+            if (part=="..") {
+                if (path==".") fail "import outside project"
+                parent=Parent(path)?
+                path=parent
+            }
+        } else {
+            if (path==".") path=part
+            else path+="/"+part
+        }
+    }
+    if (!path.ends_with(".ku")) path+=".ku"
+    Module(path)?
+    for i in paths.len() { if (i!=0 && paths[i]==path) return ok(i) }
+    fail "unresolved module "+path
+}
+
+// Nodes are emitted after their children. A binding becomes visible only
+// after its initializer, and expires at the end of its own statement region.
+fn afterLocal(&unit:[Op],&body:[int],at:int,&name:str):bool {
+    if (body.len()==0 || body[body.len()-1]<at) return false
+    for n in body.clone() {
+        if (n>=at) return false
+        if ((unit[n].kind=="VarDecl" || unit[n].kind=="Assign" || unit[n].kind=="Function") && unit[n].text==name) return true
+        if (unit[n].kind=="ObjectDestructureAssign") {
+            for part in unit[n].args.clone() {
+                if (unit[part].kind=="ObjectDestructureRest" && unit[part].text==name) return true
+                if (unit[part].kind=="ObjectDestructureBinding" && unit[part].args.len()==1 &&
+                unit[unit[part].args[0]].text==name) return true
+            }
+        }
+    }
+    return false
+}
+
+fn inScope(&unit:[Op],at:int):bool {
+    name=unit[at].text.clone()
+    for offset in unit.len()-at-1 {
+        p=at+offset+1
+        if (unit[p].body.len()==0 && unit[p].other.len()==0) continue
+        if (unit[p].kind=="MatchArm" && unit[p].args.len()==1) {
+            pat=unit[p].args[0]
+            if (pat<at && unit[pat].kind=="Call" && unit[pat].args.len()>1) {
+                for a in unit[pat].args.len()-1 {
+                    slot=unit[pat].args[a+1]
+                    if (unit[slot].kind=="Variable" && unit[slot].text==name) return true
+                }
+            }
+        }
+        if (unit[p].kind=="For" && unit[p].text==name && unit[p].args.len()==1 && unit[p].args[0]<at) return true
+        if (unit[p].kind=="Function" || unit[p].kind=="FunctionExpr" || unit[p].kind=="AsyncFunction") {
+            for arg in unit[p].args.clone() {
+                if (arg<at && unit[arg].kind=="Parameter" && unit[arg].text==name) return true
+            }
+        }
+        if (afterLocal(unit,unit[p].body,at,name) || afterLocal(unit,unit[p].other,at,name)) return true
+    }
+    return false
+}
+
+fn qualify(unit:[Op],index:int,&entry:[Op],end:int):[Op]! {
+    local={}
+    entrySymbols={}
+    for item in entry[end].args.clone() {
+        if (entry[item].kind!="Import") {
+            symbol=entry[item].text.clone()
+            entrySymbols[symbol]=1
+        }
+    }
+    for k in unit[unit.len()-1].args.clone() {
+        if (unit[k].kind!="Function" && unit[k].kind!="Struct") fail "unsupported namespace member"
+        key=unit[k].text.clone()
+        if (local.get_or(key.clone(),0)!=0) fail "duplicate module declaration"
+        local[key]=1
+    }
+    // Lexical type variables can shadow public concrete types. Mark the
+    // entire original function's postorder range before qualifying names.
+    start=0
+    // An ordinal of zero is absent. Only the current declaration's
+    // ordinal can mark a name as a type parameter in this scope.
+    vars={}
+    scope=0
+    for k in unit[unit.len()-1].args.clone() {
+        scope+=1
+        for j in unit[k].args.clone() {
+            if (unit[j].kind=="TypeParameter") {
+                parameter=unit[j].text.clone()
+                vars[parameter]=scope
+            }
+        }
+        for offset in k+1-start {
+            j=start+offset
+            kind=unit[j].kind.clone()
+            name=unit[j].text.clone()
+            if (kind!="Variable" && kind!="TypeName" && kind!="StructLiteral" && j!=k) continue
+            own=false
+            if (local.get_or(name,0)==1) own=true
+            if (!own) {
+                if (entrySymbols.get_or(name,0)==0) continue
+            }
+            if (kind=="TypeName") {
+                if (vars.get_or(name,0)==scope) continue
+            }
+            if (kind=="Variable" && inScope(unit,j)) continue
+            // Unresolved names cannot bind to symbols in the importing module.
+            if (!own) fail "ambiguous reference across module scopes"
+            unit[j].text=qualified(index,name)
+        }
+        start=k+1
+    }
+    return ok(unit)
+}
+
+fn ImportProducts(&bin:str,&source:str,&paths:[str],&work:str,growth:bool):[Op]! {
+    none:[Op]=[]
+    if (paths.len()<2 || paths.len()>16) return ok(none)
+    tree=readTree(bin,source,paths[0],work,0,growth)?
+    aliases={}
+    functions={}
+    targets={}
+    required={}
+    pending=0
+    references={}
+    defs:[int]=[]
+    end=tree.len()-1
+    used={}
+    requested={}
+    group=0
+    for k in tree[end].args.clone() {
+        name=tree[k].text.clone()
+        if (tree[k].kind!="Import") {
+            defs=defs.push(k)
+            continue
+        }
+        if (tree[k].args.len()==0) return ok(none)
+        if (!name.starts_with("./") && !name.starts_with("../")) return ok(none)
+        dep=dependency(paths[0],name,paths)?
+        // Index both the bound name and the source declaration. Only the
+        // local name participates in shadowing and unused-import checks.
+        // Duplicate source names are forbidden within one group only.
+        group+=1
+        for item in tree[k].args.clone() {
+            named=growth && tree[item].kind=="ImportName"
+            if (!named && (tree[item].kind!="ImportNamespace" || tree[k].args.len()!=1)) return ok(none)
+            member=tree[item].text.clone()
+            alias=member.clone()
+            if (tree[item].args.len()!=0) {
+                if (!named || tree[item].args.len()!=1) return ok(none)
+                binding=tree[item].args[0]
+                if (tree[binding].kind!="ImportAlias" || tree[binding].args.len()!=0) return ok(none)
+                alias=tree[binding].text.clone()
+            }
+            if (aliases.get_or(alias.clone(),0)!=0) fail "duplicate namespace"
+            if (functions.get_or(alias.clone(),0)!=0) fail "duplicate import binding"
+            if (named) {
+                if (!exported(member)) fail "private module member"
+                if (requested.get_or(member,0)==group) fail "duplicate import name"
+                requested[member.clone()]=group
+                originalIndex=item+1
+                functions[alias.clone()]=originalIndex
+                targets[alias.clone()]=dep
+                key=qualified(dep,member)
+                if (required.get_or(key.clone(),0)==0) pending+=1
+                required[key]=1
+            } else aliases[alias]=dep
+        }
+        dependencyKey=str(dep)
+        used[dependencyKey]=1
+    }
+    for i in end {
+        kind=tree[i].kind.clone()
+        if (pending>0 && kind=="Call" && tree[i].args.len()>0 && tree[tree[i].args[0]].kind=="Variable") {
+            callee=tree[i].args[0]
+            name=tree[callee].text.clone()
+            original=functions.get_or(name.clone(),0).as_int()?
+            if (original!=0 && !inScope(tree,callee)) {
+                dep=targets.get_or(name.clone(),0).as_int()?
+                references[name.clone()]=1
+                tree[callee].text=qualified(dep,tree[original-1].text)
+            }
+        } else if (kind=="Field" && tree[tree[i].args[0]].kind=="Variable") {
+            owner=tree[tree[i].args[0]].text.clone()
+            dep=aliases.get_or(owner,0).as_int()?
+            if (dep!=0 && !inScope(tree,tree[i].args[0])) {
+                references[owner]=1
+                name=tree[i].text.clone()
+                if (!exported(name)) fail "private module member"
+                tree[i].kind="Variable"
+                tree[i].text=qualified(dep,name)
+                tree[i].args=[]
+            }
+        } else if (kind=="Function" || kind=="AsyncFunction" || kind=="Struct" || kind=="Enum") {
+            declaration=tree[i].text.clone()
+            if (aliases.get_or(declaration,0)!=0) fail "conflicting namespace declaration"
+            if (pending>0) {
+                if (functions.get_or(declaration,0)!=0) fail "conflicting import declaration"
+            }
+        }
+    }
+    for n in tree[end].args.clone() {
+        if (tree[n].kind!="Import") continue
+        for item in tree[n].args.clone() {
+            binding=item
+            if (tree[item].args.len()!=0) binding=tree[item].args[0]
+            alias=tree[binding].text.clone()
+            if (!alias.starts_with("_")) {
+                if (references.get_or(alias,0)==0) fail "unused import "+alias
+            }
+        }
+    }
+    for j in paths.len()-1 {
+        index=j+1
+        depKey=str(index)
+        if (used.get_or(depKey,0)!=1) fail "only direct dependencies can be specialized"
+        dep=qualify(readTree(bin,source,paths[index],work,index,growth)?,index,tree,end)?
+        base=tree.len()
+        if (base+dep.len()>4096) fail "module specialization exceeds node budget"
+        for k in dep[dep.len()-1].args.clone() {
+            // Only a top-level function from the requested module can satisfy a named import.
+            if (pending>0 && dep[k].kind=="Function") {
+                exportName=dep[k].text.clone()
+                if (required.get_or(exportName,0)==1) pending-=1
+            }
+            defs=defs.push(k+base)
+        }
+        for n in dep {
+            n.args=shift(n.args,base)
+            n.body=shift(n.body,base)
+            n.other=shift(n.other,base)
+            tree=tree.push(n)
+        }
+    }
+    if (pending!=0) fail "missing exported function"
+    root=tree[end].clone()
+    root.args=defs
+    tree=tree.push(root)
+    return ok(tree)
+}

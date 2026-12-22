@@ -126,8 +126,8 @@ function expressionBefore(source, endOffset = source.length) {
                 return undefined;
             start = receiver;
         }
-        while (tokens[start - 1]?.text === "await")
-            start--;
+        // Postfix calls and member access bind before unary await. An explicit
+        // (await value) is already included by the paired-delimiter case above.
         return start;
     };
     const first = consume(tokens.length - 1, 0);
@@ -141,7 +141,11 @@ class SemanticModel {
         this.source = source;
         this.options = options;
         this.pairs = new Map();
+        this.valueUses = new Set();
+        this.globPaths = [];
+        this.fieldKeys = new Set();
         this.busy = new Set();
+        this.remainingGenericCalls = 0;
         this.expressionDepth = 0;
         this.structureDepth = 0;
         this.tokens = tokenize(source);
@@ -170,19 +174,86 @@ class SemanticModel {
                     result.set(binding.name, this.symbol(binding, offset));
             }
         }
+        for (const [name, member] of this.globSymbols()) {
+            if (member && !result.has(name))
+                result.set(name, member);
+        }
         return [...result.values()];
+    }
+    // Non-std shorthand exposes each public declaration directly. Importers
+    // can remain open while another module is saved, so do not snapshot exports.
+    globSymbols() {
+        const found = new Map();
+        for (const path of this.globPaths) {
+            for (const [name, member] of this.options.resolveImport?.(path)?.members ?? []) {
+                found.set(name, found.has(name) ? undefined : member);
+            }
+        }
+        return found;
+    }
+    globSymbol(name) {
+        return this.globPaths.length && /^[A-Z]/.test(name) ? this.globSymbols().get(name) : undefined;
     }
     resolve(name, offset) {
         const binding = this.lookup(name, this.scopeAt(offset), offset);
-        return binding && this.symbol(binding, offset);
+        return binding ? this.symbol(binding, offset) : this.globSymbol(name);
+    }
+    /**
+     * Resolve only ordinary local bindings that the parser saw as declarations
+     * or value expressions. Unknown syntax must not yield a partial rename.
+     * Keys, members and unrelated homonyms are not references to this binding.
+     */
+    localReferences(offset, newName) {
+        const selected = this.tokens.find((token) => token.start === offset && token.kind === "id");
+        if (!selected)
+            return undefined;
+        const binding = this.lookup(selected.text, this.scopeAt(offset), offset);
+        if (!binding || binding.scope === this.root)
+            return undefined;
+        const local = binding.kind === "variable" && binding.expression && binding.expression.tag !== "project";
+        if (!local && !(binding.kind === "parameter" && binding.scope.functionScope))
+            return undefined;
+        const { name, token: declaration, scope } = binding;
+        if (newName && newName !== name && (this.lookup(newName, scope, declaration.start) || this.globSymbol(newName)))
+            return undefined;
+        const uses = [];
+        for (let i = 0; i < this.tokens.length; i++) {
+            const token = this.tokens[i];
+            if (token.start < scope.start || token.start >= scope.end)
+                continue;
+            // Templates are opaque lexer tokens. A possible interpolation or
+            // capture inside one requires a more complete model to edit safely.
+            if (token.kind === "string" && token.text.startsWith("`") && token.text.includes("{")
+                && (token.text.includes(name) || newName && token.text.includes(newName)))
+                return undefined;
+            if (token.kind !== "id")
+                continue;
+            if (newName !== undefined && newName !== name && token.text === newName)
+                return undefined;
+            if (token.text !== name || token === declaration)
+                continue;
+            const prev = this.tokens[i - 1]?.text;
+            if (prev === "." || prev === "?." || this.fieldKeys.has(token))
+                continue;
+            if (this.lookup(name, this.scopeAt(token.start), token.start) !== binding)
+                continue;
+            if (!this.valueUses.has(token))
+                return undefined;
+            uses.push(token);
+        }
+        return selected === declaration || uses.includes(selected) ? { name, declaration, uses } : undefined;
     }
     resolveExpression(expression, offset) {
+        this.remainingGenericCalls = 256;
         const fragment = new SemanticModel(expression, this.options);
         for (const token of fragment.tokens) {
             token.start = offset;
             token.end = offset;
         }
-        const expr = fragment.expression(0, fragment.tokens.length, this.scopeAt(offset), false);
+        // Parsing a callback must not install parameters or revisions in the document.
+        const scope = { start: offset, end: offset, symbols: [], children: [] };
+        const expr = fragment.expression(0, fragment.tokens.length, scope);
+        scope.parent = this.scopeAt(offset);
         // References in a query fragment resolve in the original document's scope.
         return this.infer(expr, offset, 0);
     }
@@ -215,6 +286,7 @@ class SemanticModel {
         return undefined;
     }
     symbol(binding, offset) {
+        this.remainingGenericCalls = 256;
         return { name: binding.name, start: binding.token.start, end: binding.token.end, kind: binding.kind,
             type: this.bindingType(binding, offset, 0), detail: binding.annotation?.map((token) => token.text).join("") };
     }
@@ -229,8 +301,14 @@ class SemanticModel {
                 return this.functionType(binding.fn, offset, depth + 1);
             if (binding.annotation?.length)
                 return this.typeTokens(binding.annotation, binding.scope, offset, depth + 1);
-            if (binding.qualifiedName)
-                return this.external(binding.qualifiedName, undefined, true) ?? { kind: "object", qualifiedName: binding.qualifiedName };
+            if (binding.importPath) {
+                const path = binding.importPath;
+                if (path === "std" || path.startsWith("std.")) {
+                    const qualified = binding.importName ? `${path}.${binding.importName}` : path;
+                    return this.external(qualified, undefined, true) ?? UNKNOWN;
+                }
+                return this.options.resolveImport?.(path, binding.importName) ?? UNKNOWN;
+            }
             let type = binding.expression ? this.infer(binding.expression, Math.min(offset, binding.token.start), depth + 1) : UNKNOWN;
             for (const revision of binding.revisions ?? []) {
                 if (revision.token.start > offset)
@@ -351,6 +429,8 @@ class SemanticModel {
                 if (body < end && this.tokens[body].text === "{") {
                     const close = this.close(body, end);
                     const child = this.child(scope, this.tokens[body].start, close < end ? this.tokens[close].end : this.source.length + 1);
+                    if (token.text === "if" || token.text === "while")
+                        this.expression(i + 1, body, scope);
                     if (token.text === "catch") {
                         const parameter = this.tokens.slice(i + 1, body).find((part) => part.kind === "id");
                         if (parameter)
@@ -381,8 +461,10 @@ class SemanticModel {
                     // Reassignment updates an existing name; it never creates a fake
                     // shadow declaration in a nested branch.
                     const existing = this.lookup(token.text, scope, token.start);
-                    if (existing)
+                    if (existing) {
+                        this.valueUses.add(token);
                         (existing.revisions ?? (existing.revisions = [])).push({ token, scope, expression });
+                    }
                     else
                         scope.symbols.push({ name: token.text, token, kind: "variable", scope,
                             annotation: this.tokens[i + 1]?.text === ":" ? this.tokens.slice(i + 2, equal) : undefined, expression });
@@ -406,7 +488,7 @@ class SemanticModel {
         const modulePath = stringValue(pathToken);
         const first = this.tokens[start + 1];
         if (first?.kind === "id" && first.text !== "from")
-            scope.symbols.push({ name: first.text, token: first, kind: "module", scope, hoisted: true, qualifiedName: modulePath });
+            scope.symbols.push({ name: first.text, token: first, kind: "module", scope, hoisted: true, importPath: modulePath });
         else if (first?.text === "{") {
             for (const [a, b] of this.split(start + 2, this.close(start + 1, stop))) {
                 const imported = this.tokens[a];
@@ -414,13 +496,14 @@ class SemanticModel {
                     continue;
                 const local = this.tokens[a + 1]?.text === "as" ? this.tokens[a + 2] : imported;
                 if (local && local.start < (this.tokens[b]?.start ?? Infinity))
-                    scope.symbols.push({ name: local.text, token: local, kind: "module", scope, hoisted: true, qualifiedName: `${modulePath}.${imported.text}` });
+                    scope.symbols.push({ name: local.text, token: local, kind: "module", scope, hoisted: true, importPath: modulePath, importName: imported.text });
             }
         }
-        else {
-            const name = modulePath.replace(/\\/g, "/").replace(/\.ku$/, "").split(/[/.]/).filter(Boolean).pop();
-            if (name)
-                scope.symbols.push({ name, token: pathToken, kind: "module", scope, hoisted: true, qualifiedName: modulePath });
+        else if (modulePath.startsWith("std.")) {
+            scope.symbols.push({ name: modulePath.slice(4), token: pathToken, kind: "module", scope, hoisted: true, importPath: modulePath });
+        }
+        else if (modulePath !== "std" && scope === this.root) {
+            this.globPaths.push(modulePath);
         }
         return Math.max(start + 1, stop);
     }
@@ -461,6 +544,7 @@ class SemanticModel {
             i++;
         i++; // fn
         const name = named && this.tokens[i]?.kind === "id" ? this.tokens[i++] : undefined;
+        const afterName = i;
         while (i < end && this.tokens[i].text !== "(")
             i++;
         const parameterEnd = this.close(i, end);
@@ -471,6 +555,12 @@ class SemanticModel {
         const close = this.close(body, end);
         const scope = this.child(parent, this.tokens[i]?.start ?? this.tokens[start].start, close < end ? this.tokens[close].end : this.source.length + 1);
         scope.functionScope = true;
+        if (name && this.tokens[afterName]?.text === "<" && this.tokens[i - 1]?.text === ">") {
+            const parts = this.split(afterName + 1, i - 1);
+            if (parts.length && parts.every(([a, b]) => a + 1 === b && this.tokens[a].kind === "id")) {
+                scope.typeParameters = parts.map(([a]) => this.tokens[a].text);
+            }
+        }
         const fn = { scope, parameters: [], returns: [], async, annotation: annotationStart >= 0 ? this.tokens.slice(annotationStart, body) : undefined };
         if (name)
             parent.symbols.push({ name: name.text, token: name, kind: "function", scope: parent, hoisted: true, fn });
@@ -594,6 +684,8 @@ class SemanticModel {
                     spreads.push(this.expression(a + 1, b, scope, createScopes));
                     continue;
                 }
+                if (tokens[a + 1]?.text === ":")
+                    this.fieldKeys.add(key);
                 const fieldToken = key.kind === "string" ? { ...key, text: stringValue(key) } : key;
                 fields.push({ token: fieldToken, value: tokens[a + 1]?.text === ":" ? this.expression(a + 2, b, scope, createScopes) : { tag: "id", token: key, scope } });
             }
@@ -618,6 +710,7 @@ class SemanticModel {
             at++;
         }
         else if (first.kind === "id") {
+            this.valueUses.add(first);
             value = { tag: "id", token: first, scope };
             at++;
             if (tokens[at]?.text === "{") {
@@ -664,7 +757,7 @@ class SemanticModel {
             returns = UNKNOWN;
         if (fn.async)
             returns = { kind: "task", valueType: returns };
-        return { kind: "function", name: "fn", returnType: returns, parameters: fn.parameters.map((parameter) => ({ name: parameter.name, type: this.bindingType(parameter, offset, depth + 1) })) };
+        return { kind: "function", name: "fn", typeParameters: fn.scope.typeParameters, returnType: returns, parameters: fn.parameters.map((parameter) => ({ name: parameter.name, type: this.bindingType(parameter, offset, depth + 1) })) };
     }
     typeTokens(tokens, scope, offset, depth) {
         if (!tokens.length || depth > 48)
@@ -715,6 +808,10 @@ class SemanticModel {
             return { ...this.namedType(text), kind: "array", name: text, elementType: this.typeTokens(tokenize(text.slice(1, -1)), scope, offset, depth + 1) };
         if (["int", "float", "bool", "str", "null"].includes(text))
             return this.namedType(text) ?? primitive(text);
+        for (let parent = scope; parent; parent = parent.parent) {
+            if (parent.typeParameters?.includes(text))
+                return { kind: "unknown", name: text };
+        }
         const binding = this.lookup(text, scope, offset);
         if (binding && (binding.kind === "struct" || binding.kind === "enum"))
             return this.bindingType(binding, offset, depth + 1);
@@ -732,6 +829,9 @@ class SemanticModel {
             if (type.kind === "object" && type.name && type.members && type.name !== type.qualifiedName)
                 return type;
         }
+        const exported = this.globSymbol(text);
+        if (exported?.kind === "struct" || exported?.kind === "enum")
+            return exported.type;
         return this.namedType(text) ?? { kind: "unknown", name: text };
     }
     infer(expression, offset, depth) {
@@ -742,7 +842,7 @@ class SemanticModel {
             case "type": return this.decorate(expression.type);
             case "id": {
                 const binding = this.lookup(expression.token.text, expression.scope, Math.min(offset, expression.token.start));
-                return binding ? this.bindingType(binding, offset, depth + 1) : this.external(expression.token.text) ?? UNKNOWN;
+                return binding ? this.bindingType(binding, offset, depth + 1) : this.globSymbol(expression.token.text)?.type ?? this.external(expression.token.text) ?? UNKNOWN;
             }
             case "function": return this.functionType(expression.fn, offset, depth + 1);
             case "array": {
@@ -772,7 +872,10 @@ class SemanticModel {
                     return this.external(`${base.qualifiedName}.${expression.name}`) ?? { kind: "unknown", qualifiedName: `${base.qualifiedName}.${expression.name}` };
                 return UNKNOWN;
             }
-            case "index": return this.infer(expression.base, offset, depth + 1).elementType ?? UNKNOWN;
+            case "index": {
+                const base = this.infer(expression.base, offset, depth + 1);
+                return (base.name === "StringMap" ? base.valueType : base.elementType) ?? UNKNOWN;
+            }
             case "call": {
                 if (expression.base.tag === "id" && expression.base.token.text === "ok" && !this.lookup("ok", expression.base.scope, offset))
                     return { kind: "result", valueType: expression.args[0] ? this.infer(expression.args[0], offset, depth + 1) : UNKNOWN };
@@ -780,7 +883,7 @@ class SemanticModel {
                     return this.infer(expression.base.base, offset, depth + 1);
                 const base = this.infer(expression.base, offset, depth + 1);
                 const external = base.qualifiedName ? this.external(base.qualifiedName, expression.args.length) : undefined;
-                return (external ?? base).returnType ?? UNKNOWN;
+                return this.callResult(external ?? base, expression.args, offset, depth);
             }
             case "await": {
                 const base = this.infer(expression.base, offset, depth + 1);
@@ -808,6 +911,62 @@ class SemanticModel {
             }
         }
     }
+    // Only substitute declared parameters. Leave overloads and ownership checking
+    // to the compiler. Missing or conflicting bindings never become a guessed type.
+    callResult(fn, args, offset, depth) {
+        const result = fn.returnType ?? UNKNOWN;
+        const names = fn.typeParameters;
+        if (!names?.length || !fn.parameters)
+            return result;
+        // Repeated arguments such as Pick(x, x) can form a wide dependency graph
+        // while a file is incomplete. Bound work independently of recursion depth.
+        if (this.remainingGenericCalls-- <= 0)
+            return UNKNOWN;
+        const parameters = fn.parameters;
+        if (args.length > parameters.length || parameters.slice(args.length).some(p => !p.optional))
+            return UNKNOWN;
+        const values = new Map();
+        const variable = (type) => type.kind === "unknown" && type.name && names.includes(type.name) ? type.name : undefined;
+        const bind = (expected, actual) => {
+            const key = variable(expected);
+            if (key) {
+                const prior = values.get(key);
+                const value = expected.nullable && actual.nullable ? { ...actual, nullable: false } : actual;
+                values.set(key, actual.kind === "unknown" || actual.name === "null" || (prior && !this.sameType(prior, value)) ? UNKNOWN : value);
+            }
+            else if (expected.kind === actual.kind) {
+                if (expected.elementType && actual.elementType)
+                    bind(expected.elementType, actual.elementType);
+                if (expected.valueType && actual.valueType)
+                    bind(expected.valueType, actual.valueType);
+                if (expected.returnType && actual.returnType)
+                    bind(expected.returnType, actual.returnType);
+                expected.parameters?.forEach((parameter, i) => {
+                    if (actual.parameters?.[i])
+                        bind(parameter.type, actual.parameters[i].type);
+                });
+            }
+        };
+        const substitute = (type) => {
+            const key = variable(type);
+            if (key) {
+                const actual = values.get(key) ?? UNKNOWN;
+                return type.nullable ? { ...actual, nullable: true } : actual;
+            }
+            if (type.kind === "array" && type.elementType) {
+                const elementType = substitute(type.elementType);
+                const name = `[${elementType.name ?? "unknown"}]`;
+                return { ...this.namedType(name), kind: "array", name, elementType, nullable: type.nullable };
+            }
+            if (type.kind === "function" && type.returnType)
+                return {
+                    ...type, parameters: type.parameters?.map(p => ({ ...p, type: substitute(p.type) })), returnType: substitute(type.returnType),
+                };
+            return type.valueType ? { ...type, valueType: substitute(type.valueType) } : type;
+        };
+        args.forEach((arg, i) => bind(parameters[i].type, this.infer(arg, offset, depth + 1)));
+        return substitute(result);
+    }
     decorate(type) {
         return !type.members && type.name ? this.namedType(type.name) ?? type : type;
     }
@@ -818,13 +977,16 @@ class SemanticModel {
         const signature = (0, metadataModel_1.stdSignature)(name, argumentCount);
         if (signature)
             return { ...this.signatureType(signature), qualifiedName: name };
-        const members = allowModule ? (0, metadataModel_1.moduleMembers)(name) : [];
+        // Verified against src/stdlib/metadata.rs::module_requires_import.
+        const implicit = ["lexer", "parser", "string", "array", "object", "json", "time"].includes(name);
+        const members = allowModule || implicit ? (0, metadataModel_1.moduleMembers)(name) : [];
         return members.length ? { kind: "object", name, qualifiedName: name, members: this.metadataMembers(members) } : undefined;
     }
     signatureType(signature) {
-        return { kind: "function", name: signature.label, parameters: signature.parameters.map((parameter) => ({
-                name: parameter.name, type: this.typeTokens(tokenize(parameter.type), this.root, 0, 0), optional: parameter.optional,
-            })), returnType: this.typeTokens(tokenize(signature.returns), this.root, 0, 0) };
+        const scope = signature.typeParameters ? { ...this.root, typeParameters: signature.typeParameters } : this.root;
+        return { kind: "function", name: signature.label, signature, typeParameters: signature.typeParameters, parameters: signature.parameters.map((parameter) => ({
+                name: parameter.name, type: this.typeTokens(tokenize(parameter.type), scope, 0, 0), optional: parameter.optional,
+            })), returnType: this.typeTokens(tokenize(signature.returns), scope, 0, 0) };
     }
     namedType(name) {
         const override = this.options.resolveExternalType?.(name);

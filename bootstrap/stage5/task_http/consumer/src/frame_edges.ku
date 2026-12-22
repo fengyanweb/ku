@@ -1,0 +1,152 @@
+import { Op, TextLiteral } from "./numeric.ku"
+import { CopyType } from "./products_types.ku"
+import { ClientFact } from "./http_async_types.ku"
+import { TaskFrameSite, TaskPlace } from "./task_abi.ku"
+import { EmitFrameEdge } from "./task_transitions.ku"
+import { FrameBuild, FrameRef, FrameMap, FrameAlloc, FrameSlot, FrameMove, FrameClear, FrameGet,
+    FrameProject, FrameText, FrameStore, FrameError, FrameExit } from "./frame_slots.ku"
+
+fn arm(n:int):str {
+    return "  case "+str(n)+"u:;\n"
+}
+
+fn FrameSuspend(seed:FrameBuild,&ops:[Op],&f:ClientFact):FrameBuild! {
+    s=seed
+    if (s.lazy!=0 || s.branch>=0 || s.guard>=0 || s.states>4091) fail "frame nested edge"
+    args:[int]=[]
+    started=-1
+    input=-1
+    if (f.action=="await") {
+        call=f.source
+        for j in ops[call].args.len()-1 {
+            pin=FrameGet(s,ops[call].args[j+1])?
+            if (pin.slot<0 || pin.expr!=TaskPlace(pin.slot)?) fail "frame nonmaterialized argument"
+            args=args.push(pin.slot)
+        }
+        started=s.types.len()
+        s=FrameAlloc(s,"#task")?
+        input=s.types.len()
+        s=FrameAlloc(s,"#task")?
+    } else {
+        pin=FrameGet(s,f.source)?
+        if (f.action=="time.sleep") {
+            input=s.types.len()
+            s=FrameStore(s,ops,f.source,pin)?
+        } else {
+            if (pin.ty!="#config" || pin.slot<0) fail "frame request owner"
+            input=pin.slot
+        }
+    }
+    payload=""
+    for ch in f.type_name.clone().chars() {
+        if (ch!="!") payload+=ch
+    }
+    output=s.types.len()
+    s=FrameAlloc(s,f.type_name.clone())?
+    s=FrameAlloc(s,payload)?
+    error=s.result.clone()+"!"
+    if (f.handler>=0) error="KuError"
+    s=FrameAlloc(s,error)?
+    pc=s.states
+    s.states+=5
+    site=TaskFrameSite{owner:s.owner,state:pc,ready:pc+1,cleanup:pc+2,input:input,output:output,
+        started:started,args:args,cached:[],regions:false,value:output+1,error:output+2,
+        success:pc+3,failure:pc+4}
+    parts=EmitFrameEdge(ops,f,site)?
+    s.code+=parts.start+"  frame->header.state="+str(pc)+"u;\n  goto ku_task_dispatch;\n"
+    s.code+=arm(pc)+parts.poll+arm(pc+1)+parts.branch+arm(pc+2)+"  goto ku_task_terminated;\n"
+    s.code+=arm(pc+4)
+    if (f.handler>=0) {
+        s.branch=pc+3
+        s.caught=output+2
+    } else {
+        err=FrameSlot(s,output+2)?
+        s.code+=FrameError("ku_error_move(&"+err.expr.clone()+".error)",false)
+        s.code+=arm(pc+3)
+    }
+    value=FrameSlot(s,output+1)?
+    return FrameMap(s,f.node,value)
+}
+
+// Destructuring consumes one record. The retained rest is represented by
+// that same slot. Exclusions and moved-place checks ran in the semantic pass.
+fn unpackField(&s:FrameBuild,&ops:[Op],item:int):FrameRef! {
+    for k in ops.len()-item-1 {
+        i=item+1+k
+        if (ops[i].kind!="ObjectDestructureAssign") continue
+        for n in ops[i].args.clone() {
+            if (n!=item) continue
+            src=ops[i].args[ops[i].args.len()-1]
+            value=FrameGet(s,src)?
+            part=FrameProject(ops,value,ops[item].text)?
+            if (!CopyType(part.ty) || part.absent!="0") fail "frame owned destructuring field"
+            return ok(part)
+        }
+    }
+    fail "frame missing destructuring source"
+}
+
+fn FrameBinding(seed:FrameBuild,&ops:[Op],&f:ClientFact):FrameBuild! {
+    s=seed
+    kind=ops[f.node].kind.clone()
+    if (kind=="Parameter") {
+        index=s.types.len()
+        s=FrameAlloc(s,f.type_name.clone())?
+        p=FrameSlot(s,index)?
+        return FrameMap(s,f.node,p)
+    }
+    if (kind=="CatchBinding") {
+        q=FrameSlot(s,s.caught)?
+        return FrameMap(s,f.node,q)
+    }
+    if (kind=="ObjectDestructureLocal") {
+        part=unpackField(s,ops,f.source)?
+        return FrameMap(s,f.node,part)
+    }
+    if (f.action=="argument") {
+        operand=FrameGet(s,f.node)?
+        if (operand.ty!=f.type_name) fail "frame argument representation"
+        return FrameStore(s,ops,f.node,operand)
+    }
+    src=FrameGet(s,f.source)?
+    if (f.action=="bind" && f.handler<0 && kind=="Assign" && CopyType(src.ty)) return FrameStore(s,ops,f.node,src)
+    if (f.action=="closure") src.ty="fn():bool"
+    return FrameMap(s,f.node,src)
+}
+
+fn FrameStatement(seed:FrameBuild,&ops:[Op],&f:ClientFact):FrameBuild! {
+    s=seed
+    op=f.action.clone()
+    i=f.node
+    if (op=="try.catch") {
+        if (s.branch<0 || s.caught<0) fail "frame catch edge"
+        s.code+=arm(s.branch)
+        s.branch=-1
+        s.caught=-1
+    } else if (op=="println") {
+        text=FrameGet(s,ops[f.source].args[1])?
+        s.code+="  { KuString message="+text.expr+";\n"
+        s.code+="  if (ku_output_write(message.ptr,message.len)<0 || ku_output_printf(\"\\n\")<0 || ku_output_flush()<0) {\n"
+        s.code+=FrameError("ku_error_make(KU_FRAME_LITERAL(\"io\"),KU_FRAME_LITERAL(\"write_failed\"),KU_FRAME_LITERAL(\"output write failed\"))",true)+"  } }\n"
+    } else if (op=="guard.fail") {
+        cond=FrameGet(s,ops[i].args[0])?
+        // Guard conditions are already checked booleans. Keep the grouped
+        // expression intact even when its root is an equality comparison.
+        s.code+="  if ((bool)("+cond.expr+")) {\n"
+        s.guard=f.source
+    } else if (op=="fail") {
+        s.literals+=TextLiteral(f.source,ops[f.source].text)?
+        s.code+=FrameError("ku_error_make(KU_FRAME_LITERAL(\"ku\"),KU_FRAME_LITERAL(\"fail\"),"+FrameText(f.source)+")",false)
+        if (s.guard>=0) {
+            if (s.guard!=i) fail "frame missing failure arm"
+            s.code+="  }\n"
+            s.guard=-1
+        }
+    } else if (op=="return") {
+        result=FrameGet(s,ops[f.source].args[1])?
+        s.code+="  frame->result.ok=true; frame->result.value="+FrameMove(ops,result)?+";\n"
+        if (!CopyType(result.ty)) s.code+=FrameClear(result)?
+        s.code+=FrameExit(false)
+    } else fail "frame unsupported statement "+op
+    return ok(s)
+}

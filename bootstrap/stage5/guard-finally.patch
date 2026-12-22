@@ -1,0 +1,57 @@
+--- a/bootstrap/semantics/linked_statement_c.ku
++++ b/bootstrap/semantics/linked_statement_c.ku
+@@ -221,9 +221,9 @@
+ }
+
+-fn CheckLinkedFinallyContext(&state: LinkedNullState, &node: Node, &result: TypeNameBinding, depth: int): null! {
++fn CheckLinkedFinallyContext(&state: LinkedNullState, &node: Node, &result: TypeNameBinding, allowed: bool): null! {
+     plain_catch = node.edge_count == 3 && result.declaration_kind == "Builtin" && result.name == "null"
+-    if (depth != 0 || state.catch_slot != 0 || (state.plain_value_result && !plain_catch) ||
++    if (!allowed || state.catch_slot != 0 || (state.plain_value_result && !plain_catch) ||
+         !(LinkedCopyResult(result) || LinkedStringResult(result) || !LinkedNullHasResultValue(result))) {
+-        RejectLayout("unsupported_linked_finally", "expected a top-level checked primitive try/finally", DeclarationSpan(node))?
++        RejectLayout("unsupported_linked_finally", "expected a checked primitive try/finally outside loops or active handlers", DeclarationSpan(node))?
+     }
+     return ok(null)
+--- a/bootstrap/semantics/linked_null_c.ku
++++ b/bootstrap/semantics/linked_null_c.ku
+@@ -110,6 +110,6 @@
+
+ fn lowerLinkedFinally(&project: LinkedNullProject, state: LinkedNullState, &node: Node, id: int,
+-                      &result: TypeNameBinding, depth: int, last: bool): LinkedNullRegion! {
+-    CheckLinkedFinallyContext(state, node, result, depth)?
++                      &result: TypeNameBinding, allowed: bool, last: bool): LinkedNullRegion! {
++    CheckLinkedFinallyContext(state, node, result, allowed)?
+     protected = LinkedNullNode(project, 1, LinkedNullChild(project, 1, node, 0))
+     cleanup = LinkedNullNode(project, 1, LinkedNullChild(project, 1, node, 1))
+@@ -132,5 +132,5 @@
+ fn lowerLinkedCaughtFinally(&project: LinkedNullProject, state: LinkedNullState, &node: Node, id: int,
+                             &result: TypeNameBinding, depth: int, last: bool): LinkedNullRegion! {
+-    CheckLinkedFinallyContext(state, node, result, depth)?
++    CheckLinkedFinallyContext(state, node, result, depth == 0)?
+     clauses = ReadLinkedCatchParts(project.supplied[0].named, node)?
+     body = ReadLinkedProtectedTail(project.supplied[0].named, clauses.protected)?
+@@ -170,10 +170,10 @@
+
+ fn lowerLinkedCatch(&project: LinkedNullProject, state: LinkedNullState, &node: Node, id: int,
+-                    &result: TypeNameBinding, depth: int, last: bool): LinkedNullRegion! {
++                    &result: TypeNameBinding, depth: int, last: bool, guarded: bool): LinkedNullRegion! {
+     if (node.edge_count == 3 && LinkedChildKindIs(project, node, 2, "Finally")) {
+         return lowerLinkedCaughtFinally(project, state, node, id, result, depth, last)
+     }
+     if (node.edge_count == 2 && LinkedChildKindIs(project, node, 1, "Finally")) {
+-        return lowerLinkedFinally(project, state, node, id, result, depth, last)
++        return lowerLinkedFinally(project, state, node, id, result, depth == 0 || guarded, last)
+     }
+     if (state.catch_slot != 0 || node.edge_count != 2 || depth >= 8) {
+@@ -260,5 +260,9 @@
+             }
+             if (statement.kind == "Try") {
+-                caught = lowerLinkedCatch(project, next, statement, id, result, depth, index == limit - 1)?
++                // A single-entry conditional arm owns its own exit and temporary
++                // slots. Keep the enclosing depth and loop guards intact. A
++                // protected body may still have only one active error target.
++                guarded = region.kind == "If" && depth < 32 && !break_scope.conditional && break_scope.boundary == 0
++                caught = lowerLinkedCatch(project, next, statement, id, result, depth, index == limit - 1, guarded)?
+                 if (caught.terminal) { return ok(caught) }
+                 next = caught.state

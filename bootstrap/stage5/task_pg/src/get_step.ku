@@ -1,0 +1,77 @@
+import { Op } from "./numeric.ku"
+import { PgBytes, PgStatic } from "./pg_operands.ku"
+import { PgGetShape } from "./get_shape.ku"
+
+fn GetStep(&ops:[Op],&shape:PgGetShape):str! {
+    proc=str(shape.proc)
+    ty="KuStagePgGet_"+proc.clone()
+    name="ku_stage_pg_get_"+proc.clone()+"_"
+    integer="v"+str(shape.number)
+    valid="v"+str(shape.valid)
+    status="v"+str(shape.status)
+    body="v"+str(shape.body)
+    bad=ops[shape.body].args[0]
+    good=ops[shape.readyBody].args[0]
+    neg=""
+    if (!shape.equal) neg="!"
+    code="\nstatic inline uint32_t "
+    code+=name.clone()
+    code+="step("
+    code+=ty.clone()
+    code+=" *s,KuTaskAdapterHostV1 *h,const KuStruct___ku_http_request *req) {\n    if (!s || !ku_task_host_net_valid(h) || !req ||\n        ku_task_frame_ranges_overlap(s,sizeof(*s),req,sizeof(*req))) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n    if (s->done || s->failed || s->retired || h->blocking->pool || h->blocking->charged_bytes ||\n        (s->pc && (!ku_stage_pg_belongs(&s->owner,h) || req!=s->request))) return KU_TASK_DRIVER_INVALID_STATE;\n    if (ku_task_control_atomic_load(&h->control->phase)!=KU_TASK_CONTROL_LIVE) return KU_TASK_DRIVER_PENDING;\n    uint32_t rc=KU_TASK_DRIVER_OK;\n    switch (s->pc) {\n    case 0: {\n        if (!ku_stage_pg_attach(&s->owner,h)) return KU_TASK_DRIVER_INVALID_STATE;\n        s->request=req;\n        s->"
+    code+=integer.clone()
+    code+="=INT64_C("
+    code+=str(ops[ops[shape.number].args[0]].value)
+    code+=");\n        s->"
+    code+=valid.clone()
+    code+="="
+    code+=ops[ops[shape.valid].args[0]].text.clone()
+    code+=";\n        rc=h->reconcile_charge(h->allocation_context);\n        if (rc) break;\n"
+    code+=PgBytes(shape.key,ops[shape.key].text)?
+    code+="        KuValue *v=ku_object_get(req->params,"
+    code+=PgStatic(shape.key)
+    code+=");\n        KuString field=(v && v->tag==KU_STR) ? v->as.s : (KuString){0};\n        rc=ku_task_host_clone_string(h,field,&s->field);\n        s->pc=1;\n        break;\n    }\n    case 1:\n        rc=ku_task_host_clone_string(h,s->field,&s->text);\n        ku_string_drop(&s->field);\n        s->pc=2;\n        break;\n    case 2:\n        rc=ku_task_host_clone_string(h,s->text,&s->copy);\n        s->pc=3;\n        break;\n    case 3: {\n        KuResult_kuvalue decoded=ku_task_host_json_decode(h,s->copy);\n        ku_string_drop(&s->copy);\n        if (decoded.ok) {\n            s->value=ku_value_move(&decoded.value);\n            s->pc=4;\n        } else s->pc=7;\n        ku_result_drop_kuvalue(&decoded);\n        break;\n    }\n    case 4: {\n        KuResult_int converted=ku_task_host_json_as_int(h,&s->value);\n        if (converted.ok) {\n            s->"
+    code+=integer.clone()
+    code+="=converted.value;\n            s->pc=5;\n        } else s->pc=7;\n        ku_result_drop_int(&converted);\n        break;\n    }\n    case 5:\n        s->"
+    code+=valid.clone()
+    code+="=(s->"
+    code+=integer.clone()
+    code+=shape.compare.clone()
+    code+="INT64_C("
+    code+=str(shape.limit)
+    code+="));\n        s->pc=s->"
+    code+=valid.clone()
+    code+=" ? 6u : 7u;\n        break;\n    case 6: {\n        char buffer[21];\n        int len=snprintf(buffer,sizeof(buffer),\"%lld\",(long long)s->"
+    code+=integer.clone()
+    code+=");\n        if (len<0 || (size_t)len>=sizeof(buffer)) {\n            rc=KU_TASK_DRIVER_INVALID_STATE;\n            break;\n        }\n        KuString fragment={(uint8_t*)buffer,(size_t)len,0,KU_STRING_STATIC};\n        rc=ku_task_host_concat_string(h,fragment,(KuString){0},&s->formatted);\n        if (!rc) s->"
+    code+=valid.clone()
+    code+="="
+    code+=neg
+    code+="ku_string_equal(s->formatted,s->text);\n        ku_string_drop(&s->formatted);\n        s->pc=7;\n        break;\n    }\n    case 7: {\n        "
+    code+=name.clone()
+    code+="drop_scratch(s);\n"
+    code+=PgBytes(bad,ops[bad].text)?
+    code+=PgBytes(good,ops[good].text)?
+    code+="        s->"
+    code+=status.clone()
+    code+="=INT64_C("
+    code+=str(ops[ops[shape.status].args[0]].value)
+    code+=");\n        s->"
+    code+=body.clone()
+    code+="="
+    code+=PgStatic(bad)
+    code+=";\n        if (s->"
+    code+=valid.clone()
+    code+=") {\n            s->"
+    code+=status.clone()
+    code+="=INT64_C("
+    code+=str(ops[ops[shape.readyStatus].args[0]].value)
+    code+=");\n            ku_string_drop(&s->"
+    code+=body.clone()
+    code+=");\n            s->"
+    code+=body.clone()
+    code+="="
+    code+=PgStatic(good)
+    code+=";\n        }\n        s->done=true;\n        break;\n    }\n    default: return KU_TASK_DRIVER_INVALID_STATE;\n    }\n    if (!rc) rc=h->reconcile_charge(h->allocation_context);\n    if (rc) { s->failed=true; s->done=false; }\n    return rc;\n}\n"
+    return ok(code)
+}

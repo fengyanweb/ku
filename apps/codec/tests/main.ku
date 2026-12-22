@@ -1,0 +1,23 @@
+import {Base64Encode, Base64Decode, HexEncode, HexDecode, PercentEncode, PercentDecode} from "@codec/text"
+import {fs} from "std"
+
+fn main(): null! {
+    action = fs.read("action")?
+    data = fs.read("input")?
+    if (action == "base64") {
+        print(Base64Encode(data)?)
+    } else if (action == "unbase64") {
+        print(Base64Decode(data)?)
+    } else if (action == "hex") {
+        print(HexEncode(data)?)
+    } else if (action == "unhex") {
+        print(HexDecode(data)?)
+    } else if (action == "percent") {
+        print(PercentEncode(data)?)
+    } else if (action == "unpercent") {
+        print(PercentDecode(data)?)
+    } else {
+        fail "unknown codec"
+    }
+    return ok(null)
+}

@@ -20,6 +20,10 @@ pub fn eval(function: &str, args: &[Value], span: Span) -> KuResult<Option<Value
             let values = one_array("array.is_empty", args, span)?;
             Ok(Some(Value::Bool(values.is_empty())))
         }
+        "join" => {
+            expect_arg_count("array.join", args.len(), 2, span)?;
+            Ok(Some(join(&args[0], &args[1], span)?))
+        }
         "push" => {
             expect_arg_count("array.push", args.len(), 2, span)?;
             let Value::Array(values) = &args[0] else {
@@ -97,4 +101,38 @@ fn one_array<'a>(name: &str, args: &'a [Value], span: Span) -> KuResult<&'a [Val
 
 fn err(message: impl Into<String>) -> Value {
     errors::err("array", "index_out_of_bounds", message)
+}
+
+pub(crate) fn join(array: &Value, sep: &Value, span: Span) -> KuResult<Value> {
+    let Value::Array(values) = array else {
+        return Err(expected_type("array", array, span));
+    };
+    let Value::String(separator) = sep else {
+        return Err(expected_type("str", sep, span));
+    };
+    let overflow = || crate::error::KuError::runtime("array.join result too large", span);
+    let mut size = values
+        .len()
+        .saturating_sub(1)
+        .checked_mul(separator.len())
+        .ok_or_else(overflow)?;
+    for value in values {
+        let Value::String(part) = value else {
+            return Err(expected_type("str", value, span));
+        };
+        size = size.checked_add(part.len()).ok_or_else(overflow)?;
+    }
+    #[cfg(feature = "browser")]
+    crate::browser::allocation(size, span)?;
+    let mut out = String::new();
+    out.try_reserve_exact(size).map_err(|_| overflow())?;
+    for (i, value) in values.iter().enumerate() {
+        if i > 0 {
+            out.push_str(separator);
+        }
+        if let Value::String(part) = value {
+            out.push_str(part);
+        }
+    }
+    Ok(Value::String(out))
 }

@@ -1,0 +1,13 @@
+// Offset and size are bytes. A short block can end before a record boundary.
+fn ReadBlock(&path: str, offset: int, size: int, csv: bool): str! {
+    if (offset < 0 || offset > size) fail "offset outside file"
+    mode = 0
+    if (csv) mode = 1
+    return __ku_interop_str("self", "ReadBlock", path, offset, size, mode)
+}
+
+// CSV only. Permit one oversize record, still capped at 256 KiB.
+fn ReadRecords(&path: str, offset: int, size: int): str! {
+    if (offset < 0 || offset > size) fail "offset outside file"
+    return __ku_interop_str("self", "ReadBlock", path, offset, size, 2)
+}

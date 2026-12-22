@@ -1,0 +1,38 @@
+import { fs } from "std"
+import { Sha256 } from "./host.ku"
+
+fn PortTemplate(&key:str):str! {
+    expected=""
+    if (key=="adapter_function.c.in") expected="031350a3af110b0e15457f6ba2b2e9bc2fd19b2678a5d7e422573a657a13e0e3"
+    if (key=="base.h") expected="265fa9a89a37afd5a5ebdcc2767a992e967949ddf7ca52c499e6316faf90af06"
+    if (key=="blocking_cleanup.c.in") expected="b5845371a9348e4843e779a6b8e97cac696958485ce8d4737e8d0041db9d2050"
+    if (key=="cancel_receipts.c.in") expected="d9fe874cff2d357343525995effe382f7caa9bff90ec57ca0e58daa7403e2427"
+    if (key=="client.h") expected="871412ce5593c745d91948c69c67aeca021899922adc1d476306b065e63639fd"
+    if (key=="dispatch.h.in") expected="d7466b363c99732c1b1c4101115a25f1fdd067e9eba5abccbf308d9b662a23fd"
+    if (key=="exit_deadline.c.in") expected="4b4099d664646096bda753504228e9e7b2d632c5c9dcb0e97541cf5101036fd5"
+    if (key=="http-adapter.h") expected="656e2fe03cc7234241249f950c1b303135af35f9ef235e9675f9a4337187149b"
+    if (key=="http-host.h.in") expected="85e9c0275c6827cb44bc840f1600ded3a892092e07ef4b63fcfc6f30d68bdb20"
+    if (key=="http-root.h.in") expected="ed660f7bb52df09786c30b5b51ae72a65330a2b5f10e7f677b7e78f95d70f155"
+    if (key=="json-adapter.h") expected="4d1f74daa4d121e1612853e9307db8b79e2aae006ca6e2b34bd76bba3056d280"
+    if (key=="json-host.h.in") expected="bdfcbe0ea8f43b2b7b47bb937baf4055968365d9b3f32e7ea072b165d5b4424e"
+    if (key=="json-root.h.in") expected="67769738a585a39ee17db56e96044e8c7e39601ad05cfdf5f389992dba159bf0"
+    if (key=="kernel.h") expected="beb811cbb1cceb990cfb4cf63002acac697434d1877213722d40479f798f9479"
+    if (key=="lifecycle.c.in") expected="f0c2cd9f7e5a763709e77c9c3ecf894ed5cbb5039a1951f8ec437e26e16e40c6"
+    if (key=="network.h") expected="1af47899b3154ffff292ab67c8ea58d13565d8eaab125ef1a36287c70b05fa4e"
+    if (key=="read_receipts.c.in") expected="009bf0e6622a829ed45ea67fc25c93d260ed50df468198941216365e879af953"
+    if (key=="reconcile_after_resume.c.in") expected="f49c994773e637fa2040a9d5ae22ca453f3f362cba54140d326caa2aaa8e92fe"
+    if (key=="reconcile_helper.c.in") expected="7b3ceaacaebeec27fe9254c8d4cb77fa2c98e270c691e659782f81e9cd279288"
+    if (key=="resources.h") expected="cb0bae3b1a550de267fb48d1b3838e548497b53b1135a1da9abbc0011e583c4a"
+    if (key=="start_body.c.in") expected="c6896ed71e1283b294a90114c62c7639800f61829f4319c37ef809b72f157726"
+    if (key=="timer-adapter.h") expected="4d1f74daa4d121e1612853e9307db8b79e2aae006ca6e2b34bd76bba3056d280"
+    if (key=="timer-host.h.in") expected="f6d0369bc581f9919bad7e02f4717cd9b9174cde7abc6864da4d57fc7f8bb103"
+    if (key=="timer-root.h.in") expected="67769738a585a39ee17db56e96044e8c7e39601ad05cfdf5f389992dba159bf0"
+    if (key=="transport.h") expected="1190fc00bca5f34d8f5dc226587d9ba8585fa8b001cccb0fbf72d5b2525964e7"
+    if (key=="value_start.c.in") expected="af7f56d3945ebbb64e2b164d6d20f7c8a06fcf6543c8d4dfb3c5fc1d276cebfc"
+    if (key=="wait_receipts.c.in") expected="8319e7f0f8ccd7f28d241908ff535fffab3970a8924d7cf0f931cc35ffbfb746"
+    if (expected=="") fail "unknown task runtime fragment"
+    cwd=fs.cwd()?
+    text=fs.read(cwd+"/runtime/"+key.clone())?
+    if (text.byte_len()>2097152 || Sha256(text)?!=expected) fail "task runtime SHA256 mismatch"
+    return ok(text)
+}

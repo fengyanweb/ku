@@ -1,0 +1,55 @@
+--- a/bootstrap/semantics/linked_null_read_c.ku
++++ b/bootstrap/semantics/linked_null_read_c.ku
+@@ -331,7 +331,7 @@
+         right.state.code += EmitCheckedScalarArithmetic("sub", left.value.text, right.value.text, out)
+         return ok(LinkedReadonlyExpression(right.state, LinkedBuiltin("int", DeclarationSpan(node)), out))
+     }
+-    if (left.value.ty.name == "int" && (op == "*" || op == "/")) {
++    if (left.value.ty.name == "int" && (op == "*" || op == "/" || op == "%")) {
+         operand = right.value
+         return ok(EmitLinkedMultiplyDivide(right.state, node, id, left.value, operand))
+     }
+--- a/bootstrap/semantics/linked_member_ownership.ku
++++ b/bootstrap/semantics/linked_member_ownership.ku
+@@ -6,7 +6,7 @@
+ import { GuardOwnedDrops, ScalarGuardSlotMove } from "./guarded_struct_c.ku"
+ import { OwningLayoutDropName } from "./nested_struct_c.ku"
+ import { IsLinkedDescendant, MatchesLinkedStructArrayOwner, SameBoundTypeIdentity, TypeNameBinding } from "./type_names.ku"
+-import { EmitCheckedScalarArithmetic } from "./scalar_int_emit.ku"
++import { EmitCheckedScalarArithmetic, EmitCheckedDivisor } from "./scalar_int_emit.ku"
+ import { FieldIndex, HasUnitEnumMember, LayoutIndex, RejectLayout, StructLayout } from "./struct_layouts.ku"
+ import { LinkedBuiltin, LinkedNullArrayPrefix, LinkedNullCType, LinkedNullChild, LinkedNullNode, LinkedNullProject, LinkedNullView, SameLinkedType } from "./linked_null_types_c.ku"
+ import { LinkedNullBinding, LinkedNullExpression, LinkedNullFunction, LinkedNullIntArrayOwner, LinkedNullOwnedArray, LinkedNullOwner, LinkedNullReadableArray, LinkedReadonlyExpression, LinkedRecordFields, LinkedNullSlot, LinkedNullState, LinkedNullValue, LinkedSlotOwnershipMatches } from "./link_plan_c.ku"
+@@ -394,12 +394,7 @@
+         next.code += EmitCheckedScalarArithmetic("mul", left.text, right.text, out)
+     } else {
+         next.uses_div = true
+-        next.code += "    int64_t " + out.clone() + ";\n    {\n"
+-            + "        const int64_t dividend = " + left.text.clone() + ";\n"
+-            + "        const int64_t divisor = " + right.text.clone() + ";\n"
+-            + "        if (divisor == 0) { division_by_zero = true; goto cleanup; }\n"
+-            + "        if (dividend == INT64_MIN && divisor == -1) { overflow = true; goto cleanup; }\n"
+-            + "        " + out.clone() + " = dividend / divisor;\n    }\n"
++        next.code += EmitCheckedDivisor(left.text, right.text, out, node.text == "%")
+     }
+     return LinkedReadonlyExpression(next, LinkedBuiltin("int", DeclarationSpan(node)), out)
+ }
+--- a/bootstrap/semantics/scalar_int_emit.ku
++++ b/bootstrap/semantics/scalar_int_emit.ku
+@@ -573,3 +573,16 @@
+     return "    if (" + error.clone() + "_failed) {\n        result.error = " + error.clone() + ";\n        "
+         + error.clone() + " = (KuBootstrapError){0};\n        goto cleanup;\n    }\n"
+ }
++
++// Ku rejects both signed division and remainder for INT64_MIN and -1.
++// Materialize the operands once, in order, before either exceptional exit.
++fn EmitCheckedDivisor(&left: str, &right: str, &out: str, remainder: bool): str {
++    text = "    int64_t " + out.clone() + ";\n    {\n"
++        + "        const int64_t dividend = " + left.clone() + ";\n"
++        + "        const int64_t divisor = " + right.clone() + ";\n"
++        + "        if (divisor == 0) { division_by_zero = true; goto cleanup; }\n"
++        + "        if (dividend == INT64_MIN && divisor == -1) { overflow = true; goto cleanup; }\n"
++        + "        " + out.clone() + " = dividend "
++    if (remainder) { return text + "% divisor;\n    }\n" }
++    return text + "/ divisor;\n    }\n"
++}

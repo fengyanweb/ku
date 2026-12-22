@@ -1,0 +1,235 @@
+import { fs } from "std"
+import { WalkFiles, NormalizePath } from "@kit/path"
+
+struct Options {
+    action: str
+    root: str
+    destination: str
+    types: [str]
+    prefix: str
+    apply: bool
+}
+
+fn Parse(&args: [str]): Options! {
+    if (args.len() < 2) fail "missing action or directory"
+    action = args[0].clone()
+    if (action != "scan" && action != "copy" && action != "rename") fail "expected scan, copy or rename"
+    i = 2
+    destination = ""
+    if (action == "copy") {
+        if (args.len() < 3 || args[2] == "" || args[2].starts_with("--")) fail "expected an existing destination directory"
+        destination = args[2].clone()
+        i += 1
+    }
+    types: [str] = []
+    prefix = ""
+    apply = false
+    while (i < args.len()) {
+        flag_index = i
+        i += 1
+        if (args[flag_index] == "--apply" && action != "scan" && !apply) {
+            apply = true
+        } else if (args[flag_index] == "--prefix" && action != "scan" && prefix == "" && i < args.len()) {
+            prefix = args[i].clone()
+            if (prefix.trim() == "" || prefix.byte_len() > 128 || prefix.contains("/") || prefix.contains("\\") || prefix.contains(":") || prefix.starts_with("--")) fail "invalid filename prefix"
+            i += 1
+        } else if (args[flag_index] == "--type" && types.len() == 0 && i < args.len()) {
+            types = args[i].lower().split(",")
+            if (types.len() > 128) fail "too many file types"
+            for j in types.len() {
+                if (types[j].trim() == "" || types[j].contains(".") || types[j].contains("/") || types[j].contains("\\")) fail "expected comma-separated extensions without dots"
+            }
+            i += 1
+        } else {
+            fail "invalid or repeated option: " + args[flag_index]
+        }
+    }
+    if (action == "rename" && prefix == "") fail "rename requires --prefix"
+    return ok(Options {
+        action: action, root: args[1].clone(), destination: destination,
+        types: types, prefix: prefix, apply: apply
+    })
+}
+
+struct Name {
+    directory: str
+    filename: str
+    extension: str
+}
+
+fn SplitName(path: str, windows: bool): Name! {
+    sep = "/"
+    if (windows) sep = "\\"
+    parts = path.split(sep)
+    filename = parts[parts.len() - 1].clone()
+    directory = path.slice(0, path.len() - filename.len())?
+    suffixes = filename.split(".")
+    last = suffixes.len() - 1
+    extension = ""
+    if (last > 0 && (last > 1 || suffixes[0] != "")) extension = suffixes[last].lower()
+    return ok(Name { directory: directory, filename: filename, extension: extension })
+}
+
+fn selected(&types: [str], &extension: str): bool {
+    if (types.len() == 0) return true
+    for i in types.len() {
+        if (types[i] == extension || (types[i] == "-" && extension == "")) return true
+    }
+    return false
+}
+
+fn absolute(path: str, &cwd: str, windows: bool): str! {
+    // POSIX leaves two leading slashes implementation-defined. Never compare
+    // them lexically with a single slash when deciding tree containment.
+    if (!windows && path.starts_with("//") && !path.starts_with("///")) fail "ambiguous POSIX // path"
+    if (path.starts_with("/") || (windows && (path.starts_with("\\") || path.contains(":")))) return NormalizePath(path, windows)
+    return NormalizePath(cwd + "/" + path, windows)
+}
+
+// Use component boundaries so that 'in' and 'inbox' are siblings.
+// WalkFiles checks original path components independently of normalization.
+fn destination(&opt: Options, &cwd: str, source: str, windows: bool): str! {
+    if (opt.action != "copy") return ok("")
+    root = source
+    target = absolute(opt.destination.clone(), cwd, windows)?
+    _checked = WalkFiles(opt.destination.clone())?
+    sep = "/"
+    if (windows) sep = "\\"
+    if (!target.ends_with(sep)) target += sep.clone()
+    if (!root.ends_with(sep)) root += sep.clone()
+    if (target.lower().starts_with(root.lower())) fail "destination must be outside the source tree"
+    return ok(target)
+}
+
+struct Step {
+    source: str
+    target: str
+    extension: str
+    bytes: int
+    modifiedUnix: int
+    conflict: str
+}
+
+struct TypeTotal {
+    extension: str
+    count: int
+    bytes: int
+}
+
+struct Plan {
+    files: [Step]
+    byType: [TypeTotal]
+    scanned: int
+    bytes: int
+    conflicts: int
+}
+
+fn Preview(&opt: Options): Plan! {
+    cwd = fs.cwd()?
+    windows = !cwd.starts_with("/")
+    source = absolute(opt.root.clone(), cwd, windows)?
+    paths = WalkFiles(opt.root.clone())?
+    dest = destination(opt, cwd, source, windows)?
+    reserved = {}
+    byType = {}
+    types: [str] = []
+    counts: [int] = []
+    sizes: [int] = []
+    steps: [Step] = []
+    total = 0
+    conflicts = 0
+    for i in paths.len() {
+        name = SplitName(paths[i].clone(), windows)?
+        if (!selected(opt.types, name.extension)) continue
+        if (opt.action == "rename" && name.filename.starts_with(opt.prefix)) continue
+        path = paths[i].clone()
+        ext = name.extension.clone()
+        size = fs.size(path)?
+        modified = fs.modified_unix(path)?
+        if (size > 9223372036854775807 - total) fail "total byte count overflow"
+        total += size
+        index = byType.get_or(ext, -1).as_int()?
+        if (index < 0) {
+            index = types.len()
+            byType[ext] = index
+            types = types.push(ext)
+            counts = counts.push(0)
+            sizes = sizes.push(0)
+        }
+        counts[index] = counts[index] + 1
+        sizes[index] = sizes[index] + size
+
+        target = ""
+        conflict = ""
+        if (opt.action != "scan") {
+            parent = dest.clone()
+            if (opt.action == "rename") parent = name.directory.clone()
+            target = parent + opt.prefix + name.filename.clone()
+            key = target.lower()
+            if (reserved.get_or(key, 0) == 1) {
+                conflict = "duplicate target"
+            } else if (fs.exists(target)) {
+                conflict = "target exists"
+            } else if (opt.action == "copy" && size > 1000000) {
+                conflict = "copy exceeds 1000000 bytes"
+            } else if (target.byte_len() > 32768) {
+                conflict = "path too long"
+            }
+            reserved[key] = 1
+            if (conflict != "") conflicts += 1
+        }
+        step = Step {
+            source: path, target: target, extension: ext,
+            bytes: size, modifiedUnix: modified, conflict: conflict
+        }
+        steps = steps.push(step)
+    }
+    totals: [TypeTotal] = []
+    for i in types.len() {
+        summary = TypeTotal { extension: types[i].clone(), count: counts[i], bytes: sizes[i] }
+        totals = totals.push(summary)
+    }
+    return ok(Plan { files: steps, byType: totals, scanned: paths.len(), bytes: total, conflicts: conflicts })
+}
+
+// A completed step owns only its new target. On failure, undo in reverse
+// order. If size or timestamp changed, keep the target for manual review.
+fn undo(&item: Step, copy: bool, modified: int): null! {
+    if (fs.size(item.target)? != item.bytes || fs.modified_unix(item.target)? != modified) fail "target changed"
+    if (copy) return fs.remove_file(item.target.clone())
+    return fs.move_new(item.target.clone(), item.source.clone())
+}
+
+fn Apply(&plan: Plan, copy: bool): null! {
+    if (plan.conflicts != 0) fail "conflicts found; no files changed"
+    stamps: [int] = []
+    for i in plan.files.len() {
+        published = false
+        try {
+            if (fs.size(plan.files[i].source)? != plan.files[i].bytes || fs.modified_unix(plan.files[i].source)? != plan.files[i].modifiedUnix) fail "source changed"
+            if (copy) {
+                fs.copy_new(plan.files[i].source.clone(), plan.files[i].target.clone())?
+            } else {
+                fs.move_new(plan.files[i].source.clone(), plan.files[i].target.clone())?
+            }
+            published = true
+            stamp = fs.modified_unix(plan.files[i].target)?
+            stamps = stamps.push(stamp)
+        } catch (problem) {
+            remaining = ""
+            if (published) remaining += "\ncheck target: " + plan.files[i].target.clone()
+            j = stamps.len()
+            while (j > 0) {
+                j -= 1
+                try {
+                    undo(plan.files[j], copy, stamps[j])?
+                } catch (e) {
+                    remaining += "\ncheck target: " + plan.files[j].target.clone() + " (" + e.message + ")"
+                }
+            }
+            if (remaining == "") remaining = "\nrolled back " + str(stamps.len()) + " completed operations"
+            fail "failed at " + plan.files[i].source.clone() + ": " + problem.message + remaining
+        }
+    }
+    return ok(null)
+}

@@ -1,0 +1,20 @@
+--- a/bootstrap/semantics/linked_null_read_c.ku
++++ b/bootstrap/semantics/linked_null_read_c.ku
+@@ -54,5 +54,6 @@
+         variant = ReadLinkedUnitEnum(project, state, node, id)?
+         if (variant.value.slot > 0) return ok(variant)
+-        return readLinkedField(project, variant.state, node, depth)
++        receiver = LowerLinkedNullRead(project, variant.state, LinkedNullChild(project, 1, node, 0), depth + 1)?
++        return FinishLinkedFieldRead(project, receiver, node, false)
+     }
+     if (node.kind == "Binary" && node.edge_count == 2) {
+@@ -228,9 +229,4 @@
+ }
+
+-fn readLinkedField(&project: LinkedNullProject, state: LinkedNullState, &node: Node, depth: int): LinkedNullExpression! {
+-    receiver = LowerLinkedNullRead(project, state, LinkedNullChild(project, 1, node, 0), depth + 1)?
+-    return FinishLinkedFieldRead(project, receiver, node, false)
+-}
+-
+ fn FinishLinkedFieldRead(&project: LinkedNullProject, receiver: LinkedNullExpression, &node: Node,
+                          place: bool): LinkedNullExpression! {

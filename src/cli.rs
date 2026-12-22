@@ -885,7 +885,10 @@ impl BuildProcessTree {
     }
 }
 mod interop_binding;
+#[cfg(target_os = "macos")]
+mod native_reuse;
 mod package_install;
+mod project_tools;
 
 const HELP: &str = crate::cli_contract::TOP_LEVEL_HELP;
 
@@ -957,17 +960,26 @@ fn dispatch_cli(args: Vec<String>) -> Result<(), KuError> {
                     "`ku run build` was removed; use the single build command `ku build`",
                 ));
             }
+            let (options, _) = crate::cli_contract::run_arguments(&args);
+            let start = options.len() + 1;
             let (path, source, dependency_mode) =
-                source_arg_or_project_with_dependency_mode(&args, "run")?;
-            run_source_with_dependency_mode(&path_string(&path), &source, dependency_mode)
+                source_arg_or_project_with_dependency_mode(options, "run")?;
+            let file = path_string(&path);
+            let program = checked_program_with_dependency_mode(&file, &source, dependency_mode)?;
+            run_checked_source(
+                &file,
+                &source,
+                program,
+                stdlib::cli::Arguments::Forwarded(args.into_iter().skip(start).collect()),
+            )
         }
         Some("check") => run_check_command(&args),
+        Some("test" | "fmt") => project_tools::run(&args),
         Some("ir") => {
             let path = exact_path(&args, "ir")?;
             let source = read_ku_file(path)?;
-            let program = parse_and_check(path, &source)?;
-            let lowered = ir::lower_program(&program)?;
-            print!("{}", ir::optimize_program(&lowered));
+            let lowered = checked_sync_ir(path, &source, DependencyResolveMode::Update)?;
+            print!("{}", ir::optimize_owned_program(lowered));
             Ok(())
         }
         Some("llvm") => {
@@ -1462,9 +1474,17 @@ fn project_main_source(template: &ProjectTemplate) -> &'static str {
 "#
         }
         "cli" => {
-            r#"fn main() {
-    // Command line arguments will get a dedicated std API later.
-    println("Ku CLI tool")
+            r#"import { cli } from "std"
+
+fn main(): null! {
+    args = cli.args()?
+    if (array.is_empty(args)) {
+        println("Ku CLI tool: ku run -- one two")
+    }
+    for value in args {
+        println(value)
+    }
+    return ok(null)
 }
 "#
         }
@@ -2013,15 +2033,19 @@ fn run_build_command(args: &[String]) -> Result<(), KuError> {
             println!("build ok: {}", output.display());
         }
         BuildBackend::C => {
-            let c_output = write_native_c_artifact(&plan, options.dependency_mode)?;
+            let compare_existing = options.profile == BuildProfile::Debug
+                && !options.clean
+                && env::var_os("KU_NATIVE_REUSE").is_none_or(|value| value == "1");
+            let c_output = materialize_native_c(&plan, options.dependency_mode, compare_existing)?;
             println!("native c ok: {}", c_output.display());
-            compile_c_source(
+            compile_c_source_with_output(
                 &c_output,
                 &plan.output,
                 plan.target.as_ref(),
                 options.profile,
                 options.static_link,
                 options.verbose,
+                LinkUse::Build(&plan, &options),
             )
             .map_err(native_build_tool_error)?;
             println!("build ok: {}", plan.output.display());
@@ -2415,15 +2439,22 @@ fn write_checked_ir_artifact(
     dependency_mode: DependencyResolveMode,
 ) -> Result<PathBuf, KuError> {
     let entry = path_string(&plan.entry);
-    let program = parse_and_check_with_dependency_mode(&entry, &plan.source, dependency_mode)?;
+    let lowered = checked_sync_ir(&entry, &plan.source, dependency_mode)?;
     let output = plan.ir_output.clone();
-    let lowered = ir::lower_program(&program)?;
-    write_text_artifact(&output, format!("{}", ir::optimize_program(&lowered)))
+    write_text_artifact(&output, format!("{}", ir::optimize_owned_program(lowered)))
 }
 
 fn write_native_c_artifact(
     plan: &BuildPlan,
     dependency_mode: DependencyResolveMode,
+) -> Result<PathBuf, KuError> {
+    materialize_native_c(plan, dependency_mode, false)
+}
+
+fn materialize_native_c(
+    plan: &BuildPlan,
+    dependency_mode: DependencyResolveMode,
+    compare_existing: bool,
 ) -> Result<PathBuf, KuError> {
     let output = plan.native_c_output.clone();
     let fs_base = native_fs_base_for_output(&plan.entry, &plan.output)?;
@@ -2439,7 +2470,9 @@ fn write_native_c_artifact(
         fs_base,
         dependency_mode,
         Some(&delivery),
+        compare_existing,
     )
+    .map_err(KuError::render_import_diagnostic)
 }
 
 fn intermediate_artifact_filename(output: &Path, extension: &str) -> OsString {
@@ -2704,10 +2737,12 @@ fn build_executable_to(
         };
         let parsed = (|| {
             deny_unused_imports(&original)?;
-            let program = parse_and_expand_for_delivery(
+            let program = expand_source(
                 path,
                 source,
+                original,
                 config.dependency_mode,
+                false,
                 Some(&delivery),
             )?;
             Checker::new().check(&program)?;
@@ -2721,7 +2756,16 @@ fn build_executable_to(
             build_runner_source(&embedded_path, source, config.dependency_mode)
         }
     } else {
-        let program = checked_program_with_dependency_mode(path, source, config.dependency_mode)?;
+        let program = check_parsed_entry(
+            path,
+            source,
+            original,
+            CheckOptions {
+                dependency_mode: config.dependency_mode,
+                ..CheckOptions::default()
+            },
+        )
+        .map_err(|err| KuError::message(err.diagnostic(path, source)))?;
         reject_native_only_compression(&program)?;
         build_runner_source(&embedded_path, source, config.dependency_mode)
     };
@@ -2853,7 +2897,7 @@ fn write_native_c_to(
     fs_base: backend::c::NativeFsBase,
     dependency_mode: DependencyResolveMode,
 ) -> Result<PathBuf, KuError> {
-    write_native_c_for_delivery(path, source, output, fs_base, dependency_mode, None)
+    write_native_c_for_delivery(path, source, output, fs_base, dependency_mode, None, false)
 }
 
 fn write_native_c_for_delivery(
@@ -2863,6 +2907,7 @@ fn write_native_c_for_delivery(
     fs_base: backend::c::NativeFsBase,
     dependency_mode: DependencyResolveMode,
     delivery: Option<&interop_binding::Delivery<'_>>,
+    compare_existing: bool,
 ) -> Result<PathBuf, KuError> {
     let program = parse_and_expand_for_delivery(path, source, dependency_mode, delivery)?;
     let native_task_entry = ir::task_lower::has_async_entry(&program);
@@ -2894,29 +2939,54 @@ fn write_native_c_for_delivery(
         // erased async flags. Unsupported source fails before artifact writes.
         let tasks = if ir::task_lower::requires_sync_helpers(&program) {
             let (ordinary, _) = ir::lower_mixed_http_setup_with_fields(&program, fields)?;
-            ir::task_lower::lower_program_with_synchronous(
-                &program,
-                ir::optimize_program(&ordinary),
-            )?
+            let optimized = ir::optimize_owned_program(ordinary);
+            ir::task_lower::lower_program_with_synchronous(&program, optimized)?
         } else {
+            drop(fields);
             ir::task_lower::lower_program(&program)?
         };
+        drop(program);
         backend::c::generate_native_task_c_source(&tasks, &options)?
     } else {
         // Preserve each async handler's real lexical capture cells before
         // replacing its setup-side body with a fatal signature placeholder.
         let (lowered, bindings) = ir::lower_mixed_http_setup_with_fields(&program, fields)?;
-        let optimized = ir::optimize_program(&lowered);
+        let optimized = ir::optimize_owned_program(lowered);
         if bindings.is_empty() {
+            drop(program);
             backend::c::generate_c_source_with_options(&optimized, &options)?
         } else {
             let tasks = ir::task_lower::lower_bound_service_handlers_with_sync(
                 &program, &bindings, &optimized,
             )?;
+            drop(bindings);
+            drop(program);
             backend::c::generate_mixed_http_task_c_source(&optimized, &tasks, &options)?
         }
     };
+    // The normal compile and link checks still run. Preserve the generated
+    // file (including mtime) only when the entire new C output is identical.
+    if compare_existing && identical_c_artifact(output, c_source.as_bytes()) {
+        return Ok(output.to_path_buf());
+    }
     write_text_artifact(output, c_source)
+}
+
+fn identical_c_artifact(path: &Path, source: &[u8]) -> bool {
+    let Ok(mut current) = VerifiedLinkOutput::open(path) else {
+        return false;
+    };
+    if current.identity.length != source.len() as u64 {
+        return false;
+    }
+    let mut buffer = [0; 32 * 1024];
+    for chunk in source.chunks(buffer.len()) {
+        let block = &mut buffer[..chunk.len()];
+        if current.file.read_exact(block).is_err() || block != chunk {
+            return false;
+        }
+    }
+    current.verify_current_path().is_ok()
 }
 
 fn build_llvm_ir(path: &str, source: &str) -> Result<PathBuf, KuError> {
@@ -2937,7 +3007,7 @@ fn write_llvm_ir_to(
     )?;
     Checker::new().check(&program)?;
     let lowered = ir::lower_program(&program)?;
-    let optimized = ir::optimize_program(&lowered);
+    let optimized = ir::optimize_owned_program(lowered);
     let llvm_ir = backend::llvm::generate_llvm_ir(&optimized)?;
     write_text_artifact(output, llvm_ir)
 }
@@ -2946,6 +3016,7 @@ fn write_llvm_ir_to(
 struct CSourceFeatures {
     winsock: bool,
     pthreads: bool,
+    math: bool,
     libpq: bool,
     libmysql: bool,
     native_tls: bool,
@@ -2964,28 +3035,28 @@ impl CSourceFeatures {
                 source.display()
             ))
         })?;
-        Ok(Self {
+        let mut features = Self {
             winsock: text.contains("#include <winsock2.h>"),
             pthreads: text.contains("#include <pthread.h>"),
-            libpq: text
-                .lines()
-                .any(|line| line == "#define KU_FEATURE_LIBPQ 1"),
-            libmysql: text
-                .lines()
-                .any(|line| line == "#define KU_FEATURE_LIBMYSQL 1"),
-            native_tls: text
-                .lines()
-                .any(|line| line == "#define KU_FEATURE_NATIVE_TLS 1"),
-            native_http_client: text
-                .lines()
-                .any(|line| line == "#define KU_FEATURE_NATIVE_HTTP_CLIENT 1"),
-            native_calendar: text
-                .lines()
-                .any(|line| line == "#define KU_FEATURE_NATIVE_CALENDAR 1"),
-            zstd: text.lines().any(|line| line == "#define KU_FEATURE_ZSTD 1"),
-            zlib: text.lines().any(|line| line == "#define KU_FEATURE_ZLIB 1"),
-            interop: text.lines().any(|line| line == "#define KU_INTEROP_HOST 1"),
-        })
+            ..Self::default()
+        };
+        // Native markers must match whole lines, not embedded user strings.
+        // Inspect the generated file once for all optional libraries.
+        for line in text.lines() {
+            match line {
+                "#define KU_FEATURE_MATH 1" => features.math = true,
+                "#define KU_FEATURE_LIBPQ 1" => features.libpq = true,
+                "#define KU_FEATURE_LIBMYSQL 1" => features.libmysql = true,
+                "#define KU_FEATURE_NATIVE_TLS 1" => features.native_tls = true,
+                "#define KU_FEATURE_NATIVE_HTTP_CLIENT 1" => features.native_http_client = true,
+                "#define KU_FEATURE_NATIVE_CALENDAR 1" => features.native_calendar = true,
+                "#define KU_FEATURE_ZSTD 1" => features.zstd = true,
+                "#define KU_FEATURE_ZLIB 1" => features.zlib = true,
+                "#define KU_INTEROP_HOST 1" => features.interop = true,
+                _ => {}
+            }
+        }
+        Ok(features)
     }
 }
 
@@ -7125,6 +7196,14 @@ fn replace_link_output_atomically(
     }
 }
 
+enum LinkUse<'a> {
+    Build(&'a BuildPlan, &'a BuildOptions),
+    Doctor,
+    #[cfg(test)]
+    Test,
+}
+
+#[cfg(test)]
 fn compile_c_source(
     source: &Path,
     output: &Path,
@@ -7133,7 +7212,15 @@ fn compile_c_source(
     static_link: bool,
     verbose: bool,
 ) -> Result<(), KuError> {
-    compile_c_source_with_output(source, output, target, profile, static_link, verbose, false)
+    compile_c_source_with_output(
+        source,
+        output,
+        target,
+        profile,
+        static_link,
+        verbose,
+        LinkUse::Test,
+    )
 }
 
 fn compile_c_source_with_output(
@@ -7143,8 +7230,13 @@ fn compile_c_source_with_output(
     profile: BuildProfile,
     static_link: bool,
     verbose: bool,
-    quiet_stdout: bool,
+    invocation: LinkUse<'_>,
 ) -> Result<(), KuError> {
+    let quiet_stdout = matches!(invocation, LinkUse::Doctor);
+    if let LinkUse::Build(plan, options) = invocation {
+        debug_assert_eq!(plan.output, output);
+        debug_assert_eq!(options.profile, profile);
+    }
     let link_started = Instant::now();
     let link_deadline = link_started
         .checked_add(NATIVE_LINK_TOTAL_TIMEOUT)
@@ -7622,6 +7714,9 @@ fn compile_c_source_with_output(
             effective_native_target,
             static_link,
         );
+        if features.math && !target_is_windows {
+            command.arg("-lm");
+        }
         if needs_winsock {
             command.arg("-lws2_32");
         }
@@ -7684,6 +7779,38 @@ fn compile_c_source_with_output(
                 command.arg(library);
             }
         }
+        // This is after source checks, C emission, compiler selection and
+        // pinning native inputs, and still under the normal output lock.
+        #[cfg(target_os = "macos")]
+        let reuse = native_reuse::Attempt::begin(
+            &invocation,
+            &candidate,
+            features,
+            staged_libpq_library.as_ref(),
+        );
+        #[cfg(target_os = "macos")]
+        if let Some(attempt) = &reuse {
+            if attempt.matches()
+                && validate_link_output_candidate(
+                    output,
+                    source,
+                    target,
+                    &candidate.label,
+                    features,
+                    libpq_requirement.as_ref(),
+                    mysql_requirement.as_ref(),
+                )
+                .is_ok()
+            {
+                verify_link_destination_unchanged(output, &output_staging.initial_destination)?;
+                check_build_interruption().map_err(|e| KuError::message(e.to_string()))?;
+                if verbose {
+                    println!("native reuse: verified existing output (compile and link skipped)");
+                }
+                return Ok(());
+            }
+            attempt.collect_dependencies(&mut command);
+        }
         if verbose {
             println!("c compiler command: {command:?}");
         }
@@ -7741,7 +7868,13 @@ fn compile_c_source_with_output(
                 {
                     interop_binding::publish_gnu_runtime_notice(output, features.interop)?;
                 }
+                #[cfg(target_os = "macos")]
+                let receipt = reuse.and_then(|attempt| attempt.finish(&mut verified));
                 install_verified_link_output(verified, &output_staging)?;
+                #[cfg(target_os = "macos")]
+                if let Some(receipt) = receipt {
+                    receipt.publish();
+                }
                 return Ok(());
             }
             Ok(status) => {
@@ -8862,7 +8995,8 @@ pub fn run_linked_project(payload: &'static str, file: &str, source: &str) -> Ku
             "resolved project exceeds the Runner payload limit",
         ));
     }
-    run_with_interpreter_stack(base.to_path_buf(), move || {
+    let args = stdlib::cli::Arguments::Runner;
+    run_with_interpreter_stack(base.to_path_buf(), args, move || {
         use serde::Deserialize;
         let mut decoder = serde_json::Deserializer::from_str(payload);
         // The payload is the checker's finite, compiler-authored AST, with
@@ -9019,7 +9153,12 @@ pub fn run_source_with_dependency_mode(
     dependency_mode: DependencyResolveMode,
 ) -> Result<(), KuError> {
     let program = checked_program_with_dependency_mode(file, source, dependency_mode)?;
-    run_checked_source(file, source, program)
+    run_checked_source(
+        file,
+        source,
+        program,
+        stdlib::cli::Arguments::Forwarded(Vec::new()),
+    )
 }
 
 #[doc(hidden)]
@@ -9038,12 +9177,17 @@ pub fn run_embedded_runner_source(
         },
     )
     .map_err(|err| KuError::message(err.diagnostic(file, source)))?;
-    run_checked_source(file, source, program)
+    run_checked_source(file, source, program, stdlib::cli::Arguments::Runner)
 }
 
-fn run_checked_source(file: &str, source: &str, program: Program) -> Result<(), KuError> {
+fn run_checked_source(
+    file: &str,
+    source: &str,
+    program: Program,
+    args: stdlib::cli::Arguments,
+) -> Result<(), KuError> {
     reject_native_only_compression(&program)?;
-    run_program_with_stack(program, source_base_dir(file))
+    run_with_interpreter_stack(source_base_dir(file), args, move || Ok(program))
         .map_err(|err| KuError::message(err.diagnostic(file, source)))
 }
 
@@ -9064,12 +9208,9 @@ fn reject_native_only_compression(program: &Program) -> Result<(), KuError> {
     Ok(())
 }
 
-fn run_program_with_stack(program: Program, base_dir: PathBuf) -> Result<(), KuError> {
-    run_with_interpreter_stack(base_dir, move || Ok(program))
-}
-
 fn run_with_interpreter_stack(
     base_dir: PathBuf,
+    args: stdlib::cli::Arguments,
     load: impl FnOnce() -> KuResult<Program> + Send + 'static,
 ) -> KuResult<()> {
     thread::Builder::new()
@@ -9077,7 +9218,15 @@ fn run_with_interpreter_stack(
         .stack_size(INTERPRETER_STACK_SIZE)
         .spawn(move || {
             let mut interpreter = Interpreter::with_checked_base_dir(base_dir);
-            interpreter.run(load()?)
+            let program = load()?;
+            if program
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::Module(m) if m.name == "std:cli"))
+            {
+                stdlib::cli::install(args);
+            }
+            interpreter.run(program)
         })
         .map_err(|err| KuError::message(format!("failed to start interpreter: {err}")))?
         .join()
@@ -9097,8 +9246,18 @@ fn parse_source(source: &str) -> Result<Program, KuError> {
     Parser::new(tokens).parse_program()
 }
 
-fn parse_and_check(file: &str, source: &str) -> Result<Program, KuError> {
-    parse_and_check_with_dependency_mode(file, source, DependencyResolveMode::Update)
+// The textual IR command and --emit-ir must see the same checked
+// object projections as native C, tied to the exact tree being lowered.
+fn checked_sync_ir(
+    file: &str,
+    source: &str,
+    dependency_mode: DependencyResolveMode,
+) -> Result<ir::IrProgram, KuError> {
+    let original = parse_source(source)?;
+    deny_unused_imports(&original)?;
+    let program = expand_source(file, source, original, dependency_mode, false, None)?;
+    let fields = Checker::new().check_with_native_fields(&program)?;
+    ir::lower_sync_with_fields(&program, fields)
 }
 
 fn parse_and_check_with_dependency_mode(
@@ -9121,18 +9280,32 @@ fn parse_and_check_with_options(
     source: &str,
     options: CheckOptions,
 ) -> Result<Program, KuError> {
-    let original = parse_source(source)?;
+    check_parsed_entry(file, source, parse_source(source)?, options)
+}
+
+fn check_parsed_entry(
+    file: &str,
+    source: &str,
+    original: Program,
+    options: CheckOptions,
+) -> Result<Program, KuError> {
     deny_unused_imports(&original)?;
+    // Record the entry-only result before expansion consumes its AST. Keep
+    // import and type errors ahead of the optional lint as before.
+    let unused = options
+        .deny_unused
+        .then(|| deny_unused_local_bindings(&original));
     let program = expand_source(
         file,
         source,
+        original,
         options.dependency_mode,
         options.embedded_entry,
         None,
     )?;
     Checker::new().check(&program)?;
-    if options.deny_unused {
-        deny_unused_local_bindings(&program)?;
+    if let Some(result) = unused {
+        result?;
     }
     Ok(program)
 }
@@ -9221,25 +9394,6 @@ impl UnusedAnalyzer {
         }
     }
 
-    fn write_name(&mut self, name: &str, span: Span) {
-        if name == "_" || name.starts_with('_') {
-            return;
-        }
-        for scope in self.scopes.iter_mut().rev() {
-            if let Some(binding) = scope
-                .bindings
-                .iter_mut()
-                .rev()
-                .find(|binding| binding.name == name)
-            {
-                binding.span = span;
-                binding.used = false;
-                return;
-            }
-        }
-        self.define(name, span, true);
-    }
-
     fn finish(mut self) -> KuResult<()> {
         while !self.scopes.is_empty() {
             self.pop_scope()?;
@@ -9294,9 +9448,10 @@ impl UnusedAnalyzer {
             }
             Stmt::Assign { name, value, span } => {
                 self.visit_expr(value)?;
-                if self.binding_exists(name) {
-                    self.write_name(name, *span);
-                } else {
+                // This lint tracks reads of a binding, not liveness of the
+                // last assigned value. A write neither counts as a read nor
+                // erases a read in a previous branch or loop iteration.
+                if !self.binding_exists(name) {
                     self.define(name, *span, true);
                 }
             }
@@ -9843,17 +9998,24 @@ fn parse_and_expand_for_delivery(
     dependency_mode: DependencyResolveMode,
     delivery: Option<&interop_binding::Delivery<'_>>,
 ) -> Result<Program, KuError> {
-    expand_source(file, source, dependency_mode, false, delivery)
+    expand_source(
+        file,
+        source,
+        parse_source(source)?,
+        dependency_mode,
+        false,
+        delivery,
+    )
 }
 
 fn expand_source(
     file: &str,
     source: &str,
+    program: Program,
     dependency_mode: DependencyResolveMode,
     embedded_entry: bool,
     delivery: Option<&interop_binding::Delivery<'_>>,
 ) -> Result<Program, KuError> {
-    let program = parse_source(source)?;
     let program = if program_has_imports(&program) {
         let path = Path::new(file);
         let missing = !path.exists();
@@ -10304,11 +10466,24 @@ impl ModuleLoader {
             self.states.insert(canonical.clone(), LoadState::Done);
             let mut items = Vec::new();
             let mut materialized_names = HashSet::new();
+            // Charge every declaration before taking anything. A failed
+            // admission must leave the loaded dependency graph intact. On
+            // success native builds can transfer each AST exactly once.
             for module_id in &self.materialized_order {
                 let material = self.materialized_materials[module_id - 1];
                 self.budget.charge_clone(material, Span::default())?;
-                for item in &self.materialized_modules[module_id - 1] {
-                    push_materialized_item(&mut items, &mut materialized_names, item.clone());
+            }
+            for module_id in &self.materialized_order {
+                // The browser adapter also uses this loader and needs the
+                // declarations after load_entry to register source locations.
+                let module = &mut self.materialized_modules[module_id - 1];
+                let declarations = if cfg!(feature = "browser") {
+                    module.clone()
+                } else {
+                    std::mem::take(module)
+                };
+                for item in declarations {
+                    push_materialized_item(&mut items, &mut materialized_names, item);
                 }
             }
             for item in expanded.items {
@@ -10385,7 +10560,7 @@ impl ModuleLoader {
                     check_items.push(item);
                 }
             }
-            check_library_program(&Program { items: check_items }).map_err(|err| {
+            check_library_program(Program { items: check_items }).map_err(|err| {
                 err.with_diagnostic_context(canonical.display().to_string(), source.clone())
             })?;
             let dependency_snapshot =
@@ -10695,8 +10870,7 @@ fn read_import_source(path: &Path, span: Span) -> KuResult<String> {
     Ok(source)
 }
 
-fn check_library_program(program: &Program) -> KuResult<()> {
-    let mut program = program.clone();
+fn check_library_program(mut program: Program) -> KuResult<()> {
     if !program
         .items
         .iter()
@@ -10718,8 +10892,8 @@ fn check_library_program(program: &Program) -> KuResult<()> {
 fn unknown_std_module_error(module: &str, span: Span) -> KuError {
     // Filter the diagnostic vocabulary through the authoritative registry.
     let registered = [
-        "fs", "lexer", "parser", "string", "array", "object", "json", "config", "time", "task",
-        "http", "pg", "redis", "mysql", "bytes", "net", "zstd", "gzip", "deflate",
+        "fs", "lexer", "parser", "string", "array", "object", "json", "config", "time", "math",
+        "task", "http", "pg", "redis", "mysql", "bytes", "net", "zstd", "gzip", "deflate", "cli",
     ];
     let mut error = KuError::runtime(format!("unknown std module '{module}'"), span);
     if let Some(candidate) = unique_spelling_candidate(
@@ -11558,7 +11732,7 @@ pub(crate) fn doctor_c_toolchain() -> KuResult<String> {
         BuildProfile::Debug,
         false,
         false,
-        true,
+        LinkUse::Doctor,
     )?;
     Ok("host C compiler/linker probe passed (database/TLS dependencies are separate)".into())
 }

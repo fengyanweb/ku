@@ -1,0 +1,172 @@
+// Local static libraries only. The application, including its adapter, is
+// compiled by stage5. Cargo receives the sealed dependency sources only.
+import { cli, fs, string } from "std"
+import { Run, Real, Lines } from "./host.ku"
+import { Count, Parent, Split } from "./common.ku"
+
+fn setting(&key: str, fallback: str): str! {
+    try {
+        return ok(cli.env(key.clone())?)
+    } catch (issue) {
+        if (issue.code != "not_found") fail issue.message
+        return ok(fallback)
+    }
+}
+
+fn tool(&key: str, fallback: str): str! {
+    name = setting(key,fallback)?
+    if (name == "" || name.starts_with("-") || name.contains("=")
+    || (name.contains("/") && !name.starts_with("/"))) fail "expected a tool name or absolute tool path"
+    return ok(name)
+}
+
+// No shell, compiler wrappers, ambient target overrides or unrelated
+// application variables. An existing, trusted local toolchain is required.
+fn environment(&rustc: str): [str]! {
+    argv = ["/usr/bin/env","-i","RUSTUP_AUTO_INSTALL=0","CARGO_NET_OFFLINE=true",
+        "CARGO_BUILD_JOBS=1","RUSTC_WRAPPER=","RUSTC_WORKSPACE_WRAPPER=",
+        "CARGO_ENCODED_RUSTFLAGS=","RUSTC="+rustc.clone()]
+    for key in ["PATH","HOME","CARGO_HOME","RUSTUP_HOME","RUSTUP_TOOLCHAIN",
+        "TMPDIR","SDKROOT","DEVELOPER_DIR","MACOSX_DEPLOYMENT_TARGET"] {
+        value = setting(key,"")?
+        if (value != "") argv = argv.push(key+"="+value)
+    }
+    return ok(argv)
+}
+
+fn hostTarget(&cwd: str, &dest: str, &rustc: str): str! {
+    command = environment(rustc)?
+    command = command.push(rustc.clone())
+    command = command.push("-vV")
+    log = dest.clone()+"/rustc-id"
+    Run(command,cwd,log,15)?
+    for line in Split(fs.read(log)?,"\n") {
+        if (!line.starts_with("host: ")) continue
+        host = string.slice(line.clone(),6,line.len())?
+        if (host == "aarch64-apple-darwin" || host == "x86_64-unknown-linux-gnu") return ok(host)
+    }
+    fail "unsupported local Rust library target"
+}
+
+fn cargo(&rustc: str, &program: str, action: str, &manifest: str, extra: [str]): [str]! {
+    command = environment(rustc)?
+    command = command.push(program.clone())
+    command = command.push(action)
+    command = command.push("--locked")
+    command = command.push("--offline")
+    command = command.push("--manifest-path")
+    command = command.push(manifest.clone())
+    for part in extra { command = command.push(part) }
+    return ok(command)
+}
+
+fn rootId(&log: str, &source: str, &manifest: str): str! {
+    metadata = json.decode(fs.read(log.clone())?)?
+    packages = metadata["packages"]?
+    id = ""
+    for i in Count(packages,"[")? {
+        item = packages[i]?
+        if (item["source"]? != null) continue
+        path = Real(item["manifest_path"]?.as_str()?)?
+        if (!path.starts_with(source.clone()+"/")) fail "Cargo path dependency outside the locked source"
+        if (path == manifest) {
+            if (id != "") fail "ambiguous Rust root package"
+            id = item["id"]?.as_str()?
+        }
+    }
+    if (id == "") fail "Cargo manifest does not identify a local library"
+    return ok(id)
+}
+
+fn findArchive(&log: str, &target: str, &id: str): str! {
+    path = ""
+    offset = 0
+    limit = 8388608
+    withinLimit = offset <= limit
+    // A nonempty page advances by at least one byte. At the exact
+    // limit we still read once to distinguish EOF from excess output.
+    while (withinLimit) {
+        page = Lines(log,offset)?
+        if (page == "") break
+        offset += page.byte_len()
+        withinLimit = offset <= limit
+        if (!withinLimit) fail "Cargo output exceeds 8 MiB"
+        for line in Split(page,"\n") {
+            if (line == "") continue
+            item = json.decode(line)?
+            if (item["reason"]? != "compiler-artifact") continue
+            if (item["package_id"]? != id) continue
+            targetInfo = item["target"]?
+            kinds = targetInfo["crate_types"]?
+            library = false
+            for i in Count(kinds,"[")? {
+                if (kinds[i]? == "staticlib") library = true
+            }
+            if (!library) continue
+            names = item["filenames"]?
+            for i in Count(names,"[")? {
+                name = names[i]?.as_str()?
+                if (!name.ends_with(".a")) continue
+                if (path != "") fail "multiple Rust static archives"
+                path = name
+            }
+        }
+    }
+    if (path == "" || !fs.is_file(path.clone()) || Real(path)? != path
+    || !path.starts_with(target.clone()+"/")) fail "expected a single private Rust static library"
+    return ok(path)
+}
+
+fn checkSize(&dest: str, &archive: str): null! {
+    // Ku fs.read handles bounded UTF-8, not a binary archive. Query the
+    // POSIX byte count without routing the archive through a text helper.
+    log = dest.clone()+"/rust-size"
+    Run(["/usr/bin/wc","-c",archive.clone()],dest,log,15)?
+    line = fs.read(log)?
+    fields = Split(line.trim()," ")
+    number = json.decode(fields[0].clone())?
+    count = number.as_int()?
+    if (count < 1 || count > 33554432) fail "invalid Rust archive size (32 MiB maximum)"
+    return ok(null)
+}
+
+// The archive is private to this build. Keep object and member names
+// in the Mach-O debug map without embedding the temporary project path.
+// Each argument stays separate, including when the directory has commas.
+fn darwinDebugMap(&dest: str, flags: [str]): [str]! {
+    prefix = Real(dest)?+"/"
+    options = flags.push("-Xlinker")
+    options = options.push("-oso_prefix")
+    options = options.push("-Xlinker")
+    options = options.push(prefix)
+    return ok(options)
+}
+
+fn RustLink(&dest: str, input: [str]): [str]! {
+    detail = json.decode(fs.read(dest.clone()+"/ku-rust.json")?)?
+    source = Real(dest.clone()+"/ku-rust")?
+    manifest = source.clone()+"/"+detail["manifest"]?.as_str()?
+    if (Real(manifest)? != manifest || !fs.is_file(manifest.clone())) fail "invalid staged Rust manifest"
+    cwd = Parent(manifest)?
+    rustc = tool("KU_INTEROP_RUSTC","rustc")?
+    program = tool("KU_INTEROP_CARGO","cargo")?
+    host = hostTarget(cwd,dest,rustc)?
+    target = Real(dest)?+"/rust-target"
+    metadata = dest.clone()+"/rust-metadata"
+    Run(cargo(rustc,program,"metadata",manifest,["--format-version","1"])?,cwd,metadata,120)?
+    id = rootId(metadata,source,manifest)?
+    args = ["--release","--lib","--jobs","1","--message-format=json",
+        "--target",host.clone(),"--target-dir",target.clone()]
+    log = dest.clone()+"/rust-artifacts"
+    Run(cargo(rustc,program,"build",manifest,args)?,cwd,log,120)?
+    archive = findArchive(log,target,id)?
+    checkSize(dest,archive)?
+    argv = input.push(archive)
+    if (host == "aarch64-apple-darwin") return darwinDebugMap(dest,argv)
+    if (host == "x86_64-unknown-linux-gnu") {
+        argv = argv.push("-ldl")
+        argv = argv.push("-lm")
+        argv = argv.push("-lpthread")
+    }
+    return ok(argv)
+}

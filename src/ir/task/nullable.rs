@@ -1,9 +1,9 @@
 use super::*;
 use std::collections::HashSet;
 
-/// A nullable string projection is a shallow local view. It may be read only
-/// in its creating state while the wrapper remains unchanged; owning uses are
-/// lowered to NullableTake instead. This also checks hand-authored Task IR.
+/// Nullable projections and array item headers are local views. Read them only
+/// in their creating state while the owner remains unchanged. Owning uses
+/// require an explicit transfer. This also checks hand-authored Task IR.
 pub(super) fn validate_views(function: &TaskFunction, budget: &mut Budget) -> KuResult<()> {
     let projected: HashSet<_> = function
         .states
@@ -14,10 +14,12 @@ pub(super) fn validate_views(function: &TaskFunction, budget: &mut Budget) -> Ku
                 dst,
                 operation: TaskCollectionOperation::NullableView,
                 ..
-            } if matches!(
-                function.slots.get(dst.0).map(|slot| &slot.ty),
-                Some(TaskSlotType::Value { borrowed: true, .. })
-            ) =>
+            }
+            | TaskOp::ArrayRead { dst, .. }
+                if matches!(
+                    function.slots.get(dst.0).map(|slot| &slot.ty),
+                    Some(TaskSlotType::Value { borrowed: true, .. })
+                ) =>
             {
                 Some(*dst)
             }
@@ -44,7 +46,7 @@ pub(super) fn validate_views(function: &TaskFunction, budget: &mut Budget) -> Ku
                 .any(|slot| projected.contains(slot) && !live_views.contains_key(slot))
             {
                 return Err(invalid(
-                    "nullable view outlives its creating state or unchanged owner",
+                    "borrowed view outlives its creating state or unchanged owner",
                 ));
             }
             if let Some(destination) = destination {
@@ -57,16 +59,23 @@ pub(super) fn validate_views(function: &TaskFunction, budget: &mut Budget) -> Ku
                     | TaskOp::StringLen { .. }
                     | TaskOp::StringClone { .. }
                     | TaskOp::PrimitiveString { .. }
+                    | TaskOp::TextSpan { .. }
                     | TaskOp::StringConcat { .. }
+                    | TaskOp::ArrayRead { .. }
+                    | TaskOp::RecordField { take: false, .. }
                     | TaskOp::ArrayTryGet { .. }
                     | TaskOp::Unary { .. }
                     | TaskOp::Binary { .. }
                     | TaskOp::Read { .. }
                     | TaskOp::Print { .. }
                     | TaskOp::Collection {
-                        operation: TaskCollectionOperation::Concat
+                        operation: TaskCollectionOperation::Text(_)
+                            | TaskCollectionOperation::Concat
+                            | TaskCollectionOperation::Push
                             | TaskCollectionOperation::First
                             | TaskCollectionOperation::Last
+                            | TaskCollectionOperation::MapBuffer
+                            | TaskCollectionOperation::MapField
                             | TaskCollectionOperation::NullableClone
                             | TaskCollectionOperation::NullableView
                             | TaskCollectionOperation::NullableIsNull,
@@ -84,11 +93,23 @@ pub(super) fn validate_views(function: &TaskFunction, budget: &mut Budget) -> Ku
             {
                 live_views.remove(dst);
             }
+            // Retire descendants as well, even when the same parent slot
+            // will be rebound by this operation. Otherwise an old leaf view
+            // could silently refer to a detached owner.
+            while let Some(stale) = live_views.iter().find_map(|(slot, owner)| {
+                (projected.contains(owner) && !live_views.contains_key(owner)).then_some(*slot)
+            }) {
+                budget.spend_many(live_views.len())?;
+                live_views.remove(&stale);
+            }
             if let TaskOp::Collection {
                 dst,
                 source: Some(owner),
                 operation: TaskCollectionOperation::NullableView,
                 ..
+            }
+            | TaskOp::ArrayRead {
+                dst, array: owner, ..
             } = operation
             {
                 if projected.contains(dst) {
@@ -135,6 +156,117 @@ mod tests {
                 terminator: TaskTerminator::Terminate,
             }],
             result: IrType::Result(Box::new(IrType::Null)),
+        }
+    }
+
+    #[test]
+    fn map_item_view_requires_a_live_unmodified_vector() {
+        let view = TaskOp::ArrayRead {
+            dst: SlotId(1),
+            array: SlotId(0),
+            index: SlotId(2),
+        };
+        let read = TaskOp::StringLen {
+            dst: SlotId(2),
+            src: SlotId(1),
+            bytes: false,
+        };
+        let array = |ops| {
+            let mut f = fixture(ops);
+            f.slots.push(TaskSlot {
+                ty: TaskSlotType::Value {
+                    ty: IrType::Str,
+                    borrowed: false,
+                },
+            });
+            f.slots[0].ty = TaskSlotType::Value {
+                ty: IrType::Array(Box::new(IrType::Str)),
+                borrowed: false,
+            };
+            f
+        };
+        validate_views(
+            &array(vec![view.clone(), read.clone()]),
+            &mut Budget { remaining: 1000 },
+        )
+        .expect("immediate element access");
+        for invalidate in [
+            TaskOp::Drop { slot: SlotId(0) },
+            TaskOp::ArrayTake {
+                dst: SlotId(3),
+                array: SlotId(0),
+                index: SlotId(2),
+            },
+            TaskOp::Collection {
+                dst: SlotId(1),
+                source: Some(SlotId(1)),
+                other: None,
+                operation: TaskCollectionOperation::NullableViewEnd,
+            },
+        ] {
+            let invalid = array(vec![view.clone(), invalidate, read.clone()]);
+            assert!(validate_views(&invalid, &mut Budget { remaining: 1000 }).is_err());
+        }
+        let mut edge = array(vec![view]);
+        edge.states[0].terminator = TaskTerminator::Jump { target: StateId(1) };
+        edge.states.push(TaskState {
+            operations: vec![read],
+            terminator: TaskTerminator::Terminate,
+        });
+        assert!(validate_views(&edge, &mut Budget { remaining: 1000 }).is_err());
+    }
+
+    #[test]
+    fn nested_row_rebinding_invalidates_every_older_leaf() {
+        let row = TaskOp::ArrayRead {
+            dst: SlotId(3),
+            array: SlotId(0),
+            index: SlotId(2),
+        };
+        let leaf = TaskOp::ArrayRead {
+            dst: SlotId(1),
+            array: SlotId(3),
+            index: SlotId(2),
+        };
+        let read = TaskOp::StringLen {
+            src: SlotId(1),
+            dst: SlotId(2),
+            bytes: false,
+        };
+        let check = |operations| {
+            let mut f = fixture(operations);
+            let array = IrType::Array(Box::new(IrType::Str));
+            f.slots[0].ty = TaskSlotType::Value {
+                ty: IrType::Array(Box::new(array.clone())),
+                borrowed: false,
+            };
+            f.slots.push(TaskSlot {
+                ty: TaskSlotType::Value {
+                    ty: array,
+                    borrowed: true,
+                },
+            });
+            validate_views(&f, &mut Budget { remaining: 1000 })
+        };
+        check(vec![row.clone(), leaf.clone(), read.clone()]).expect("read in creating state");
+        for retire in [
+            row.clone(),
+            TaskOp::Drop { slot: SlotId(0) },
+            TaskOp::Collection {
+                dst: SlotId(3),
+                source: Some(SlotId(3)),
+                other: None,
+                operation: TaskCollectionOperation::NullableViewEnd,
+            },
+        ] {
+            assert!(check(vec![
+                row.clone(),
+                leaf.clone(),
+                retire,
+                row.clone(),
+                read.clone()
+            ])
+            .is_err());
         }
     }
 

@@ -1,0 +1,103 @@
+--- a/bootstrap/semantics/linked_null_c.ku
++++ b/bootstrap/semantics/linked_null_c.ku
+@@ -248,7 +248,7 @@
+                     RejectLayout("unsupported_linked_terminal", "expected the terminal at the end of its block", DeclarationSpan(statement))?
+                 }
+                 if (jump) {
+-                    next = EndCursorJump(next, statement, break_scope.before, break_scope.advances && index > start)?
++                    next = EndCursorJump(next, statement, break_scope.before, (break_scope.boundary == 0 || (break_scope.advances && index > start)))?
+                 } else if (statement.kind == "Fail") {
+                     if (next.plain_value_result && next.catch_slot == 0) {
+                         RejectLayout("linked_value_failure", "a plain value result cannot propagate an Error", DeclarationSpan(statement))?
+@@ -339,9 +339,11 @@
+                 next = branch.state
+             } else if (statement.kind == "For") {
+                 opened = OpenLinkedForLoop(project, next, statement, id, depth)?
+-                boundary = 0
+-                if (opened.direct_break) { boundary = opened.outer.len() + 1 }
+-                exits = CountedScope(boundary, opened.outer, "")
++                // A counted int for advances on the C back edge even on
++                // continue. Conditional while scopes have a positive
++                // boundary and still need a proven in-body cursor step.
++                exits = CountedScope(0, opened.outer, "")
++                exits.conditional = opened.direct_break
+                 stepped = lowerLinkedRegion(project, statement, opened.state, 1, result, depth + 1, exits)?
+                 next = CloseLinkedForLoop(stepped, exits.before, opened.before, statement)?
+             } else if (statement.kind == "While" && statement.edge_count >= 2) {
+--- a/bootstrap/semantics/linked_array_fields_c.ku
++++ b/bootstrap/semantics/linked_array_fields_c.ku
+@@ -282,9 +282,9 @@
+     // EmitLinkedAddition checks matching scalar types and checked integer
+     // overflow. Only string operands can move the destination. Copy results
+     // have no owner slot and emit no drop or transfer.
+-    if (owner.slot == 0 || (field && (owner.slot != slot || owner.member_path == "")) ||
+-        (!field && (owner.borrowed || !LinkedStringResult(owner.ty)))) {
+-        RejectLayout("linked_append_target", "expected an owned string or mutable scalar field", DeclarationSpan(target))?
++    if (owner.slot == 0 || owner.slot != slot || (field && owner.member_path == "") ||
++        (!field && owner.borrowed)) {
++        RejectLayout("linked_append_target", "expected a writable local or scalar field", DeclarationSpan(target))?
+     }
+     if (LinkedStringResult(owner.ty) && operand.slot == owner.slot && operand.member_path == owner.member_path) {
+         RejectLayout("linked_append_target", "string append cannot move its own destination", DeclarationSpan(target))?
+--- a/bootstrap/semantics/linked_member_ownership.ku
++++ b/bootstrap/semantics/linked_member_ownership.ku
+@@ -321,15 +321,20 @@
+     return ok(null)
+ }
+
+-fn LinkedCountedBoundWrite(&node: Node, &name: str): bool {
++fn LinkedCountedBoundWrite(&project: LinkedNullProject, &node: Node, &name: str): bool {
++    if (node.kind == "CompoundAssign") {
++        target = LinkedNullNode(project, 1, LinkedNullChild(project, 1, node, 0))
++        return target.kind == "Variable" && target.text == name
++    }
+     return (node.kind == "Assign" || node.kind == "VarDecl" || node.kind == "ObjectDestructureLocal") && node.text == name
+ }
+
+ fn RejectLinkedWriteRange(&project: LinkedNullProject, start: int, end: int, &name: str, code: str, message: str): null! {
+     index = start
+     while (index < end) {
+-        if (LinkedCountedBoundWrite(project.supplied[0].named.parsed.arena.nodes[index - 1], name)) {
+-            RejectLayout(code.clone(), message.clone(), DeclarationSpan(project.supplied[0].named.parsed.arena.nodes[index - 1]))?
++        item = LinkedNullNode(project, 1, index)
++        if (LinkedCountedBoundWrite(project, item, name)) {
++            RejectLayout(code.clone(), message.clone(), DeclarationSpan(item))?
+         }
+         index = index + 1
+     }
+--- a/bootstrap/semantics/linked_statement_c.ku
++++ b/bootstrap/semantics/linked_statement_c.ku
+@@ -394,7 +394,7 @@
+     i = start
+     while (i < end) {
+         node = LinkedNullNode(project, 1, i)
+-        if (LinkedCountedBoundWrite(node, name)) {
++        if (LinkedCountedBoundWrite(project, node, name)) {
+             allow = false
+             if (array && node.kind == "Assign" && node.edge_count == 1) {
+                 value = LinkedNullNode(project, 1, LinkedNullChild(project, 1, node, 0))
+--- a/bootstrap/semantics/scalar_int_calls.ku
++++ b/bootstrap/semantics/scalar_int_calls.ku
+@@ -298,6 +298,10 @@
+             skips = true
+         }
+         stepped = false
++        if (n.kind == "CompoundAssign") {
++            dest = boundChild(nodes, edges, n, 0)
++            if (dest.kind == "Variable" && (dest.text == low || dest.text == high)) { return false }
++        }
+         if (n.text == low || n.text == high) {
+             if (n.kind == "Assign") {
+                 if (n.text == high || !narrowingArm(nodes, edges, n, low, high, "")) { return false }
+@@ -379,6 +383,11 @@
+     while (pos < limit) {
+         n = arena.nodes[pos].clone()
+         if (n.kind == "Continue") { return false }
++        if (n.kind == "CompoundAssign") {
++            dest = boundChild(arena.nodes, arena.edges, n, 0)
++            if (dest.kind == "Variable" && (dest.text == a.text || dest.text == b.text ||
++                dest.text == x.text || dest.text == y.text)) { return false }
++        }
+         if (pos + 1 != change_a && pos + 1 != change_b && n.kind != "Variable" &&
+             (n.text == a.text || n.text == b.text || n.text == x.text || n.text == y.text)) { return false }
+         pos = pos + 1

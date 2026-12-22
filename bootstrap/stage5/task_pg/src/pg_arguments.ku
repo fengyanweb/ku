@@ -1,0 +1,122 @@
+// Closed operands only. Preserve the original expression nodes; never
+// interpret SQL or substitute parameter literals into statement text.
+import { Op } from "./numeric.ku"
+import { Lookup } from "./products_types.ku"
+import { PgOuter, PgFunction, PgExclusive, PgDefinition, PgMethod } from "./pg_tree.ku"
+
+fn pgProjectedType(&ops:[Op],&up:[int],index:int):str! {
+    if (ops[index].args.len()!=1) fail "pg invalid field source"
+    base=ops[index].args[0]
+    if (ops[base].kind!="Variable") fail "pg expected a named record"
+    declaration=PgDefinition(ops,up,base)
+    if (declaration<0 || ops[declaration].kind!="Assign" || ops[declaration].args.len()!=1)
+        fail "pg unresolved record"
+    check=ops[declaration].args[0]
+    if (ops[check].kind!="TryUnwrap" || ops[check].args.len()!=1) fail "pg expected checked record"
+    suspend=ops[check].args[0]
+    if (ops[suspend].kind!="Await" || ops[suspend].args.len()!=1 ||
+        PgFunction(ops,up,suspend)!=PgFunction(ops,up,index)) fail "pg expected local awaited record"
+    call=ops[suspend].args[0]
+    if (ops[call].kind!="Call" || ops[call].args.len()==0) fail "pg expected direct child call"
+    callee=ops[call].args[0]
+    if (ops[callee].kind!="Variable") fail "pg invalid child task"
+    task=Lookup(ops,ops[callee].text)
+    if (task<0 || PgDefinition(ops,up,callee)!=task || ops[task].kind!="AsyncFunction" ||
+        ops[task].args.len()!=ops[call].args.len()) fail "pg invalid child signature"
+    result=ops[task].args[ops[task].args.len()-1]
+    if (ops[result].kind!="TypeResult" || ops[result].args.len()!=1)
+        fail "pg child must have a checked result"
+    ty=ops[result].args[0]
+    if (ops[ty].kind!="TypeName") fail "pg expected named result"
+    record=Lookup(ops,ops[ty].text)
+    if (record<0 || ops[record].kind!="Struct") fail "pg expected result record"
+    for field in ops[record].args.clone() {
+        if (ops[field].text!=ops[index].text) continue
+        if (ops[field].kind!="StructField" || ops[field].args.len()!=1 ||
+            ops[ops[field].args[0]].kind!="TypeName") fail "pg unchecked projected type"
+        return ok(ops[ops[field].args[0]].text.clone())
+    }
+    fail "pg unknown record member"
+}
+
+fn PgScalar(&ops:[Op],&up:[int],index:int):str! {
+    source=index
+    if (ops[index].kind=="Variable") {
+        local=PgDefinition(ops,up,index)
+        if (local<0 || ops[local].args.len()!=1 || PgFunction(ops,up,index)!=PgFunction(ops,up,local))
+            fail "pg missing local declaration"
+        source=ops[local].args[0]
+        if (ops[local].kind=="Parameter" && ops[source].kind=="TypeName") return ok(ops[source].text.clone())
+        if (ops[local].kind!="Assign") fail "pg unsupported operand declaration"
+        if (ops[source].kind=="Field") return pgProjectedType(ops,up,source)
+    }
+    if (ops[source].kind=="Int") return ok("int")
+    if (ops[source].kind=="String") return ok("str")
+    if (ops[source].kind=="Bool") return ok("bool")
+    fail "pg unsupported scalar source"
+}
+
+// Building a fresh array or object transfers its direct string entries.
+// Reject new uses on the same path, retaining the opposite arm of an If.
+fn PgConsumed(&ops:[Op],&up:[int],index:int):null! {
+    if (ops[index].kind!="Variable") return ok(null)
+    owner=PgDefinition(ops,up,index)
+    if (owner<0 || (ops[owner].kind=="Parameter" && ops[owner].value!=0)) fail "pg cannot move borrowed text"
+    for n in ops.len() {
+        if (n==index || n<=owner || ops[n].kind!="Variable" || ops[n].text!=ops[index].text) continue
+        if (PgDefinition(ops,up,n)!=owner || PgExclusive(ops,up,index,n)) continue
+        if (n>index) fail "pg use after parameter move"
+        parent=PgOuter(up,n)
+        if (ops[parent].kind=="Binary" && (ops[parent].text=="==" || ops[parent].text=="!=")) continue
+        if (ops[parent].kind=="Field" && ops[parent].text=="clone") {
+            prior=PgMethod(ops,up,n)?
+            if (ops[prior].args.len()==1) continue
+        }
+        fail "pg unproven parameter ownership"
+    }
+    return ok(null)
+}
+
+fn PgParameter(&ops:[Op],&up:[int],node:int):str! {
+    if (ops[node].kind=="Call" && ops[node].args.len()>0) {
+        callee=ops[node].args[0]
+        if (ops[callee].kind=="Field" && ops[callee].text=="clone" &&
+            ops[callee].args.len()==1 && ops[node].args.len()==1) {
+            ty=PgScalar(ops,up,ops[callee].args[0])?
+            if (ty!="str") fail "pg clone needs text"
+            return ok("clone")
+        }
+        if (ops[callee].kind=="Variable" && ops[callee].text=="str" && ops[node].args.len()==2) {
+            ty=PgScalar(ops,up,ops[node].args[1])?
+            if (ty!="int") fail "pg expected integer conversion"
+            return ok("convert")
+        }
+        fail "pg effectful query parameter"
+    }
+    ty=PgScalar(ops,up,node)?
+    if (ty!="str") fail "pg expected string parameter"
+    if (ops[node].kind=="String") return ok("literal")
+    PgConsumed(ops,up,node)?
+    return ok("move")
+}
+
+fn PgConfig(&ops:[Op],&up:[int],config:int):null! {
+    if (ops[config].kind!="ObjectLiteral" || ops[config].args.len()>6) fail "pg expected fixed config"
+    seen={}
+    for field in ops[config].args.clone() {
+        name=ops[field].text.clone()
+        if (ops[field].kind!="ObjectLiteralField" || ops[field].args.len()!=1 ||
+            seen.get_or(name,0)!=0) fail "pg invalid config field"
+        seen[name.clone()]=1
+        value=ops[field].args[0]
+        want="int"
+        if (name=="conninfo") want="str"
+        else if (name!="max_connections" && name!="max_waiters" && name!="connect_timeout_ms" &&
+                 name!="acquire_timeout_ms" && name!="query_timeout_ms") fail "pg unknown config key"
+        actual=PgScalar(ops,up,value)?
+        if (actual!=want) fail "pg incompatible config type"
+        if (want=="str") PgConsumed(ops,up,value)?
+    }
+    if (seen.get_or("conninfo",0)==0) fail "pg config needs conninfo"
+    return ok(null)
+}

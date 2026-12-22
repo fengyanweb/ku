@@ -1,0 +1,63 @@
+import { Op } from "./numeric.ku"
+import { FrameSuffix } from "./frame_slots.ku"
+import { ProductTree } from "./products_read.ku"
+import { PgFact, PgServiceFacts } from "./pg_service.ku"
+import { PgParents } from "./pg_tree.ku"
+import { ServiceRoutePlan } from "./service_routes.ku"
+import { ServiceMain, ServiceExit } from "./service_main.ku"
+import { PgHost, PgDispatch, PgBridge } from "./pg_host.ku"
+import { PortRecords } from "./port_layout.ku"
+import { PgAsyncCode } from "./pg_async.ku"
+import { PgSyncRoutes } from "./pg_sync.ku"
+
+// The Task ABI offers both owner and hosted entry points, optional host
+// services, and per-query early-exit hooks. Reference their types in this
+// translation unit without calling them or retaining a pointer table.
+fn entryPoint(&ops:[Op],&facts:[PgFact]):str! {
+    code="int main(void) {\n"
+    code+="    (void)&ku_task_callable_move;\n    (void)&ku_task_host_timer;\n"
+    code+="    (void)&ku_task_host_http_header_get;\n    (void)&ku_task_host_net_connect;\n"
+    code+="    (void)&ku_task_host_net_read;\n    (void)&ku_task_host_net_write_close;\n"
+    code+="    (void)&ku_task_host_json_encode;\n    (void)&ku_task_host_json_take;\n"
+    code+="    (void)&ku_task_host_json_build_object;\n"
+    for id in ops[ops.len()-1].args.clone() {
+        if (ops[id].kind=="Struct") code+="    (void)&ku_move_"+FrameSuffix(ops,ops[id].text)?+";\n"
+    }
+    for i in facts.len() {
+        if (facts[i].suspended && facts[i].action=="query")
+            code+="    (void)&ku_stage_pg_leave_"+str(facts[i].binding)+";\n"
+    }
+    ordinal=0
+    for node in ops.len() {
+        if (ops[node].kind!="AsyncFunction") continue
+        prefix="    (void)&ku_task_"+str(ordinal)
+        for method in ["_move","_take","_drop","_try_start","_start_value","_start_hosted"] {
+            code+=prefix.clone()+method+";\n"
+        }
+        ordinal+=1
+    }
+    return ok(code+"    return (int)ku_stage_service_entry();\n}\n")
+}
+
+fn main():null! {
+    ops=ProductTree("declared.ir",true,true)?
+    up=PgParents(ops)?
+    facts=PgServiceFacts(ops)?
+    if (facts.len()==0 || facts[0].action!="client") fail "missing PG service client"
+    target=facts[0].procedure
+    plan=ServiceRoutePlan(ops,up,target,facts[0].binding)?
+    startup=ServiceMain(ops,up,target,facts[0].node,facts[0].source,plan.code)?
+    image=PgAsyncCode(ops)?
+    code="#include <pg-base.h>\n"+PortRecords(ops)?
+    code+=PgHost(ops,image.task,image.prototypes)?
+    code+="\n#include <http-adapter.h>\n#include <contains.h>\n"
+    code+=image.code.clone()
+    code+=PgDispatch(image.cases)?
+    code+=PgBridge(plan.handlers,plan.masks)?
+    code+=PgSyncRoutes(ops)?
+    code+=startup
+    code+=ServiceExit()
+    code+=entryPoint(ops,facts)?
+    print(code)
+    return ok(null)
+}

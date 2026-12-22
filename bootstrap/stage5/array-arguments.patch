@@ -1,0 +1,12 @@
+--- a/bootstrap/semantics/linked_null_values_c.ku
++++ b/bootstrap/semantics/linked_null_values_c.ku
+@@ -25,4 +25,9 @@
+     if (HasLinkedContextualArgument(project, state, parameter, id, depth)?) {
+         return LowerLinkedContextualArgument(project, state, parameter, id)
++    }
++    // A call or concatenation as the first element need not advertise its
++    // type syntactically. Build an owned array even for a temporary View.
++    if (parameter.name == "str" && LinkedScalarArrayLayout(parameter)) {
++        return LowerLinkedExpectedValue(project, state, parameter, id, depth)
+     }
+     return LowerLinkedNullValue(project, state, id, depth)

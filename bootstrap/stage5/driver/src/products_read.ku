@@ -1,0 +1,101 @@
+import { Lines } from "./host.ku"
+import { Split, Count } from "./common.ku"
+import { Op, Operands } from "./numeric.ku"
+
+// The type checker for this pass needs the original declaration tree:
+// layout synthesis must not have changed object members or generic types.
+fn DecodeProducts(&file:str):[Op]! { return ProductTree(file,false,false) }
+
+fn ProductTree(&file:str,multi:bool,growth:bool):[Op]! {
+    rows:[Op]=[]
+    skip:[Op]=[]
+    pos=0
+    chunk=Lines(file,pos)?
+    composite=false
+    sums=false
+    specialized=false
+    dictionaries=false
+    branches=0
+    functions=0
+    while (chunk!="") {
+        pos+=chunk.byte_len()
+        for line in Split(chunk,"\n") {
+            if (line=="") continue
+            row=json.decode(line)?
+            id=row["id"]?.as_int()?
+            if (id!=rows.len()+1 || id>2048) return ok(skip)
+            kind=row["kind"]?.as_str()?
+            name=row["text"]?.as_str()?
+            if (!multi && kind=="Import") return ok(skip)
+            args=Operands(row["args"]?,id)?
+            if (!growth && kind=="ObjectLiteral" && args.len()==0) return ok(skip)
+            if (kind=="While" || kind=="Enum" || kind=="FunctionExpr" || kind=="TypeFunction" || kind=="TypeParameter") specialized=true
+            if (kind=="If") branches+=1
+            if (branches>12) fail "conditional specialization limit exceeded"
+            if (kind=="Function") functions+=1
+            if (kind=="AsyncFunction" || kind=="Array" || (kind=="Variable" && name=="err")) specialized=true
+            if (kind=="Struct" || kind=="Array" || kind=="TypeArray") composite=true
+            if (kind=="ObjectLiteral") dictionaries=true
+            if (kind=="TypeUnion") sums=true
+            body:[int]=[]
+            other:[int]=[]
+            regions=row["regions"]?
+            count=Count(regions,"[")?
+            if (kind=="Match") {
+                if (count==0 || count>128) fail "invalid match arm count"
+                for arm in count {
+                    reg=Operands(regions[arm]?,id)?
+                    if (reg.len()!=1) fail "expected one pattern per arm"
+                    body=body.push(reg[0])
+                }
+            } else {
+                if (count>2) return ok(skip)
+                if (count>0) body=Operands(regions[0]?,id)?
+                if (count==2) other=Operands(regions[1]?,id)?
+            }
+            rows=rows.push(Op{kind:kind,text:name,value:row["value"]?.as_int()?,args:args,
+                body:body,other:other,start:row["span"]?[0]?.as_int()?})
+        }
+        chunk=Lines(file,pos)?
+    }
+    if (rows.len()>0 && functions>rows[rows.len()-1].args.len()) specialized=true
+    if (!multi && !specialized && !(sums && (composite || dictionaries)) && !dictionaries) return ok(skip)
+    if (rows.len()==0 || rows[rows.len()-1].kind!="Program") fail "incomplete declaration tree"
+    return ok(rows)
+}
+
+// When the old linked provider already handled aggregate storage, it
+// still has to account for owned strings consumed by compound append.
+// Only track proven local string bindings in the loaded single function.
+fn CheckAppend(&path:str):null! {
+    ops=DecodeProducts(path)?
+    if (ops.len()==0 || ops[ops.len()-1].args.len()!=1) return ok(null)
+    names={}
+    moved={}
+    for i in ops.len() {
+        node=ops[i].clone()
+        if (node.kind=="Variable") {
+            variable=node.text.clone()
+            if (moved.get_or(variable,0)!=0) fail "use of moved value '"+node.text+"'"
+        } else if (node.kind=="Assign" || node.kind=="VarDecl") {
+            origin=ops[node.args[node.args.len()-1]].clone()
+            text=origin.kind=="String"
+            if (origin.kind=="Variable") {
+                sourceName=origin.text
+                if (names.get_or(sourceName,0)==1) text=true
+            }
+            if (node.kind=="VarDecl") text=ops[node.args[0]].text=="str"
+            target=node.text
+            if (text) names[target.clone()]=1
+            else names[target.clone()]=0
+            moved[target]=0
+        } else if (node.kind=="CompoundAssign" && node.text=="+" && node.args.len()==2) {
+            src=ops[node.args[1]].clone()
+            if (src.kind=="Variable") {
+                source=src.text
+                if (names.get_or(source.clone(),0)==1) moved[source]=1
+            }
+        }
+    }
+    return ok(null)
+}

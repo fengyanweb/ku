@@ -1,0 +1,8 @@
+fn Enabled(flag: bool): bool! {
+    return ok(flag)
+}
+
+fn main(): null! {
+    if (Enabled(false)? != 0) { fail "mixed" }
+    return ok(null)
+}

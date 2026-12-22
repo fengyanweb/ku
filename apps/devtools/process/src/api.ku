@@ -1,0 +1,49 @@
+import { EnvText, RunText, RunInputText } from "./bridge.ku"
+
+struct Execution {
+    status: int
+    stdout: str
+    stderr: str
+}
+
+// Reads exactly the named variable. Missing variables differ from empty strings.
+fn Env(&name: str): str! {
+    response = json.decode(EnvText(name)?)?
+    reason = response["error"]?.as_str()?
+    if (reason != "") fail reason
+    return response["value"]?.as_str()
+}
+
+// No shell parsing, no inherited environment. Non-zero process exit is data.
+fn Run(&program: str, &arguments: [str], timeout_ms: int): Execution! {
+    encoded = encodeArgs(arguments)?
+    return decodeExecution(RunText(program, encoded, timeout_ms)?)
+}
+
+// Deliver UTF-8 bytes exactly as supplied, then close the child's input.
+fn RunInput(&program: str, &arguments: [str], &stdin: str, timeout_ms: int): Execution! {
+    if (stdin.byte_len() > 65536) fail "stdin exceeds 65536 UTF-8 bytes"
+    encoded = encodeArgs(arguments)?
+    return decodeExecution(RunInputText(program, encoded, stdin, timeout_ms)?)
+}
+
+fn encodeArgs(&arguments: [str]): str! {
+    if (arguments.len() > 128) fail "at most 128 arguments"
+    bytes = 0
+    for i in arguments.len() {
+        bytes += arguments[i].byte_len()
+        if (bytes > 65536) fail "arguments exceed 65536 UTF-8 bytes"
+    }
+    return json.encode(arguments)
+}
+
+fn decodeExecution(&text: str): Execution! {
+    response = json.decode(text)?
+    reason = response["error"]?.as_str()?
+    if (reason != "") fail reason
+    return ok(Execution {
+        status: response["status"]?.as_int()?,
+        stdout: response["stdout"]?.as_str()?,
+        stderr: response["stderr"]?.as_str()?
+    })
+}

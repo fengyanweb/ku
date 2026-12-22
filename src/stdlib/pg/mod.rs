@@ -257,7 +257,7 @@ impl PreparedQuery {
                 .run_query(&timing, |connection| match self.parameters {
                     QueryParameters::Text(bound) => connection
                         .execute(&self.sql, &bound, timing.end, &mut || timing.check_cancel())
-                        .map(|table| Ok(Rows(ResultData::Text(table)))),
+                        .map(|result| result.map(|table| Rows(ResultData::Text(table)))),
                     QueryParameters::Typed(bound, columns) => {
                         let result = connection.execute_typed(
                             &self.sql,
@@ -551,7 +551,7 @@ impl Client {
             .as_mut()
             .expect("PG checkout has no connection");
         let result = execute(connection)?;
-        // Completed typed errors also go through strict reset. An ambiguous
+        // Completed SQL and row errors also go through strict reset. An ambiguous
         // transport error above evicts the lease. A failed reset itself does
         // not replace the completed query's result or error.
         if !self.pool().closed {

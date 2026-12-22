@@ -1,0 +1,74 @@
+// Emit live storage only for variables referenced by this checked region.
+// Frame values that were in scope on entry are returned to the parent.
+import { Op } from "./numeric.ku"
+import { PgFunction, PgOuter, UnderPgRegion } from "./pg_tree.ku"
+import { PgFact } from "./pg_service.ku"
+import { BlockRoot, BlockType } from "./pg_slots.ku"
+
+fn blockRow(&facts:[PgFact],binding:int):bool {
+    for k in facts.len() {
+        if (facts[k].suspended && facts[k].binding==binding) return true
+    }
+    return false
+}
+
+// Emit explicit drops on the edge where the row leaves scope. A query
+// that replaces the row does not introduce another binding.
+fn BlockLeave(&facts:[PgFact],&up:[int],scope:int):str {
+    text=""
+    for k in facts.len() {
+        if (!facts[k].suspended || facts[k].action!="query") continue
+        slot=facts[k].binding
+        if (up[slot]!=scope) continue
+        text+="rc=ku_stage_pg_leave_"+str(slot)+"(&s->rows,h);\nif (rc) return rc;\n"
+    }
+    return text
+}
+
+fn BlockLayout(&ops:[Op],&up:[int],&facts:[PgFact],body:int,proc:int):str! {
+    p=str(proc)
+    ty="KuStagePgBlock_"+p.clone()
+    members="typedef struct {\n    uint32_t pc;\n    KuStagePgRows_"+p.clone()+" rows;\n    KuError error;\n"
+    charge="    if (!rc) rc=ku_stage_pg_size_"+p.clone()+"(&s->rows,&n);\n"
+    drop=""
+    locals=""
+    seen:[int]=[]
+    for n in ops.len() { seen=seen.push(0) }
+    for i in body {
+        if (!UnderPgRegion(up,body+1,i)) continue
+        if (ops[i].kind=="Call" && ops[i].args.len()>0) {
+            callee=ops[i].args[0]
+            if (ops[callee].kind=="Field" && ops[callee].text=="encode") {
+                members+="    KuStagePgJson_"+str(i)+" j"+str(i)+";\n"
+                charge+="    if (!rc) rc=ku_stage_pg_json_charge_"+str(i)+"(&s->j"+str(i)+",&n);\n"
+            }
+        }
+        if (ops[i].kind!="Assign" && ops[i].kind!="Variable") continue
+        if (ops[i].kind=="Variable") {
+            parent=PgOuter(up,i)
+            if (ops[parent].kind=="Field" && ops[parent].text!="clone") continue
+            if (ops[parent].kind=="Call" && ops[parent].args[0]==i) continue
+        }
+        root=BlockRoot(ops,up,i)?
+        if (seen[root]!=0 || blockRow(facts,root)) continue
+        seen[root]=1
+        kind=BlockType(ops,up,i)?
+        field="v"+str(root)
+        if (kind=="int") members+="    int64_t "+field+";\n"
+        else if (kind=="bool") members+="    bool "+field+";\n"
+        else if (kind=="str") {
+            members+="    KuString "+field.clone()+";\n"
+            charge+="    if (!rc) rc=ku_task_adapter_string_charge(s->"+field.clone()+",&n);\n"
+            clear="    ku_string_drop(&s->"+field+");\n"
+            if (UnderPgRegion(up,body+1,root)) {
+                if (up[root]!=body+1) fail "block nested owned text requires lexical release"
+                locals+=clear
+            } else drop+=clear
+        } else fail "block unknown slot type"
+        if (members.byte_len()>131072) fail "block frame too large"
+    }
+    members+="} "+ty.clone()+";\n"
+    members+="static inline uint32_t ku_stage_pg_block_charge_"+p.clone()+"(const "+ty.clone()+" *s,size_t *total) {\n    if (!s || !total) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n    size_t n=*total;\n    uint32_t rc=ku_task_adapter_string_charge(s->error.domain,&n);\n    if (!rc) rc=ku_task_adapter_string_charge(s->error.code,&n);\n    if (!rc) rc=ku_task_adapter_string_charge(s->error.message,&n);\n"+charge+"    if (!rc) *total=n;\n    return rc;\n}\n"
+    members+="static inline uint32_t ku_stage_pg_block_clear_"+p.clone()+"("+ty+" *s,KuTaskAdapterHostV1 *h,bool dispose) {\n    if (!s || !ku_task_host_net_valid(h)) return KU_TASK_CONTROL_INVALID_ARGUMENT;\n    uint32_t rc=ku_stage_pg_release_"+p+"(&s->rows,h);\n    if (rc) return rc;\n    ku_error_drop(&s->error);\n"+locals+"    if (dispose) {\n"+drop+"    }\n    s->pc=9002u;\n    return ku_stage_pg_recount(h);\n}\n"
+    return ok(members)
+}

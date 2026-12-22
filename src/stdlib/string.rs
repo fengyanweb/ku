@@ -20,6 +20,40 @@ pub fn eval(function: &str, args: &[Value], span: Span) -> KuResult<Option<Value
             let value = one_string("string.byte_len", args, span)?;
             Ok(Some(Value::Int(value.len() as i64)))
         }
+        "parse_float" => {
+            let text = one_string("string.parse_float", args, span)?;
+            Ok(Some(
+                match (text.len() <= 65536)
+                    .then(|| text.parse::<f64>().ok())
+                    .flatten()
+                {
+                    Some(n) if n.is_finite() => errors::ok(Value::Float(n)),
+                    _ => errors::err("string", "invalid_float", "expected a finite decimal float"),
+                },
+            ))
+        }
+        "parse_int" => {
+            let text = one_string("string.parse_int", args, span)?;
+            Ok(Some(match text.parse::<i64>() {
+                Ok(n) => Value::Result {
+                    ok: true,
+                    value: Box::new(Value::Int(n)),
+                },
+                Err(_) => errors::err(
+                    "string",
+                    "invalid_integer",
+                    "expected a signed 64-bit decimal integer",
+                ),
+            }))
+        }
+        "index_of" | "split" => {
+            expect_arg_count(function, args.len(), 2, span)?;
+            Ok(Some(search_or_split(function, &args[0], &args[1], span)?))
+        }
+        "lines" => {
+            let text = one_string("string.lines", args, span)?;
+            Ok(Some(parts(text.lines(), span)?))
+        }
         "chars" => {
             let value = one_string("string.chars", args, span)?;
             #[cfg(feature = "browser")]
@@ -120,6 +154,16 @@ pub fn eval(function: &str, args: &[Value], span: Span) -> KuResult<Option<Value
     }
 }
 
+fn parts<'a>(parts: impl Iterator<Item = &'a str>, _span: Span) -> KuResult<Value> {
+    let mut values = Vec::new();
+    for part in parts {
+        #[cfg(feature = "browser")]
+        crate::browser::allocation(std::mem::size_of::<Value>() + part.len(), _span)?;
+        values.push(Value::String(part.to_owned()));
+    }
+    Ok(Value::Array(values))
+}
+
 fn one_string<'a>(name: &str, args: &'a [Value], span: Span) -> KuResult<&'a str> {
     expect_arg_count(name, args.len(), 1, span)?;
     let Value::String(value) = &args[0] else {
@@ -163,4 +207,26 @@ fn slice(value: &str, start: i64, end: i64) -> Value {
 
 fn err(message: impl Into<String>) -> Value {
     errors::err("string", "slice_error", message)
+}
+
+pub(crate) fn search_or_split(
+    method: &str,
+    text: &Value,
+    sep: &Value,
+    span: Span,
+) -> KuResult<Value> {
+    let Value::String(text) = text else {
+        return Err(expected_type("str", text, span));
+    };
+    let Value::String(sep) = sep else {
+        return Err(expected_type("str", sep, span));
+    };
+    if method == "split" {
+        parts(text.split(sep), span)
+    } else {
+        let index = text
+            .find(sep)
+            .map_or(-1, |i| text[..i].chars().count() as i64);
+        Ok(Value::Int(index))
+    }
 }

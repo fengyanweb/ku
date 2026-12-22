@@ -103,6 +103,17 @@ fn expression_chains_reject_before_deep_tree_copy_or_error_drop() {
 
 #[test]
 fn expression_tree_guard_preserves_legal_method_depth_width_and_precedence() {
+    // Match the CLI worker on debug builds too. The normal Rust test
+    // stack can run out before the checker reaches the source depth limit.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(check_legal_method_depth_width_and_precedence)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn check_legal_method_depth_width_and_precedence() {
     // A method adds Field + Call while the checker counts its receiver once.
     let clone_chain = format!("\"kept\"{}", ".clone()".repeat(31));
     let sum = vec!["1"; 32].join("+");

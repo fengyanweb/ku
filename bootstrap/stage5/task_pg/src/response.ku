@@ -1,0 +1,114 @@
+// Call after PgServiceCode, PgWaitCode, PgRowCode with the same declaration
+// tree. The outer walker runs the checked continuation, including fuel and
+// cancellation checks. The reconciliation callback must count each live
+// response scratch with ku_stage_pg_json_charge_<call>, plus locals and error.
+import { Op } from "./numeric.ku"
+import { PgParents, PgOuter, PgFunction, PgDefinition, PgHandler, PgAssignment } from "./pg_tree.ku"
+import { PgFact, PgServiceFacts } from "./pg_service.ku"
+import { PgScalar } from "./pg_arguments.ku"
+import { PgBytes, PgStatic } from "./pg_operands.ku"
+import { ResponseImport, ResponseOrder } from "./response_shape.ku"
+import { ResponseOperand } from "./response_field.ku"
+
+fn responseCall(&ops:[Op],&up:[int],&facts:[PgFact],call:int,proc:int):str! {
+    dest=PgAssignment(ops,up,call)?
+    prior=PgDefinition(ops,up,dest)
+    if (prior>=0) {
+        if (ops[prior].kind!="Assign" || ops[prior].args.len()!=1 ||
+            PgFunction(ops,up,prior)!=proc) fail "response unsupported overwrite"
+        existing=PgScalar(ops,up,ops[prior].args[0])?
+        if (existing!="str") fail "response destination must be text"
+    }
+    handler=PgHandler(ops,up,call)?
+    object=ops[call].args[1]
+    order=ResponseOrder(ops,object)?
+    fields=ops[object].args.clone()
+    id=str(call)
+    args=""
+    guards=""
+    setup=""
+    compute=""
+    cleanup=""
+    members=""
+    bill=""
+    owners:[int]=[]
+    vals:[str]=[]
+    for n in fields.len() {
+        key=fields[n]
+        node=ops[key].args[0]
+        item=ResponseOperand(ops,up,facts,node,proc,handler)?
+        args+=item.arguments
+        guards+=item.guards
+        setup+=PgBytes(key,ops[key].text)?
+        setup+=item.setup
+        compute+=item.evaluate
+        vals=vals.push(item.value.clone())
+        if (item.owned) {
+            v="v"+str(node)
+            members+="    KuString "+v.clone()+";\n"
+            guards+="    if (!ku_stage_pg_blank(s->"+v.clone()+")) return KU_TASK_CONTROL_INVALID_STATE;\n"
+            bill+="    if (!r) r=ku_task_adapter_string_charge(s->"+v.clone()+",&n);\n"
+            cleanup="    ku_string_drop(&s->"+v.clone()+");\n"+cleanup.clone()
+            if (ops[node].kind=="Variable") {
+                if (ops[dest].text==ops[node].text) fail "response self-move"
+                for j in owners.len() {
+                    guards+="    if (p"+str(node)+"==p"+str(owners[j])+") return KU_TASK_CONTROL_INVALID_STATE;\n"
+                }
+                owners=owners.push(node)
+            }
+        }
+        if (setup.byte_len()+guards.byte_len()+compute.byte_len()>2097152) fail "response code limit"
+    }
+    keys=""
+    values=""
+    for j in order.len() {
+        k=order[j]
+        if (j>0) {
+            keys+=","
+            values+=","
+        }
+        keys+=PgStatic(fields[k])
+        values+=vals[k].clone()
+    }
+    pair="NULL,NULL"
+    if (fields.len()>0) pair="(KuString[]){"+keys.clone()+"},(KuValue[]){"+values.clone()+"}"
+    name="KuStagePgJson_"+id.clone()
+    code="typedef struct {\n    bool busy;\n"+members+"} "+name.clone()+";\n"
+    code+="static inline uint32_t ku_stage_pg_json_charge_"+id.clone()+"(const "+name.clone()+" *s,size_t *bytes) {\n    if (!s || !bytes) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n    size_t n=*bytes;\n    uint32_t r=KU_TASK_DRIVER_OK;\n"+bill+"    if (!r) *bytes=n;\n    return r;\n}\n"
+    code+="static inline uint32_t ku_stage_pg_json_"+id+"("+name+" *s,KuStagePgRows_"+str(proc)+" *f,KuTaskAdapterHostV1 *h"+args+",KuString *out,KuError *error,int32_t *edge) {\n"
+    code+="    if (!s || s->busy || !f || !ku_stage_pg_belongs(&f->owner,h) || f->wait.phase!=KU_STAGE_PG_IDLE || h->blocking->pool || h->blocking->charged_bytes || !out || !ku_stage_pg_out(error,edge)) return KU_TASK_CONTROL_INVALID_STATE;\n"
+    code+="    if (ku_task_frame_ranges_overlap(out,sizeof(*out),error,sizeof(*error)) || ku_task_frame_ranges_overlap(out,sizeof(*out),s,sizeof(*s)) || ku_task_frame_ranges_overlap(error,sizeof(*error),s,sizeof(*s)) || ku_task_frame_ranges_overlap(s,sizeof(*s),f,sizeof(*f)) || ku_task_frame_ranges_overlap(out,sizeof(*out),f,sizeof(*f)) || ku_task_frame_ranges_overlap(error,sizeof(*error),f,sizeof(*f))) return KU_TASK_CONTROL_INVALID_STATE;\n"
+    code+="    if (ku_task_frame_ranges_overlap(edge,sizeof(*edge),s,sizeof(*s)) || ku_task_frame_ranges_overlap(edge,sizeof(*edge),f,sizeof(*f)) || ku_task_frame_ranges_overlap(edge,sizeof(*edge),error,sizeof(*error)) || ku_task_frame_ranges_overlap(edge,sizeof(*edge),out,sizeof(*out))) return KU_TASK_CONTROL_INVALID_STATE;\n"
+    code+=guards+"    if (ku_task_control_atomic_load(&h->control->phase)!=KU_TASK_CONTROL_LIVE) return KU_TASK_CONTROL_PENDING;\n"+setup
+    code+="    uint32_t rc=KU_TASK_CONTROL_OK;\n    KuResult_str result={0};\n    s->busy=true;\n"+compute
+    code+="    if (ku_task_control_atomic_load(&h->control->phase)!=KU_TASK_CONTROL_LIVE) { rc=KU_TASK_CONTROL_PENDING; goto unwind; }\n"
+    code+="    result=ku_task_host_json_object(h,"+pair+","+str(fields.len())+"u);\n    if (result.ok) { ku_string_drop(out); *out=ku_result_take_str(&result); *edge=-2; }\n    else { *error=ku_error_move(&result.error); *edge="+str(handler)+"; }\n"
+    code+="unwind:\n    ku_result_drop_str(&result);\n"+cleanup+"    s->busy=false;\n    if (ku_stage_pg_recount(h)!=KU_TASK_CONTROL_OK) return KU_TASK_CONTROL_INVALID_STATE;\n    return rc;\n}\n"
+    return ok(code)
+}
+
+fn PgResponseCode(&ops:[Op]):str! {
+    up=PgParents(ops)?
+    facts=PgServiceFacts(ops)?
+    code=""
+    for i in ops.len() {
+        if (ops[i].kind!="Field" || ops[i].text!="encode") continue
+        proc=PgFunction(ops,up,i)
+        if (proc<0 || ops[proc].kind!="AsyncFunction") continue
+        active=false
+        for k in facts.len() {
+            if (facts[k].procedure==proc && facts[k].suspended) active=true
+        }
+        if (!active) continue
+        if (code=="") ResponseImport(ops)?
+        call=PgOuter(up,i)
+        if (call<0 || ops[call].kind!="Call" || ops[call].args.len()!=2 ||
+            ops[call].args[0]!=i || ops[i].args.len()!=1) fail "response invalid JSON call"
+        ns=ops[i].args[0]
+        if (ops[ns].kind!="Variable" || ops[ns].text!="json" || PgDefinition(ops,up,ns)>=0)
+            fail "response invalid JSON namespace"
+        code+=responseCall(ops,up,facts,call,proc)?
+        if (code.byte_len()>2097152) fail "response code limit"
+    }
+    return ok(code)
+}

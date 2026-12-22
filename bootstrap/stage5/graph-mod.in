@@ -1,0 +1,5 @@
+name = "ku_graph"
+version = "0.1.0"
+root = "src"
+main = "bootstrap/stage5/graph.ku"
+interop.version = "1"

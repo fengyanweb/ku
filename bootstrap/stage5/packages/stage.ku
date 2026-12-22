@@ -1,0 +1,67 @@
+import { fs } from "std"
+import { NormalizePath } from "../../../apps/kit/src/path.ku"
+
+// The driver owns a private empty directory. Never modify an original
+// module or overwrite a destination. As in the graph reader, callers must
+// keep both trees stable throughout the operation.
+fn CheckStage(&root: str, &dest: str): null! {
+    if (!dest.starts_with("/") || dest == "/" || dest == root) {
+        fail "expected a private absolute staging directory"
+    }
+    if (NormalizePath(dest.clone(), false)? != dest) fail "noncanonical staging path"
+    prefix = ""
+    for c in dest.clone().chars() {
+        if (c == "/" && prefix != "" && !fs.is_dir(prefix.clone())) fail "unsafe staging directory"
+        prefix += c
+    }
+    if (!fs.is_dir(dest.clone())) fail "expected an ordinary staging directory"
+    present = fs.read_dir(dest.clone())?
+    if (present.len() != 0) fail "expected an empty staging directory"
+    return ok(null)
+}
+
+fn StageSource(&dest: str, &path: str, source: str): null! {
+    name = dest.clone() + "/"
+    for c in path.clone().chars() {
+        if (c == "/") {
+            fs.mkdir(name.clone())?
+            if (!fs.is_dir(name.clone())) fail "unsafe staged module directory"
+        }
+        name += c
+    }
+    fs.write_new(name, source)?
+    return ok(null)
+}
+
+struct Edit {
+    start: int
+    end: int
+    path: str
+}
+
+// Lexer offsets count UTF-8 bytes, whereas string.slice counts scalars.
+// Walk once and replace only exact import string spans, keeping comments,
+// ordinary strings, lexical aliases and all other source bytes intact.
+fn ApplyEdits(source: str, &edits: [Edit]): str! {
+    if (edits.len() == 0) return ok(source)
+    output = ""
+    offset = 0
+    index = 0
+    skipping = false
+    for ch in source.chars() {
+        if (index < edits.len() && offset == edits[index].start) {
+            if (skipping || (ch != "\"" && ch != "'")) fail "invalid import start"
+            output += "\""+edits[index].path.clone()+"\""
+            skipping = true
+        }
+        offset += ch.byte_len()
+        if (!skipping) { output += ch }
+        else if (offset == edits[index].end) {
+            if (ch != "\"" && ch != "'") fail "invalid import end"
+            skipping = false
+            index += 1
+        }
+    }
+    if (skipping || index != edits.len()) fail "invalid import spans"
+    return ok(output)
+}

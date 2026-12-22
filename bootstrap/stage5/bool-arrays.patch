@@ -1,0 +1,248 @@
+--- a/bootstrap/semantics/linked_null_types_c.ku
++++ b/bootstrap/semantics/linked_null_types_c.ku
+@@ -116,5 +116,5 @@
+         return readIntCallback(project, unit, node, view)
+     }
+-    if (!view && node.kind == "TypeArray") return ReadLinkedOwnedArray(project, unit, id, true, true)
++    if (!view && node.kind == "TypeArray") return ReadLinkedOwnedArray(project, unit, id, false)
+     if (node.kind == "TypeArray" && node.edge_count == 1) {
+         ty = LinkedNullType(project, unit, LinkedNullChild(project, unit, node, 0))?
+@@ -234,5 +234,5 @@
+ }
+
+-fn ReadLinkedOwnedArray(&project: LinkedNullProject, unit: int, id: int, allow_int: bool, allow_str: bool): TypeNameBinding! {
++fn ReadLinkedOwnedArray(&project: LinkedNullProject, unit: int, id: int, local: bool): TypeNameBinding! {
+     array = LinkedNullNode(project, unit, id)
+     if (array.kind != "TypeArray" || array.edge_count != 1) {
+@@ -240,8 +240,10 @@
+     }
+     element = LinkedNullType(project, unit, LinkedNullChild(project, unit, array, 0))?
+-    if (allow_int && element.declaration_kind == "Builtin" && element.name == "int") {
++    // OwnedIntArray is the int64_t storage class. The element name remains
++    // semantic and is checked on all reads, writes, moves and loans.
++    if (LinkedCopyResult(element) && (local || element.name == "int")) {
+         return ok(RetagTypeNameBinding(element, "OwnedIntArray"))
+     }
+-    if (allow_str && LinkedStringResult(element)) {
++    if (LinkedStringResult(element)) {
+         return ok(RetagTypeNameBinding(element, "OwnedStringArray"))
+     }
+@@ -255,5 +257,5 @@
+     node = LinkedNullNode(project, unit, id)
+     if (!checked) {
+-        if (node.kind == "TypeArray") return ReadLinkedOwnedArray(project, unit, id, true, true)
++        if (node.kind == "TypeArray") return ReadLinkedOwnedArray(project, unit, id, false)
+         if (node.kind == "TypeFunction") {
+             reader = LinkedNullParameterType(project, unit, id, false)?
+@@ -269,5 +271,5 @@
+     payload = LinkedNullNode(project, unit, payload_id)
+     if (payload.kind == "TypeArray") {
+-        return ReadLinkedOwnedArray(project, unit, payload_id, true, true)
++        return ReadLinkedOwnedArray(project, unit, payload_id, false)
+     }
+     result = LinkedNullType(project, unit, payload_id)?
+--- a/bootstrap/semantics/linked_owner_assignment_c.ku
++++ b/bootstrap/semantics/linked_owner_assignment_c.ku
+@@ -342,5 +342,5 @@
+
+ fn LowerLinkedTypedArrayLocal(&project: LinkedNullProject, state: LinkedNullState, &statement: Node, id: int): LinkedNullState! {
+-    ty = ReadLinkedOwnedArray(project, 1, LinkedNullChild(project, 1, statement, 0), true, true)?
++    ty = ReadLinkedOwnedArray(project, 1, LinkedNullChild(project, 1, statement, 0), true)?
+     value_id = LinkedNullChild(project, 1, statement, 1)
+     value = LinkedNullNode(project, 1, value_id)
+--- a/bootstrap/semantics/linked_char_iter_c.ku
++++ b/bootstrap/semantics/linked_char_iter_c.ku
+@@ -243,5 +243,5 @@
+ fn LowerLinkedCharacterLocal(&project: LinkedNullProject, state: LinkedNullState, &statement: Node,
+                              id: int, source: int): LinkedNullState! {
+-    ty = ReadLinkedOwnedArray(project, 1, LinkedNullChild(project, 1, statement, 0), true, true)?
++    ty = ReadLinkedOwnedArray(project, 1, LinkedNullChild(project, 1, statement, 0), false)?
+     if (ty.declaration_kind != "OwnedStringArray") {
+         RejectLayout("linked_local_type", "string.chars initializes only a str array", ty.span.clone())?
+@@ -303,5 +303,5 @@
+     array = snapshot.value.text.clone()
+     outer = snapshot.state.slots.clone()
+-    item = AddLinkedNullSlot(project, snapshot.state, statement.text.clone(), "t" + suffix.clone(), LinkedBuiltin("int", at), false)?
++    item = AddLinkedNullSlot(project, snapshot.state, statement.text.clone(), "t" + suffix.clone(), LinkedBuiltin(snapshot.value.ty.name.clone(), at), false)?
+     item.state.slots[item.value.slot - 1].live = true
+     index = "i" + suffix
+--- a/bootstrap/semantics/type_names.ku
++++ b/bootstrap/semantics/type_names.ku
+@@ -118,5 +118,6 @@
+     return a.declaration_kind == b.declaration_kind && a.module_index == b.module_index
+         && a.declaration_node == b.declaration_node
+-        && ((a.declaration_kind != "Builtin" && a.declaration_kind != "BuiltinArray") || a.name == b.name)
++        && ((a.declaration_kind != "Builtin" && a.declaration_kind != "BuiltinArray"
++            && a.declaration_kind != "OwnedIntArray") || a.name == b.name)
+ }
+
+@@ -169,5 +170,5 @@
+     index = 0
+     while (index < arrays.len()) {
+-        if (SameBoundTypeIdentity(arrays[index], type_name)) { return index + 1 }
++        if (SameBoundTypeIdentity(arrays[index], type_name)) return index + 1
+         index = index + 1
+     }
+@@ -179,5 +180,5 @@
+     try {
+         resolved = ResolveTypeName(qualifier, 0, named.names.declarations, imports, supplied)?
+-        if (resolved.declaration_kind == "Enum") { return RequireUnitEnum(supplied, resolved, 1) }
++        if (resolved.declaration_kind == "Enum") return RequireUnitEnum(supplied, resolved, 1)
+         return ok(resolved)
+     } catch (err) {
+--- a/bootstrap/semantics/linked_member_ownership.ku
++++ b/bootstrap/semantics/linked_member_ownership.ku
+@@ -62,5 +62,5 @@
+
+ fn MatchesLinkedIntArrayOwner(&target: TypeNameBinding, &origin: TypeNameBinding): bool {
+-    return target.declaration_kind == "BuiltinArray" && target.name == "int" && LinkedNullIntArrayOwner(origin)
++    return target.declaration_kind == "BuiltinArray" && target.name == "int" && origin.name == "int" && LinkedNullIntArrayOwner(origin)
+ }
+
+--- a/bootstrap/semantics/linked_parameters_c.ku
++++ b/bootstrap/semantics/linked_parameters_c.ku
+@@ -14,5 +14,5 @@
+ import { BoundArrayTypePosition, LinkedCopyResult, LinkedPlainCopyResult, TypeNameBinding } from "./type_names.ku"
+ import { HasBoundArrayMembers, LayoutIndex, RejectLayout } from "./struct_layouts.ku"
+-import { IsLinkedScopedCallback, LinkedLocalAppendIndex, LinkedNullBinding, LinkedNullFunction, LinkedNullExpression, LinkedNullIntArrayOwner, LinkedNullOwnedArray, LinkedNullSlot, LinkedNullState, LinkedNullValue, LinkedReadonlyExpression, LinkedRecordFields, LinkedViewPointee, LinkPlanType, RegisterLinkedCarrier } from "./link_plan_c.ku"
++import { IsLinkedScopedCallback, LinkedLocalAppendIndex, LinkedNullBinding, LinkedNullFunction, LinkedNullExpression, LinkedNullIntArrayOwner, LinkedScalarArrayOwner, LinkedNullOwnedArray, LinkedNullSlot, LinkedNullState, LinkedNullValue, LinkedReadonlyExpression, LinkedRecordFields, LinkedViewPointee, LinkPlanType, RegisterLinkedCarrier } from "./link_plan_c.ku"
+ import { RegisterLinkedElementClone } from "./struct_array_c.ku"
+ import { LinkedBuiltin, LinkedNullArrayElement, LinkedNullArrayPrefix, LinkedNullResultCleanupReference, LinkedNullChild, LinkedNullCType, LinkedNullHasResultValue, LinkedNullNode, LinkedNullParameterPlan,
+@@ -91,5 +91,5 @@
+             } else if (ty.declaration_kind == "StructView" || ty.declaration_kind == "JsonView") {
+                 validation += "    if (!" + name.clone() + ") { invalid_struct_view = true; goto cleanup; }\n"
+-            } else if (LinkedNullIntArrayOwner(ty) || LinkedNullOwnedArray(ty) || ty.declaration_kind == "OwnedStringArray") {
++            } else if (LinkedScalarArrayOwner(ty) || LinkedNullOwnedArray(ty)) {
+                 state = RequireLinkedArrayValidation(state, ty.clone())
+                 discard = ""
+@@ -154,8 +154,16 @@
+     }
+     if (ty.declaration_kind == "Builtin" && ty.name == "bytes" || ty.declaration_kind == "NullableRecordViewReader") next.owning_strings = true
+-    if (ty.declaration_kind == "OwnedStringArray") {
+-        next.uses_str_array = true
+-        next.owning_strings = true
+-        if (BoundArrayTypePosition(next.owned_arrays, ty) == 0) next.owned_arrays = next.owned_arrays.push(ty)
++    if (LinkedScalarArrayOwner(ty)) {
++        owner = ty
++        if (LinkedNullIntArrayOwner(owner)) {
++            owner.name = "int"
++            carrier = owner.clone()
++            carrier.declaration_kind = "BuiltinArray"
++            next = RegisterLinkedCarrier(next, carrier)
++        } else {
++            next.uses_str_array = true
++            next.owning_strings = true
++        }
++        if (BoundArrayTypePosition(next.owned_arrays, owner) == 0) next.owned_arrays = next.owned_arrays.push(owner)
+         return ok(next)
+     }
+@@ -166,10 +174,4 @@
+         }
+         else { next = RequireLinkedArrayValidation(RegisterLinkedCarrier(next, ty.clone()), ty.clone()) }
+-    }
+-    if (LinkedNullIntArrayOwner(ty)) {
+-        carrier = ty.clone()
+-        carrier.declaration_kind = "BuiltinArray"
+-        next = RegisterLinkedCarrier(next, carrier)
+-        if (BoundArrayTypePosition(next.owned_arrays, ty) == 0) next.owned_arrays = next.owned_arrays.push(ty.clone())
+     }
+     if (ty.declaration_kind == "StringView") next.uses_str_view = true
+@@ -215,5 +217,6 @@
+     next = state
+     carrier = ty
+-    if (LinkedNullIntArrayOwner(carrier) || carrier.declaration_kind == "OwnedStringArray") {
++    if (LinkedScalarArrayOwner(carrier)) {
++        if (LinkedNullIntArrayOwner(carrier)) carrier.name = "int"
+         carrier.declaration_kind = "BuiltinArray"
+     }
+--- a/bootstrap/semantics/linked_function_c.ku
++++ b/bootstrap/semantics/linked_function_c.ku
+@@ -36,10 +36,10 @@
+             state.slots[slot - 1].value.borrowed || ContainsIndex(state.append_captures, slot) ||
+             state.slots[slot - 1].value.ty.declaration_kind != "OwnedIntArray") {
+-            RejectLayout("linked_index_target", "assignment requires an owning local int array", DeclarationSpan(root))?
++            RejectLayout("linked_index_target", "assignment requires an owning local int or bool array", DeclarationSpan(root))?
+         }
+         RequireLinkedMutableName(root.text, DeclarationSpan(root))?
+         rhs = LowerLinkedNullValue(project, state, LinkedNullChild(project, 1, statement, 1), 0)?
+-        if (rhs.value.ty.declaration_kind != "Builtin" || rhs.value.ty.name != "int") {
+-            RejectLayout("linked_index_value", "assignment requires an int value", DeclarationSpan(statement))?
++        if (rhs.value.ty.declaration_kind != "Builtin" || rhs.value.ty.name != rhs.state.slots[slot - 1].value.ty.name) {
++            RejectLayout("linked_index_value", "assignment requires the array element type", DeclarationSpan(statement))?
+         }
+         stored = "stored" + str(id)
+@@ -93,5 +93,5 @@
+     ty = place.value.ty.clone()
+     string = LinkedStringResult(ty)
+-    copy = ty.declaration_kind == "Builtin" && (ty.name == "int" || ty.name == "bool")
++    copy = LinkedCopyResult(ty)
+     if (capture && !copy) {
+         RejectLayout("linked_member_target", "a local callback can only assign Copy fields of a captured record", DeclarationSpan(target))?
+--- a/bootstrap/semantics/linked_array_fields_c.ku
++++ b/bootstrap/semantics/linked_array_fields_c.ku
+@@ -119,5 +119,5 @@
+     if (value.edge_count != 0) {
+         // The caller handles contextual record and string literals.
+-        literal = LowerLinkedIntArrayLiteral(project, state, value, value_id, statement.text.clone())?
++        literal = LowerLinkedIntArrayLiteral(project, state, value, value_id, statement.text.clone(), ty.name.clone())?
+         return ok(literal.state)
+     }
+--- a/bootstrap/semantics/linked_null_values_c.ku
++++ b/bootstrap/semantics/linked_null_values_c.ku
+@@ -336,5 +336,5 @@
+             return LowerLinkedExpectedValue(project, state, LinkedBuiltin("", at), id, depth)
+         }
+-        return LowerLinkedIntArrayLiteral(project, state, node, id, "")
++        return LowerLinkedIntArrayLiteral(project, state, node, id, "", "int")
+     }
+     if (node.kind == "Binary" && node.text == "+" && node.edge_count == 2) {
+--- a/bootstrap/semantics/linked_null_read_c.ku
++++ b/bootstrap/semantics/linked_null_read_c.ku
+@@ -20,6 +20,7 @@
+
+ fn LowerLinkedIntArrayLiteral(&project: LinkedNullProject, state: LinkedNullState, &literal: Node, id: int,
+-                               binding: str): LinkedNullExpression! {
+-    ty = LinkedBuiltin("int", DeclarationSpan(literal))
++                               binding: str, name: str): LinkedNullExpression! {
++    element = LinkedBuiltin(name, DeclarationSpan(literal))
++    ty = element.clone()
+     ty.declaration_kind = "OwnedIntArray"
+     output = AddLinkedNullSlot(project, state, binding, "t" + str(id), ty.clone(), false)?
+@@ -30,6 +31,6 @@
+         child = LinkedNullChild(project, 1, literal, index)
+         value = LowerLinkedNullRead(project, next, child, 0)?
+-        if (!LinkedIntResult(value.value.ty)) {
+-            RejectLayout("linked_int_array_literal", "integer array elements must be readonly int expressions", value.value.ty.span.clone())?
++        if (!SameLinkedType(element, value.value.ty)) {
++            RejectLayout("linked_int_array_literal", "expected readonly expressions of the declared array element type", value.value.ty.span.clone())?
+         }
+         next = value.state
+@@ -52,5 +53,5 @@
+     if (node.kind == "Field" && node.edge_count == 1) {
+         variant = ReadLinkedUnitEnum(project, state, node, id)?
+-        if (variant.value.slot > 0) { return ok(variant) }
++        if (variant.value.slot > 0) return ok(variant)
+         return readLinkedField(project, variant.state, node, depth)
+     }
+@@ -144,5 +145,5 @@
+     if (call.edge_count == 1) {
+         value = LowerLinkedNullRead(project, next, LinkedNullChild(project, 1, target, 0), depth + 1)?
+-        if (target.text == "len") { return FinishLinkedLength(value, call, id, true) }
++        if (target.text == "len") return FinishLinkedLength(value, call, id, true)
+         if (LinkedStringResult(value.value.ty)) {
+             if (target.text == "clone") {
+@@ -219,5 +220,5 @@
+     call = LinkedNullNode(project, 1, LinkedNullChild(project, 1, exit, 0))
+     target = LinkedNullNode(project, 1, LinkedNullChild(project, 1, call, 0))
+-    if (target.kind == "Field") { return CloneLinkedRecord(project, item, at, id) }
++    if (target.kind == "Field") return CloneLinkedRecord(project, item, at, id)
+     // Registration proves the mapper's original lexical target. Re-resolve
+     // that module declaration, independent of shadowing at the use site.
+--- a/bootstrap/semantics/link_plan_c.ku
++++ b/bootstrap/semantics/link_plan_c.ku
+@@ -528,4 +528,4 @@
+
+ fn LinkedIntArrayLayout(&type: TypeNameBinding): bool {
+-    return type.name == "int" && LinkedScalarArrayLayout(type)
++    return LinkedNullIntArrayOwner(type) || type.name == "int" && LinkedScalarArrayLayout(type)
+ }

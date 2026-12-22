@@ -1,0 +1,49 @@
+--- a/bootstrap/semantics/linked_function_c.ku
++++ b/bootstrap/semantics/linked_function_c.ku
+@@ -13,5 +13,5 @@
+ import { DeclarationSpan } from "./names.ku"
+ import { FieldIndex, RejectLayout } from "./struct_layouts.ku"
+-import { LinkedLiveIntBinding, DropLinkedNullScope, LinkedMemberPath, LinkedMemberUnavailable, LinkedNullDropC, MoveLinkedNullSlot, RecordLinkedMemberMove } from "./linked_member_ownership.ku"
++import { LinkedLiveIntBinding, DropLinkedNullScope, LinkedMemberPath, LinkedMemberUnavailable, LinkedNullDropC, RequireLinkedMove, MoveLinkedNullSlot, RecordLinkedMemberMove } from "./linked_member_ownership.ku"
+ import { AddLinkedNullSlot, LinkedStringArrayAssignmentPlace } from "./linked_parameters_c.ku"
+ import { ContainsIndex, ContainsType } from "./struct_projection_c.ku"
+@@ -19,5 +19,5 @@
+ import { LinkedNullChild, LinkedNullHasResultValue,
+          LinkedNullNode, LinkedNullProject,  LinkedStringResult, SameLinkedType } from "./linked_null_types_c.ku"
+-import { LowerLinkedNullRead } from "./linked_null_read_c.ku"
++import { LowerLinkedNullRead, ReadLinkedArrayElementAfterBase } from "./linked_null_read_c.ku"
+ import { LowerLinkedReturnValue } from "./linked_char_iter_c.ku"
+ import { LinkedFieldAppendArgument, ReadLinkedMemberPlace } from "./struct_string_calls.ku"
+@@ -31,19 +31,20 @@
+     target = LinkedNullNode(project, 1, target_id)
+     if (target.kind == "Index" && target.edge_count == 2) {
+-        root = LinkedNullNode(project, 1, LinkedNullChild(project, 1, target, 0))
+-        slot = LinkedNullBinding(state.slots, root.text)
+-        if (root.kind != "Variable" || root.edge_count != 0 || slot == 0 || state.slots[slot - 1].parameter ||
+-            state.slots[slot - 1].value.borrowed || ContainsIndex(state.append_captures, slot) ||
+-            state.slots[slot - 1].value.ty.declaration_kind != "OwnedIntArray") {
+-            RejectLayout("linked_index_target", "assignment requires an owning local int or bool array", DeclarationSpan(root))?
+-        }
+-        RequireLinkedMutableName(root.text, DeclarationSpan(root))?
++        // The RHS may read, move or invalidate the destination. Capture its
++        // scalar now, resolve the live owner after it, then evaluate the index.
+         rhs = LowerLinkedNullValue(project, state, LinkedNullChild(project, 1, statement, 1), 0)?
+-        if (rhs.value.ty.declaration_kind != "Builtin" || rhs.value.ty.name != rhs.state.slots[slot - 1].value.ty.name) {
+-            RejectLayout("linked_index_value", "assignment requires the array element type", DeclarationSpan(statement))?
+-        }
+         stored = "stored" + str(id)
+         rhs.state.code += "    int64_t " + stored.clone() + " = " + rhs.value.text + ";\n"
+-        destination = LowerLinkedNullRead(project, rhs.state, target_id, 0)?
++        base = LowerLinkedNullRead(project, rhs.state, LinkedNullChild(project, 1, target, 0), 1)?
++        slot = base.value.slot
++        if (slot == 0 || base.state.slots[slot - 1].parameter || base.state.slots[slot - 1].binding == "" ||
++            base.state.slots[slot - 1].value.borrowed || base.value.borrowed || !LinkedNullIntArrayOwner(base.value.ty))
++            RejectLayout("linked_index_target", "assignment requires a local owned int or bool array", DeclarationSpan(target))?
++        RequireLinkedMutableName(base.state.slots[slot - 1].binding, DeclarationSpan(target))?
++        // Check exclusive access, including callback loans, without moving.
++        RequireLinkedMove(base.state, base.value)?
++        if (!LinkedCopyResult(rhs.value.ty) || rhs.value.ty.name != base.value.ty.name)
++            RejectLayout("linked_index_value", "assignment requires the array element type", DeclarationSpan(statement))?
++        destination = ReadLinkedArrayElementAfterBase(project, base, target, target_id, 0)?
+         destination.state.code += "    " + destination.value.text + " = " + stored + ";\n"
+         return ok(destination.state)

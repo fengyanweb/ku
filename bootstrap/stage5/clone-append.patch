@@ -1,0 +1,108 @@
+--- a/bootstrap/semantics/linked_null_values_c.ku
++++ b/bootstrap/semantics/linked_null_values_c.ku
+@@ -1,4 +1,4 @@
+-import { HoldLinkedArgument, HoldLinkedPayload } from "./linked_field_read.ku"
++import { ClonedArrayReceiver, ClonedArrayElement, StoreLinkedLiteralField, HoldLinkedArgument, HoldLinkedPayload } from "./linked_field_read.ku"
+ import { LinkedFieldAppendPlace } from "./linked_parameters_c.ku"
+ import { ArrayStorageType } from "./scalar_int_operands.ku"
+ import { LinkedCheckedSource, LinkedJsonArgument, EmitLinkedJson } from "./linked_json_values.ku"
+@@ -7,7 +7,7 @@
+ import { AppendLinkedArrayElement, EmitLinkedClone, PrepareLinkedScopedCallbackArgument } from "./linked_array_fields_c.ku"
+ import { LinkedChildKindIs, CheckLinkedScopedCallback, EmitLinkedPlainInvocation, EmitLinkedScopedCallbackCall, IsLinkedBuiltinLenCall, LinkedScopedCallbackFunction, LinkedNullResultType } from "./link_plan_json_c.ku"
+ import { CheckedAppendFault, CheckedAppendInvocation, CheckedLinkedCallbackExpression } from "./guarded_string_parts.ku"
+-import { LinkedViewArgument, MatchesLinkedFieldValue, MoveLinkedNullSlot } from "./linked_member_ownership.ku"
++import { LinkedViewArgument } from "./linked_member_ownership.ku"
+ import { Node } from "../stage2/ast.ku"
+ import { FindLinkedLocalRead } from "./call_contracts.ku"
+ import { FinishLinkedCheckedStatement, InvokeLinkedReader, LinkedCallArgument, LinkedReaderCallable, LinkedRetainedViewUnavailable, LinkedViewRetention, NoLinkedRetention, RetainLinkedField } from "./linked_nullable_reader_c.ku"
+@@ -119,6 +119,19 @@
+     }
+     if (target.kind == "Field" && target.edge_count == 1 && call.edge_count == 1 && target.text == "clone")
+         return EmitLinkedClone(project, state, target, id, depth)
++    // Clone and register the snapshot before evaluating the item. A failed
++    // item, append or subsequent indexed store unwinds the same cleanup slots.
++    snapshot = ClonedArrayReceiver(project, call, target)
++    if (snapshot != 0) {
++        output = LowerLinkedNullValue(project, state, snapshot, depth + 1)?
++        array = output.value
++        expected = ClonedArrayElement(array)?
++        item = LowerLinkedNullValue(project, output.state, LinkedNullChild(project, 1, call, 1), depth + 1)?
++        element = item.value
++        RequireArrayOwner(item.state, element, expected)?
++        next = AppendLinkedArrayElement(item.state, array, element)
++        return ok(LinkedNullExpression { state: next, value: array })
++    }
+     if (LinkedReadMethod(project, state, call, target)) return LowerLinkedNullRead(project, state, id, depth)
+     if (target.kind == "Variable" && target.edge_count == 0) {
+         local = FindLinkedLocalRead(state.local_readers, target.text)
+@@ -296,13 +309,7 @@
+         // A literal consumes its operands. Only an owned path can hand
+         // off [str] storage; a view keeps its readonly ABI and fails the move.
+         value = LinkedFieldAppendPlace(LowerLinkedExpectedValue(project, next, fields[ordinal - 1].resolved, LinkedNullChild(project, 1, field, 0), depth + 1)?)
+-        string_array = fields[ordinal - 1].resolved.declaration_kind == "BuiltinArray"
+-            && fields[ordinal - 1].resolved.name == "str" && value.value.ty.declaration_kind == "OwnedStringArray"
+-        if (!string_array && !MatchesLinkedFieldValue(fields[ordinal - 1].resolved, value.value.ty))
+-            RejectLayout("linked_literal_field_type", "field value differs from the bound struct field type", value.value.ty.span.clone())?
+-        value.state.code += "    " + target.clone() + ".f" + str(ordinal - 1) + " = " + value.value.text.clone() + ";\n"
+-        owner = value.value.clone()
+-        next = MoveLinkedNullSlot(value.state, owner)?
++        next = StoreLinkedLiteralField(value, fields[ordinal - 1].resolved, target, ordinal)?
+         seen = seen.push(ordinal)
+     }
+     if (seen.len() != fields.len())
+--- a/bootstrap/semantics/struct_array_c.ku
++++ b/bootstrap/semantics/struct_array_c.ku
+@@ -63,14 +63,6 @@
+     return emitOwnedStructElement(element, prefix, owned, private_drop)
+ }
+
+-fn EmitStructArrayResultHeader(&array: str): str {
+-    return "typedef struct { bool ok; " + array.clone() + " value; KuBootstrapError error; } KuBootstrapResult_" + array.clone() + ";\n"
+-}
+-
+-fn EmitCheckedStringArrayResultHeader(): str {
+-    return "typedef struct { bool ok; KuGuardStringArray value; KuBootstrapError error; } KuBootstrapResultStringArray;\n\n"
+-}
+-
+ fn EmitOwnedStructArrayDrop(&layouts: [StructLayout], root: int, &array: str, &prefix: str): str {
+     element = CTypeName(layouts[root - 1].module_index, layouts[root - 1].node)
+     fields = CollectOwnedMemberPaths(layouts, root, "", [], false)
+@@ -113,10 +105,6 @@
+     text += "    if (index < 0 || (uint64_t)index >= array->len) return KU_STRUCT_ARRAY_BOUNDS;\n"
+     text += "    return " + prefix.clone() + "_clone_element(&array->data[index], out) ? KU_STRUCT_ARRAY_OK : KU_STRUCT_ARRAY_OOM;\n}\n\n"
+     return text
+-}
+-
+-fn EmitOwnedStructArrayAppend(&element: str, &array: str, &prefix: str): str {
+-    return emitArrayContains(element, array, prefix) + EmitArrayAppend(element, array, prefix, true)
+ }
+
+ fn StructArrayStatuses(): str {
+@@ -264,7 +252,7 @@
+     while (index < types.len()) {
+         owned = types[index].clone()
+         if (owned.declaration_kind == "OwnedStringArray") {
+-            source += EmitCheckedStringArrayResultHeader()
++            source += "typedef struct { bool ok; KuGuardStringArray value; KuBootstrapError error; } KuBootstrapResultStringArray;\n\n"
+             if (!chars) { source += ManagedStringArrayDrop() }
+         } else if (LinkedNullIntArrayOwner(owned)) {
+             source += "static void ku_linked_view_int_array_drop(KuArrayInt *array) {\n"
+@@ -272,7 +260,7 @@
+         } else {
+             array_type = BoundArrayCType(owned)
+             layout = LayoutIndex(layouts, owned.module_index, owned.declaration_node)
+-            source += EmitStructArrayResultHeader(array_type)
++            source += "typedef struct { bool ok; " + array_type.clone() + " value; KuBootstrapError error; } KuBootstrapResult_" + array_type.clone() + ";\n"
+             prefix = BoundArrayCPrefix(owned)
+             managed = LayoutIndex(owning_layouts, owned.module_index, owned.declaration_node)
+             if (managed != 0) {
+@@ -336,7 +324,8 @@
+             element = "int64_t"
+             if (ty.declaration_kind == "OwnedStringArray") { element = "KuProjectionString" }
+             else if (!LinkedNullIntArrayOwner(ty)) { element = CTypeName(ty.module_index, ty.declaration_node) }
+-            text += EmitOwnedStructArrayAppend(element, array, BoundArrayCPrefix(ty))
++            prefix = BoundArrayCPrefix(ty)
++            text += emitArrayContains(element, array, prefix) + EmitArrayAppend(element, array, prefix, true)
+             seen = seen.push(array)
+         }
+     }

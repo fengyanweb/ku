@@ -120,15 +120,68 @@ fn Scan(source: str): [Token]! {
             message: "stage-1 lexer accepts at most 32768 characters"
         }
     }
-    // One materialization and monotonically advancing cursor. Lexemes use +=;
-    // tokens use same-local pure push so neither collector copies its prefix.
-    characters: [str] = source.chars()
-    index = 0
-    line = 1
-    column = 1
-    offset = 0
+    characters = GraphCharacters(source)?
+    page = scanBlock(characters, FirstCursor(), tokens, false)?
+    return ok(page.tokens)
+}
 
-    while (index < length) {
+// The module graph needs lexical information only. It never hands a joined
+// stream to the parser. Keep Scan's single-input limits and diagnostics.
+struct LexCursor {
+    index: int
+    line: int
+    column: int
+    offset: int
+}
+
+struct LexPage {
+    tokens: [Token]
+    cursor: LexCursor
+    complete: bool
+}
+
+fn FirstCursor(): LexCursor {
+    return LexCursor { index: 0, line: 1, column: 1, offset: 0 }
+}
+
+fn GraphCharacters(source: str): [str]! {
+    if (source.byte_len() > 131072) fail "graph lexer accepts at most 131072 UTF-8 bytes"
+    return ok(source.chars())
+}
+
+// Only the graph's bounded lookahead may be carried between pages. The
+// sentinel is local to this page and is never counted as a source token.
+fn Lookahead(&tokens: [Token], first: int): [Token]! {
+    pos = first
+    tail: [Token] = []
+    end = tokens.len() - 1
+    if (pos < 0 || pos > end || end - pos > 264) fail "invalid graph token lookahead"
+    while (pos < end) {
+        copy = tokens[pos].clone()
+        tail = tail.push(copy)
+        pos += 1
+    }
+    return ok(tail)
+}
+
+fn GraphPage(&chars: [str], cursor: LexCursor, prefix: [Token]): LexPage! {
+    if (prefix.len() > 264 || chars.len() > 131072 || cursor.index < 0 || cursor.index > chars.len()
+    || cursor.line < 1 || cursor.column < 1 || cursor.offset < cursor.index || cursor.offset > 131072) {
+        fail "invalid lexical page cursor"
+    }
+    return scanBlock(chars, cursor, prefix, true)
+}
+
+fn scanBlock(&characters: [str], cursor: LexCursor, initial: [Token], paged: bool): LexPage! {
+    tokens = initial
+    length = characters.len()
+    index = cursor.index
+    line = cursor.line
+    column = cursor.column
+    offset = cursor.offset
+
+    more_input = index < length
+    while (more_input) {
         ch = characters[index].clone()
         whitespace = ch == " " || ch == "\t" || ch == "\r" || ch == "\n" || ch == "﻿"
         next = ""
@@ -197,265 +250,18 @@ fn Scan(source: str): [Token]! {
                 }
             }
         } else {
-            kind = ""
-            lexeme = ""
-            int_value = 0
-            if (IsIdentifierStart(ch.clone())) {
-                scanning = true
-                while (scanning && index < length) {
-                    current = characters[index].clone()
-                    if (IsIdentifierContinue(current.clone())) {
-                        lexeme += current
-                        index = index + 1
-                        column = column + 1
-                        offset = offset + 1
-                    } else {
-                        scanning = false
-                    }
-                }
-                kind = KeywordKind(lexeme.clone())
-            } else if (IsDigit(ch.clone())) {
-                // An overflowing integer prefix can still be a valid decimal
-                // float. Defer its integer diagnostic until the whole token kind
-                // is known, preserving the float spelling instead of rounding it.
-                overflow = false
-                scanning = true
-                while (scanning && index < length) {
-                    current = characters[index].clone()
-                    if (IsDigit(current.clone())) {
-                        if (!overflow) {
-                            digit = DigitValue(current.clone())
-                            if (int_value > 922337203685477580 || (int_value == 922337203685477580 && digit > 7)) {
-                                overflow = true
-                            } else {
-                                int_value = int_value * 10 + digit
-                            }
-                        }
-                        lexeme += current
-                        index = index + 1
-                        column = column + 1
-                        offset = offset + 1
-                    } else {
-                        scanning = false
-                    }
-                }
-                is_float = false
-                if (index + 1 < length) {
-                    if (characters[index].clone() == "." && IsDigit(characters[index + 1].clone())) {
-                        is_float = true
-                    }
-                }
-                if (is_float) {
-                    kind = "Float"
-                    int_value = 0
-                    lexeme += "."
-                    index = index + 1
-                    column = column + 1
-                    offset = offset + 1
-                    scanning = true
-                    while (scanning && index < length) {
-                        current = characters[index].clone()
-                        if (IsDigit(current.clone())) {
-                            lexeme += current
-                            index = index + 1
-                            column = column + 1
-                            offset = offset + 1
-                        } else {
-                            scanning = false
-                        }
-                    }
-                } else {
-                    if (overflow) {
-                        fail {
-                            domain: "bootstrap.lexer",
-                            code: "integer_overflow",
-                            message: At("invalid int literal", start_line, start_column, start_offset)
-                        }
-                    }
-                    kind = "Int"
-                }
-            } else if (ch == "\"" || ch == "'" || ch == "`") {
-                quote = ch.clone()
-                template = quote == "`"
-                kind = "String"
-                if (template) { kind = "TemplateString" }
-                index = index + 1
-                column = column + 1
-                offset = offset + 1
-                string_length = 0
-                closed = false
-                while (!closed && index < length) {
-                    current = characters[index].clone()
-                    if (current == quote) {
-                        index = index + 1
-                        column = column + 1
-                        offset = offset + 1
-                        closed = true
-                    } else if (current == "\\") {
-                        index = index + 1
-                        column = column + 1
-                        offset = offset + 1
-                        if (index >= length) {
-                            if (template) {
-                                fail {
-                                    domain: "bootstrap.lexer",
-                                    code: "unterminated_template_escape",
-                                    message: At("unterminated template string escape", start_line, start_column, start_offset)
-                                }
-                            }
-                            fail {
-                                domain: "bootstrap.lexer",
-                                code: "unterminated_escape",
-                                message: At("unterminated string escape", start_line, start_column, start_offset)
-                            }
-                        }
-                        escaped = characters[index].clone()
-                        // Unknown ordinary escapes point after the consumed
-                        // character, including a literal newline or UTF-8 scalar.
-                        offset = offset + escaped.byte_len()
-                        index = index + 1
-                        if (escaped == "\n") {
-                            line = line + 1
-                            column = 1
-                        } else {
-                            column = column + 1
-                        }
-                        decoded = ""
-                        if (escaped == "n") {
-                            decoded = "\n"
-                        } else if (escaped == "r") {
-                            decoded = "\r"
-                        } else if (escaped == "t") {
-                            decoded = "\t"
-                        } else if (escaped == quote) {
-                            decoded = quote.clone()
-                        } else if (escaped == "\\") {
-                            decoded = "\\"
-                        } else if (template) {
-                            // Braces and unknown escapes retain their backslash;
-                            // template interpolation is the parser's job.
-                            decoded = "\\" + escaped
-                        } else {
-                            fail {
-                                domain: "bootstrap.lexer",
-                                code: "unknown_escape",
-                                message: At("unknown string escape '\\" + escaped + "'", line, column, offset)
-                            }
-                        }
-                        string_length = string_length + decoded.len()
-                        CheckStringCapacity(string_length)?
-                        lexeme += decoded
-                    } else {
-                        offset = offset + current.byte_len()
-                        if (current == "\n") {
-                            line = line + 1
-                            column = 1
-                        } else {
-                            column = column + 1
-                        }
-                        index = index + 1
-                        string_length = string_length + 1
-                        CheckStringCapacity(string_length)?
-                        lexeme += current
-                    }
-                }
-                if (!closed) {
-                    if (template) {
-                        fail {
-                            domain: "bootstrap.lexer",
-                            code: "unterminated_template",
-                            message: At("unterminated template string", start_line, start_column, start_offset)
-                        }
-                    }
-                    fail {
-                        domain: "bootstrap.lexer",
-                        code: "unterminated_string",
-                        message: At("unterminated string", start_line, start_column, start_offset)
-                    }
-                }
-            } else {
-                lexeme = ch.clone()
-                width = 1
-                pair = ch.clone() + next.clone()
-                if (pair == "..") {
-                    third_dot = false
-                    if (index + 2 < length) {
-                        third_dot = characters[index + 2].clone() == "."
-                    }
-                    if (!third_dot) {
-                        fail {
-                            domain: "bootstrap.lexer",
-                            code: "invalid_ellipsis",
-                            message: At("expected third '.' for '...'", start_line, start_column, start_offset)
-                        }
-                    }
-                    kind = "Ellipsis"
-                    lexeme = "..."
-                    width = 3
-                } else {
-                    if (pair == "++") { kind = "PlusPlus" }
-                    if (pair == "+=") { kind = "PlusEqual" }
-                    if (pair == "--") { kind = "MinusMinus" }
-                    if (pair == "-=") { kind = "MinusEqual" }
-                    if (pair == "=>") { kind = "Arrow" }
-                    if (pair == "*=") { kind = "StarEqual" }
-                    if (pair == "/=") { kind = "SlashEqual" }
-                    if (pair == "%=") { kind = "PercentEqual" }
-                    if (pair == "!=") { kind = "BangEqual" }
-                    if (pair == "?.") { kind = "QuestionDot" }
-                    if (pair == "==") { kind = "EqualEqual" }
-                    if (pair == "<=") { kind = "LessEqual" }
-                    if (pair == ">=") { kind = "GreaterEqual" }
-                    if (pair == "&&") { kind = "AndAnd" }
-                    if (pair == "||") { kind = "OrOr" }
-                    if (kind != "") {
-                        lexeme = pair
-                        width = 2
-                    }
-                }
-                if (kind == "") {
-                    if (ch == "+") { kind = "Plus" }
-                    if (ch == "-") { kind = "Minus" }
-                    if (ch == "*") { kind = "Star" }
-                    if (ch == "/") { kind = "Slash" }
-                    if (ch == "%") { kind = "Percent" }
-                    if (ch == "!") { kind = "Bang" }
-                    if (ch == "?") { kind = "Question" }
-                    if (ch == "=") { kind = "Equal" }
-                    if (ch == "<") { kind = "Less" }
-                    if (ch == ">") { kind = "Greater" }
-                    if (ch == "&") { kind = "Ampersand" }
-                    if (ch == "|") { kind = "Pipe" }
-                    if (ch == ".") { kind = "Dot" }
-                    if (ch == "(") { kind = "LParen" }
-                    if (ch == ")") { kind = "RParen" }
-                    if (ch == "{") { kind = "LBrace" }
-                    if (ch == "}") { kind = "RBrace" }
-                    if (ch == "[") { kind = "LBracket" }
-                    if (ch == "]") { kind = "RBracket" }
-                    if (ch == ",") { kind = "Comma" }
-                    if (ch == ":") { kind = "Colon" }
-                    if (ch == ";") { kind = "Semicolon" }
-                }
-                if (kind == "") {
-                    fail {
-                        domain: "bootstrap.lexer",
-                        code: "invalid_character",
-                        message: At("unexpected character '" + ch + "'", start_line, start_column, start_offset)
-                    }
-                }
-                index = index + width
-                column = column + width
-                offset = offset + width
-            }
-            token = Token {
-                kind: kind, lexeme: lexeme, int_value: int_value,
-                line: start_line, column: start_column, offset: start_offset,
-                end_line: line, end_column: column, end_offset: offset
-            }
+            start = LexCursor { index: index, line: line, column: column, offset: offset }
+            scanned = scanToken(characters, start, ch, next)?
+            index = scanned.index
+            token = scanned.token
+            line = token.end_line
+            column = token.end_column
+            offset = token.end_offset
             CheckTokenCapacity(tokens.len())?
             tokens = tokens.push(token)
+            if (paged && tokens.len() == 4095) break
         }
+        more_input = index < length
     }
     token = Token {
         kind: "Eof", lexeme: "", int_value: 0,
@@ -464,5 +270,308 @@ fn Scan(source: str): [Token]! {
     }
     CheckTokenCapacity(tokens.len())?
     tokens = tokens.push(token)
-    return ok(tokens)
+    nextCursor = LexCursor { index: index, line: line, column: column, offset: offset }
+    return ok(LexPage { tokens: tokens, cursor: nextCursor, complete: index == length })
+}
+
+// Positions refer to source text, not to the decoded lexeme. Keep the
+// consumed scalar index separate from the token's UTF-8 byte offsets.
+struct LexRead {
+    index: int
+    token: Token
+}
+
+fn finishRead(start: LexCursor, end: LexCursor, kind: str, lexeme: str, value: int): LexRead {
+    token = Token {
+        kind: kind, lexeme: lexeme, int_value: value,
+        line: start.line, column: start.column, offset: start.offset,
+        end_line: end.line, end_column: end.column, end_offset: end.offset
+    }
+    return LexRead { index: end.index, token: token }
+}
+
+fn scanToken(&characters: [str], start: LexCursor, ch: str, next: str): LexRead! {
+    if (IsIdentifierStart(ch.clone())) {
+        length = characters.len()
+        index = start.index
+        column = start.column
+        offset = start.offset
+        lexeme = ""
+        scanning = true
+        while (scanning && index < length) {
+            current = characters[index].clone()
+            if (IsIdentifierContinue(current.clone())) {
+                lexeme += current
+                index = index + 1
+                column = column + 1
+                offset = offset + 1
+            } else {
+                scanning = false
+            }
+        }
+        kind = KeywordKind(lexeme.clone())
+        end = LexCursor { index: index, line: start.line, column: column, offset: offset }
+        return ok(finishRead(start, end, kind, lexeme, 0))
+    }
+    if (IsDigit(ch.clone())) { return scanNumber(characters, start) }
+    if (ch == "\"" || ch == "'" || ch == "`") { return scanString(characters, start, ch) }
+    return scanSymbol(characters, start, ch, next)
+}
+
+fn scanNumber(&characters: [str], start: LexCursor): LexRead! {
+    length = characters.len()
+    index = start.index
+    column = start.column
+    offset = start.offset
+    kind = ""
+    lexeme = ""
+    int_value = 0
+    // An overflowing integer prefix can still be a valid decimal
+    // float. Defer its integer diagnostic until the whole token kind
+    // is known, preserving the float spelling instead of rounding it.
+    overflow = false
+    scanning = true
+    while (scanning && index < length) {
+        current = characters[index].clone()
+        if (IsDigit(current.clone())) {
+            if (!overflow) {
+                digit = DigitValue(current.clone())
+                if (int_value > 922337203685477580 || (int_value == 922337203685477580 && digit > 7)) {
+                    overflow = true
+                } else {
+                    int_value = int_value * 10 + digit
+                }
+            }
+            lexeme += current
+            index = index + 1
+            column = column + 1
+            offset = offset + 1
+        } else {
+            scanning = false
+        }
+    }
+    is_float = false
+    if (index + 1 < length) {
+        if (characters[index].clone() == "." && IsDigit(characters[index + 1].clone())) {
+            is_float = true
+        }
+    }
+    if (is_float) {
+        kind = "Float"
+        int_value = 0
+        lexeme += "."
+        index = index + 1
+        column = column + 1
+        offset = offset + 1
+        scanning = true
+        while (scanning && index < length) {
+            current = characters[index].clone()
+            if (IsDigit(current.clone())) {
+                lexeme += current
+                index = index + 1
+                column = column + 1
+                offset = offset + 1
+            } else {
+                scanning = false
+            }
+        }
+    } else {
+        if (overflow) {
+            fail {
+                domain: "bootstrap.lexer",
+                code: "integer_overflow",
+                message: At("invalid int literal", start.line, start.column, start.offset)
+            }
+        }
+        kind = "Int"
+    }
+    end = LexCursor { index: index, line: start.line, column: column, offset: offset }
+    return ok(finishRead(start, end, kind, lexeme, int_value))
+}
+
+fn scanString(&characters: [str], start: LexCursor, quote: str): LexRead! {
+    length = characters.len()
+    index = start.index
+    line = start.line
+    column = start.column
+    offset = start.offset
+    lexeme = ""
+    template = quote == "`"
+    kind = "String"
+    if (template) { kind = "TemplateString" }
+    index = index + 1
+    column = column + 1
+    offset = offset + 1
+    string_length = 0
+    closed = false
+    while (!closed && index < length) {
+        current = characters[index].clone()
+        if (current == quote) {
+            index = index + 1
+            column = column + 1
+            offset = offset + 1
+            closed = true
+        } else if (current == "\\") {
+            index = index + 1
+            column = column + 1
+            offset = offset + 1
+            if (index >= length) {
+                if (template) {
+                    fail {
+                        domain: "bootstrap.lexer",
+                        code: "unterminated_template_escape",
+                        message: At("unterminated template string escape", start.line, start.column, start.offset)
+                    }
+                }
+                fail {
+                    domain: "bootstrap.lexer",
+                    code: "unterminated_escape",
+                    message: At("unterminated string escape", start.line, start.column, start.offset)
+                }
+            }
+            escaped = characters[index].clone()
+            // Unknown ordinary escapes point after the consumed
+            // character, including a literal newline or UTF-8 scalar.
+            offset = offset + escaped.byte_len()
+            index = index + 1
+            if (escaped == "\n") {
+                line = line + 1
+                column = 1
+            } else {
+                column = column + 1
+            }
+            decoded = ""
+            if (escaped == "n") {
+                decoded = "\n"
+            } else if (escaped == "r") {
+                decoded = "\r"
+            } else if (escaped == "t") {
+                decoded = "\t"
+            } else if (escaped == quote) {
+                decoded = quote.clone()
+            } else if (escaped == "\\") {
+                decoded = "\\"
+            } else if (template) {
+                // Braces and unknown escapes retain their backslash;
+                // template interpolation is the parser's job.
+                decoded = "\\" + escaped
+            } else {
+                fail {
+                    domain: "bootstrap.lexer",
+                    code: "unknown_escape",
+                    message: At("unknown string escape '\\" + escaped + "'", line, column, offset)
+                }
+            }
+            string_length = string_length + decoded.len()
+            CheckStringCapacity(string_length)?
+            lexeme += decoded
+        } else {
+            offset = offset + current.byte_len()
+            if (current == "\n") {
+                line = line + 1
+                column = 1
+            } else {
+                column = column + 1
+            }
+            index = index + 1
+            string_length = string_length + 1
+            CheckStringCapacity(string_length)?
+            lexeme += current
+        }
+    }
+    if (!closed) {
+        if (template) {
+            fail {
+                domain: "bootstrap.lexer",
+                code: "unterminated_template",
+                message: At("unterminated template string", start.line, start.column, start.offset)
+            }
+        }
+        fail {
+            domain: "bootstrap.lexer",
+            code: "unterminated_string",
+            message: At("unterminated string", start.line, start.column, start.offset)
+        }
+    }
+    end = LexCursor { index: index, line: line, column: column, offset: offset }
+    return ok(finishRead(start, end, kind, lexeme, 0))
+}
+
+fn scanSymbol(&characters: [str], start: LexCursor, ch: str, next: str): LexRead! {
+    length = characters.len()
+    index = start.index
+    kind = ""
+    lexeme = ch.clone()
+    width = 1
+    pair = ch.clone() + next.clone()
+    if (pair == "..") {
+        third_dot = false
+        if (index + 2 < length) {
+            third_dot = characters[index + 2].clone() == "."
+        }
+        if (!third_dot) {
+            fail {
+                domain: "bootstrap.lexer",
+                code: "invalid_ellipsis",
+                message: At("expected third '.' for '...'", start.line, start.column, start.offset)
+            }
+        }
+        kind = "Ellipsis"
+        lexeme = "..."
+        width = 3
+    } else {
+        if (pair == "++") { kind = "PlusPlus" }
+        if (pair == "+=") { kind = "PlusEqual" }
+        if (pair == "--") { kind = "MinusMinus" }
+        if (pair == "-=") { kind = "MinusEqual" }
+        if (pair == "=>") { kind = "Arrow" }
+        if (pair == "*=") { kind = "StarEqual" }
+        if (pair == "/=") { kind = "SlashEqual" }
+        if (pair == "%=") { kind = "PercentEqual" }
+        if (pair == "!=") { kind = "BangEqual" }
+        if (pair == "?.") { kind = "QuestionDot" }
+        if (pair == "==") { kind = "EqualEqual" }
+        if (pair == "<=") { kind = "LessEqual" }
+        if (pair == ">=") { kind = "GreaterEqual" }
+        if (pair == "&&") { kind = "AndAnd" }
+        if (pair == "||") { kind = "OrOr" }
+        if (kind != "") {
+            lexeme = pair
+            width = 2
+        }
+    }
+    if (kind == "") {
+        if (ch == "+") { kind = "Plus" }
+        if (ch == "-") { kind = "Minus" }
+        if (ch == "*") { kind = "Star" }
+        if (ch == "/") { kind = "Slash" }
+        if (ch == "%") { kind = "Percent" }
+        if (ch == "!") { kind = "Bang" }
+        if (ch == "?") { kind = "Question" }
+        if (ch == "=") { kind = "Equal" }
+        if (ch == "<") { kind = "Less" }
+        if (ch == ">") { kind = "Greater" }
+        if (ch == "&") { kind = "Ampersand" }
+        if (ch == "|") { kind = "Pipe" }
+        if (ch == ".") { kind = "Dot" }
+        if (ch == "(") { kind = "LParen" }
+        if (ch == ")") { kind = "RParen" }
+        if (ch == "{") { kind = "LBrace" }
+        if (ch == "}") { kind = "RBrace" }
+        if (ch == "[") { kind = "LBracket" }
+        if (ch == "]") { kind = "RBracket" }
+        if (ch == ",") { kind = "Comma" }
+        if (ch == ":") { kind = "Colon" }
+        if (ch == ";") { kind = "Semicolon" }
+    }
+    if (kind == "") {
+        fail {
+            domain: "bootstrap.lexer",
+            code: "invalid_character",
+            message: At("unexpected character '" + ch + "'", start.line, start.column, start.offset)
+        }
+    }
+    end = LexCursor { index: index + width, line: start.line,
+        column: start.column + width, offset: start.offset + width }
+    return ok(finishRead(start, end, kind, lexeme, 0))
 }

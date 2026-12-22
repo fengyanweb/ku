@@ -22,11 +22,15 @@ use super::{
     },
     IrType,
 };
+mod array_map;
 mod captures;
 mod nullable;
+mod object_fields;
 use captures::{LocalBinding, LocalScope};
 mod reassign;
 mod records;
+pub(crate) mod sums;
+mod text;
 
 #[derive(Debug)]
 pub struct NativeTaskProgram {
@@ -51,32 +55,55 @@ struct SyncSignature {
     result: IrType,
 }
 
-/// An object constructor can run in the caller's existing Task frame. Its
-/// body contains neither a call nor a reference to caller-local bindings.
-fn object_constructor(declaration: &FnDecl) -> Option<&Expr> {
+/// A direct object or lexical closure constructor can use the caller's Task
+/// frame. Construction itself cannot call, branch or suspend. Closure bodies
+/// are checked independently, in the factory's own parameter scope.
+fn task_constructor(declaration: &FnDecl) -> Option<&Expr> {
     if declaration.is_async
         || declaration.name == "main"
         || !declaration.type_params.is_empty()
         || declaration.params.len() > 64
-        || declaration.params.iter().any(|parameter| {
-            parameter.mode != ParamMode::Owned
-                || !parameter.ty.as_ref().is_some_and(|ty| {
-                    matches!(ty, TypeName::Custom(_))
-                        || primitive(ty).is_some_and(|ty| {
-                            matches!(ty, IrType::Int | IrType::Bool | IrType::Null | IrType::Str)
-                                || task::nullable_leaf(&ty)
-                        })
-                })
-        })
+        || declaration
+            .params
+            .iter()
+            .any(|p| p.mode != ParamMode::Owned || p.ty.is_none())
     {
         return None;
     }
-    let [Stmt::Return {
+    let [prefix @ .., Stmt::Return {
         value: Some(value), ..
     }] = declaration.body.as_slice()
     else {
         return None;
     };
+    if matches!(value.kind, ExprKind::Function { .. })
+        && prefix.len() <= 16
+        && prefix
+            .iter()
+            .all(|stmt| matches!(stmt, Stmt::VarDecl { .. } | Stmt::Assign { .. }))
+        && matches!(
+            declaration.return_type,
+            None | Some(TypeName::Function {
+                is_async: false,
+                ..
+            })
+        )
+    {
+        return Some(value);
+    }
+    if !prefix.is_empty()
+        || declaration.params.iter().any(|parameter| {
+            !parameter.ty.as_ref().is_some_and(|ty| {
+                matches!(ty, TypeName::Custom(_))
+                    || primitive(ty).is_some_and(|ty| {
+                        matches!(ty, IrType::Int | IrType::Bool | IrType::Null | IrType::Str)
+                            || task::nullable_leaf(&ty)
+                    })
+            })
+        })
+    {
+        return None;
+    }
     match (&value.kind, &declaration.return_type) {
         (ExprKind::ObjectLiteral { .. }, None) => {}
         (ExprKind::StructLiteral { name, .. }, None) => {
@@ -152,17 +179,30 @@ fn primitive(ty: &TypeName) -> Option<IrType> {
 }
 
 fn result_payload(ty: &TypeName) -> Option<IrType> {
+    if ty == &TypeName::Float {
+        return Some(IrType::Float);
+    }
     if let Some(primitive) = primitive(ty) {
         return Some(primitive);
     }
-    if let TypeName::Array(inner) = ty {
-        if let Some(element) =
-            primitive(inner).filter(|ty| matches!(ty, IrType::Int | IrType::Bool | IrType::Str))
-        {
-            return Some(IrType::Array(Box::new(element)));
+    let mut depth = 0;
+    let mut leaf = ty;
+    while let TypeName::Array(item) = leaf {
+        depth += 1;
+        if depth > task::MAX_ARRAY_LAYERS {
+            return None;
         }
+        leaf = item;
     }
-    None
+    let mut ty = if *leaf == TypeName::Float {
+        IrType::Float
+    } else {
+        primitive(leaf).filter(|ty| matches!(ty, IrType::Int | IrType::Bool | IrType::Str))?
+    };
+    for _ in 0..depth {
+        ty = IrType::Array(Box::new(ty));
+    }
+    Some(ty)
 }
 
 fn value_type(ty: &TypeName, span: Span, layouts: &super::IrLayoutTable) -> KuResult<IrType> {
@@ -190,7 +230,25 @@ fn value_slot(ty: IrType) -> TaskSlotType {
 fn owned_value(ty: &TaskSlotType) -> bool {
     matches!(ty, TaskSlotType::Callable { .. })
         || matches!(ty, TaskSlotType::Value { ty, borrowed: false }
-        if matches!(ty, IrType::Str | IrType::Result(_)) || matches!(ty, IrType::Nullable(inner) if inner.as_ref() == &IrType::Str) || task::flat_array(ty) || task::pg_params_array(ty) || task::error_type(ty) || task::local_bytes_type(ty) || task::local_net_type(ty) || task::http_type(ty) || task::local_pg_type(ty) || task::local_json_type(ty) || task::record_type(ty) || task::nullable_record(ty) || task::enum_name(ty).is_some())
+        if matches!(ty, IrType::Str | IrType::Result(_)) || matches!(ty, IrType::Nullable(inner) if inner.as_ref() == &IrType::Str) || task::stored_array(ty) || task::pg_params_array(ty) || task::error_type(ty) || task::local_bytes_type(ty) || task::local_net_type(ty) || task::http_type(ty) || task::local_pg_type(ty) || task::local_json_type(ty) || task::record_type(ty) || task::nullable_record(ty) || task::enum_name(ty).is_some())
+}
+
+fn binding_type(
+    ty: &TypeName,
+    span: Span,
+    layouts: &super::IrLayoutTable,
+) -> KuResult<TaskSlotType> {
+    if ty == &TypeName::Float {
+        return Ok(value_slot(IrType::Float));
+    }
+    if let TypeName::Array(element) = ty {
+        if let Ok(inner) = value_type(element, span, layouts) {
+            if task::local_map_element(&inner) {
+                return Ok(value_slot(IrType::Array(Box::new(inner))));
+            }
+        }
+    }
+    local_type(ty, span, layouts)
 }
 
 fn local_type(ty: &TypeName, span: Span, layouts: &super::IrLayoutTable) -> KuResult<TaskSlotType> {
@@ -236,10 +294,13 @@ fn copy_value(ty: &TaskSlotType) -> bool {
     {
         return copy_value(&value_slot(*inner.clone()));
     }
+    if matches!(ty, TaskSlotType::Value { ty, .. } if task::local_time_type(ty)) {
+        return true;
+    }
     matches!(
         ty,
         TaskSlotType::Value {
-            ty: IrType::Int | IrType::Bool | IrType::Null,
+            ty: IrType::Float | IrType::Int | IrType::Bool | IrType::Null,
             ..
         }
     )
@@ -300,7 +361,7 @@ pub fn lower_program(program: &Program) -> KuResult<NativeTaskProgram> {
 pub(crate) fn requires_sync_helpers(program: &Program) -> bool {
     program.items.iter().any(|item| {
         matches!(item, Item::Function(function)
-        if !function.is_async && object_constructor(function).is_none())
+        if !function.is_async && task_constructor(function).is_none())
     })
 }
 
@@ -358,7 +419,7 @@ fn lower_bound_service_handlers_impl(
     let supported = |name: &str| {
         matches!(
             name,
-            "time" | "fs" | "net" | "bytes" | "http" | "json" | "array"
+            "time" | "fs" | "net" | "bytes" | "http" | "json" | "array" | "string" | "math"
         )
     };
     let mut filtered = Program {
@@ -369,7 +430,7 @@ fn lower_bound_service_handlers_impl(
                 Item::Function(function) if function.is_async && bindings.is_empty() => {
                     Some(item.clone())
                 }
-                Item::Function(function) if object_constructor(function).is_some() => {
+                Item::Function(function) if task_constructor(function).is_some() => {
                     Some(item.clone())
                 }
                 Item::Struct(_) => Some(item.clone()),
@@ -431,6 +492,20 @@ fn lower_program_with_sync(
     require_entry: bool,
     synchronous: Option<&super::IrProgram>,
 ) -> KuResult<NativeTaskProgram> {
+    // The checked entry still contains generic templates. Use the same
+    // bounded instance plan and symbols as the ordinary half of a mixed
+    // program. The HTTP path already receives specialized handler bindings.
+    let concrete = if require_entry
+        && program
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Function(f) if !f.type_params.is_empty()))
+    {
+        super::monomorph::specialize(program)?
+    } else {
+        None
+    };
+    let program = concrete.as_ref().unwrap_or(program);
     let limits = TaskLimits::default();
     if program
         .items
@@ -467,7 +542,7 @@ fn lower_program_with_sync(
             )
         })
         .collect();
-    let mut object_constructors = HashMap::new();
+    let mut constructors = HashMap::new();
     let mut declarations = Vec::new();
     let mut entry = None;
     let mut std_time = false;
@@ -475,17 +550,28 @@ fn lower_program_with_sync(
     let mut std_net = false;
     let mut std_bytes = false;
     let mut std_http = false;
-    let mut std_json = false;
+    // json is also a prelude module. Local bindings and user functions
+    // still take precedence in field_call_expression.
+    let mut std_json = !sync_signatures.contains_key("json");
     for item in &program.items {
         budget.analysis(1, Span::default())?;
         match item {
             // Array intrinsics are also visible without an import. Accept the
             // explicit standard module forms without changing dispatch or scope.
-            Item::Module(module) if module.name == "std:array" => continue,
+            Item::Module(module)
+                if matches!(
+                    module.name.as_str(),
+                    "std:array" | "std:string" | "std:math" | "std:object"
+                ) =>
+            {
+                continue
+            }
             Item::Import(import)
-                if import.path == "std.array"
-                    && (matches!(&import.kind, ImportKind::Glob)
-                        || matches!(&import.kind, ImportKind::Namespace(name) if name == "array")) =>
+                if matches!(
+                    import.path.as_str(),
+                    "std.array" | "std.string" | "std.math" | "std.object"
+                ) && (matches!(&import.kind, ImportKind::Glob)
+                    || matches!(&import.kind, ImportKind::Namespace(name) if Some(name.as_str()) == import.path.strip_prefix("std."))) =>
             {
                 continue;
             }
@@ -516,7 +602,7 @@ fn lower_program_with_sync(
             Item::Import(import)
                 if import.path == "std"
                     && matches!(&import.kind,ImportKind::Named(names)
-                if names.iter().all(|name|name.alias.is_none() && matches!(name.source.as_str(),"time"|"fs"|"net"|"bytes"|"http"|"json"|"array"))) =>
+                if names.iter().all(|name|name.alias.is_none() && matches!(name.source.as_str(),"time"|"fs"|"net"|"bytes"|"http"|"json"|"array"|"string"|"math"|"object"))) =>
             {
                 if let ImportKind::Named(names) = &import.kind {
                     for name in names {
@@ -602,14 +688,14 @@ fn lower_program_with_sync(
                 Span::default(),
             ));
         };
-        if let Some(body) = object_constructor(function) {
+        if let Some(body) = task_constructor(function) {
             if signatures.contains_key(function.name.as_str())
-                || object_constructors
+                || constructors
                     .insert(function.name.as_str(), (function, body))
                     .is_some()
             {
                 return Err(unsupported(
-                    "duplicate object constructor names",
+                    "duplicate Task constructor names",
                     function.span,
                 ));
             }
@@ -676,7 +762,7 @@ fn lower_program_with_sync(
             }
             entry = Some(id);
         }
-        if object_constructors.contains_key(function.name.as_str())
+        if constructors.contains_key(function.name.as_str())
             || signatures
                 .insert(
                     function.name.clone(),
@@ -709,7 +795,7 @@ fn lower_program_with_sync(
                 declaration,
                 &signatures,
                 &sync_signatures,
-                &object_constructors,
+                &constructors,
                 &mut layouts,
                 &mut budget,
                 std_time,
@@ -723,6 +809,7 @@ fn lower_program_with_sync(
         );
     }
     let tasks = TaskProgram { functions };
+    sums::register(&tasks, &mut layouts)?;
     if !require_entry {
         records::retain_used_layouts(&mut layouts, &tasks);
     }
@@ -739,7 +826,7 @@ fn lower_program_with_sync(
 struct FunctionLowerer<'a> {
     signatures: &'a HashMap<String, Signature>,
     sync_signatures: &'a HashMap<String, SyncSignature>,
-    object_constructors: &'a HashMap<&'a str, (&'a FnDecl, &'a Expr)>,
+    constructors: &'a HashMap<&'a str, (&'a FnDecl, &'a Expr)>,
     layouts: &'a mut super::IrLayoutTable,
     std_time: bool,
     std_fs: bool,
@@ -750,6 +837,13 @@ struct FunctionLowerer<'a> {
     budget: &'a mut Budget,
     function: TaskFunction,
     locals: Vec<LocalScope<'a>>,
+    // Compiler-only provenance. Only JSON constructors, never decoded data,
+    // give a statically checkable structural object.
+    object_origins: HashMap<SlotId, (StateId, usize)>,
+    // Only allocated while mapping rows or local anonymous object literals.
+    map_rows: Vec<(SlotId, SlotId, SlotId)>,
+    map_layouts: Vec<usize>,
+    iterated_results: Vec<SlotId>,
     nullable_facts: HashMap<SlotId, bool>,
     catch_nullable_facts: HashMap<StateId, Option<HashMap<SlotId, bool>>>,
     protected_nullable_facts: Option<HashMap<SlotId, bool>>,
@@ -822,7 +916,7 @@ impl<'a> FunctionLowerer<'a> {
         declaration: &'a FnDecl,
         signatures: &'a HashMap<String, Signature>,
         sync_signatures: &'a HashMap<String, SyncSignature>,
-        object_constructors: &'a HashMap<&'a str, (&'a FnDecl, &'a Expr)>,
+        constructors: &'a HashMap<&'a str, (&'a FnDecl, &'a Expr)>,
         layouts: &'a mut super::IrLayoutTable,
         budget: &'a mut Budget,
         std_time: bool,
@@ -839,13 +933,13 @@ impl<'a> FunctionLowerer<'a> {
             reassign::sync_candidate(declaration, budget, |name| {
                 sync_signatures.contains_key(name)
                     && !signatures.contains_key(name)
-                    && !object_constructors.contains_key(name)
+                    && !constructors.contains_key(name)
             })?
         };
         let mut lowerer = Self {
             signatures,
             sync_signatures,
-            object_constructors,
+            constructors,
             layouts,
             std_time,
             std_fs,
@@ -864,6 +958,10 @@ impl<'a> FunctionLowerer<'a> {
                 result: signature.result.clone(),
             },
             locals: vec![LocalScope::default()],
+            object_origins: HashMap::new(),
+            map_rows: Vec::new(),
+            map_layouts: Vec::new(),
+            iterated_results: Vec::new(),
             nullable_facts: HashMap::new(),
             catch_nullable_facts: HashMap::new(),
             protected_nullable_facts: None,
@@ -971,6 +1069,25 @@ impl<'a> FunctionLowerer<'a> {
                 }
                 _ => {}
             }
+        }
+        match &operation {
+            TaskOp::JsonObject { dst, .. } => {
+                self.object_origins.insert(
+                    *dst,
+                    (state, self.function.states[state.0].operations.len()),
+                );
+            }
+            TaskOp::Move { dst, src } if !self.object_origins.is_empty() => {
+                // Track moves into fresh slots. Assignments can join values
+                // from multiple branches and must not establish a new proof.
+                self.object_origins.remove(dst);
+                if !self.stable_slots[dst.0] {
+                    if let Some(origin) = self.object_origins.get(src).copied() {
+                        self.object_origins.insert(*dst, origin);
+                    }
+                }
+            }
+            _ => {}
         }
         self.budget.operations += 1;
         self.function.states[state.0].operations.push(operation);
@@ -1264,15 +1381,30 @@ impl<'a> FunctionLowerer<'a> {
     fn expression(&mut self, expression: &Expr, depth: usize) -> KuResult<SlotId> {
         self.budget.expression(depth, expression.span)?;
         match &expression.kind {
+            ExprKind::Unary {
+                op: UnaryOp::Negate,
+                expr,
+            } if matches!(expr.kind, ExprKind::Literal(Literal::Float(number)) if number.is_finite()) =>
+            {
+                let ExprKind::Literal(Literal::Float(number)) = expr.kind else {
+                    unreachable!()
+                };
+                self.constant(TaskConstant::FloatBits((-number).to_bits()), IrType::Float)
+            }
             ExprKind::Unary { op, expr } => {
                 let source = self.expression(expr, depth + 1)?;
                 let (op, ty) = match op {
+                    UnaryOp::Negate
+                        if self.function.slots[source.0].ty == value_slot(IrType::Float) =>
+                    {
+                        (TaskUnaryOp::Negate, IrType::Float)
+                    }
                     UnaryOp::Negate => (TaskUnaryOp::Negate, IrType::Int),
                     UnaryOp::Not => (TaskUnaryOp::Not, IrType::Bool),
                 };
                 if self.function.slots[source.0].ty != value_slot(ty.clone()) {
                     return Err(unsupported(
-                        "unary operands other than int for - or bool for !",
+                        "unary operands other than numbers for - or bool for !",
                         expression.span,
                     ));
                 }
@@ -1338,12 +1470,16 @@ impl<'a> FunctionLowerer<'a> {
                         borrowed: false,
                     } => IrType::Int,
                     TaskSlotType::Value {
+                        ty: IrType::Float,
+                        borrowed: false,
+                    } => IrType::Float,
+                    TaskSlotType::Value {
                         ty: IrType::Bool,
                         borrowed: false,
                     } if equality => IrType::Bool,
                     _ => {
                         return Err(unsupported(
-                            "binary operands other than int or same-type bool/str equality",
+                            "binary operands other than numbers or same-type bool/str equality",
                             left.span,
                         ))
                     }
@@ -1352,7 +1488,22 @@ impl<'a> FunctionLowerer<'a> {
                 // Do not rely on C operand order or reread a live source slot.
                 let left = self.copy_or_move(source)?;
                 let right = self.expression(right, depth + 1)?;
-                let compatible = if equality {
+                let numeric = |slot: SlotId| {
+                    matches!(
+                        self.function.slots[slot.0].ty,
+                        TaskSlotType::Value {
+                            ty: IrType::Int | IrType::Float,
+                            borrowed: false
+                        }
+                    )
+                };
+                let floating = numeric(left)
+                    && numeric(right)
+                    && (input_type == IrType::Float
+                        || self.function.slots[right.0].ty == value_slot(IrType::Float));
+                let compatible = if floating && !equality {
+                    *op != BinaryOp::Remainder
+                } else if equality {
                     let left = match &input_type {
                         IrType::Nullable(inner) => inner.as_ref(),
                         ty => ty,
@@ -1375,11 +1526,12 @@ impl<'a> FunctionLowerer<'a> {
                         expression.span,
                     ));
                 }
+                let number = if floating { IrType::Float } else { IrType::Int };
                 let (op, output_type) = match op {
-                    BinaryOp::Add => (TaskBinaryOp::Add, IrType::Int),
-                    BinaryOp::Subtract => (TaskBinaryOp::Subtract, IrType::Int),
-                    BinaryOp::Multiply => (TaskBinaryOp::Multiply, IrType::Int),
-                    BinaryOp::Divide => (TaskBinaryOp::Divide, IrType::Int),
+                    BinaryOp::Add => (TaskBinaryOp::Add, number),
+                    BinaryOp::Subtract => (TaskBinaryOp::Subtract, number),
+                    BinaryOp::Multiply => (TaskBinaryOp::Multiply, number),
+                    BinaryOp::Divide => (TaskBinaryOp::Divide, number),
                     BinaryOp::Remainder => (TaskBinaryOp::Remainder, IrType::Int),
                     BinaryOp::Equal => (TaskBinaryOp::Equal, IrType::Bool),
                     BinaryOp::NotEqual => (TaskBinaryOp::NotEqual, IrType::Bool),
@@ -1402,6 +1554,9 @@ impl<'a> FunctionLowerer<'a> {
             }
             ExprKind::Literal(literal) => match literal {
                 Literal::Int(value) => self.constant(TaskConstant::Int(*value), IrType::Int),
+                Literal::Float(value) if value.is_finite() => {
+                    self.constant(TaskConstant::FloatBits(value.to_bits()), IrType::Float)
+                }
                 Literal::Bool(value) => self.constant(TaskConstant::Bool(*value), IrType::Bool),
                 Literal::Null => self.constant(TaskConstant::Null, IrType::Null),
                 Literal::String(value) => {
@@ -1418,7 +1573,7 @@ impl<'a> FunctionLowerer<'a> {
                 self.json_object_expression(fields, expression.span, depth)
             }
             ExprKind::Index { target, index } => {
-                self.index_expression(target, index, expression.span, depth)
+                self.index_expression(target, index, expression.span, depth, false)
             }
             ExprKind::StructLiteral { name, fields } => {
                 self.record_literal(name, fields, expression.span, depth)
@@ -1492,6 +1647,20 @@ impl<'a> FunctionLowerer<'a> {
                     }
                 }
                 let source = self.expression(target, depth + 1)?;
+                if self.object_origins.contains_key(&source) {
+                    let key = Expr::new(
+                        ExprKind::Literal(Literal::String(name.clone())),
+                        expression.span,
+                    );
+                    return self.json_read_materialized(
+                        source,
+                        !matches!(&target.kind, ExprKind::Variable(_)),
+                        &key,
+                        expression.span,
+                        depth,
+                        false,
+                    );
+                }
                 if let Some(field) =
                     self.temporary_record_projection(source, &[name], expression.span)?
                 {
@@ -1555,7 +1724,12 @@ impl<'a> FunctionLowerer<'a> {
                 Ok(destination)
             }
             ExprKind::TryUnwrap { expr } => {
-                let source = self.expression(expr, depth + 1)?;
+                let source = if let ExprKind::Index { target, index } = &expr.kind {
+                    self.budget.expression(depth + 1, expr.span)?;
+                    self.index_expression(target, index, expr.span, depth + 1, true)?
+                } else {
+                    self.expression(expr, depth + 1)?
+                };
                 let TaskSlotType::Value {
                     ty: IrType::Result(inner),
                     ..
@@ -1767,21 +1941,34 @@ impl<'a> FunctionLowerer<'a> {
         let mut element_type = expected;
         let mut sources = Vec::with_capacity(elements.len());
         for expression in elements {
-            let value = self.expression(expression, depth + 1)?;
+            let value = if !boxed_pg && matches!(expression.kind, ExprKind::ObjectLiteral { .. }) {
+                self.map_element_expression(expression, depth + 1)?
+            } else if let Some(row) = element_type
+                .as_ref()
+                .filter(|t| task::frame_array(t) || task::local_map_element(t))
+            {
+                // Keep empty rows typed and charge the nested expression using
+                // the same depth and work limits as any flat array literal.
+                self.direct_argument_expression(expression, &value_slot(row.clone()), depth + 1)?
+            } else {
+                self.expression(expression, depth + 1)?
+            };
             let TaskSlotType::Value {
                 ty,
                 borrowed: false,
             } = &self.function.slots[value.0].ty
             else {
                 return Err(unsupported(
-                    "array element other than int, bool or str",
+                    "array element other than int, float, bool or str",
                     span,
                 ));
             };
             if if boxed_pg {
                 !matches!(ty, IrType::Int | IrType::Bool | IrType::Null | IrType::Str)
             } else {
-                !matches!(ty, IrType::Int | IrType::Bool | IrType::Str)
+                !(matches!(ty, IrType::Int | IrType::Bool | IrType::Str | IrType::Float)
+                    || task::frame_array(ty)
+                    || task::local_map_element(ty))
                     || element_type.as_ref().is_some_and(|expected| expected != ty)
             } {
                 return Err(unsupported("mixed or nested array elements", span));
@@ -1867,37 +2054,33 @@ impl<'a> FunctionLowerer<'a> {
     // Array type construction and slot temporaries must not enlarge every
     // recursive ordinary-call frame on the original nested-call depth route.
     #[inline(never)]
-    fn array_method_expression(&mut self, object: &Expr, name: &str) -> KuResult<Option<SlotId>> {
-        if let Some(source) = match &object.kind {
-            ExprKind::Variable(name) => self.local(name),
-            _ => None,
-        } {
-            if matches!(&self.function.slots[source.0].ty,TaskSlotType::Value {ty,..} if task::flat_array(ty))
-            {
-                let ty = if name == "clone" {
-                    self.function.slots[source.0].ty.clone()
-                } else {
-                    value_slot(IrType::Int)
-                };
-                let dst = self.slot(ty)?;
-                self.emit(if name == "clone" {
-                    TaskOp::ArrayClone { dst, src: source }
-                } else {
-                    TaskOp::ArrayLen { dst, src: source }
+    fn array_slot_method(&mut self, source: SlotId, name: &str) -> KuResult<Option<SlotId>> {
+        if matches!(&self.function.slots[source.0].ty,TaskSlotType::Value {ty,..}
+                if task::frame_array(ty) || (name != "clone" && task::local_map_array(ty)))
+        {
+            let ty = if name == "clone" {
+                self.function.slots[source.0].ty.clone()
+            } else {
+                value_slot(IrType::Int)
+            };
+            let dst = self.slot(ty)?;
+            self.emit(if name == "clone" {
+                TaskOp::ArrayClone { dst, src: source }
+            } else {
+                TaskOp::ArrayLen { dst, src: source }
+            })?;
+            if name == "is_empty" {
+                let zero = self.constant(TaskConstant::Int(0), IrType::Int)?;
+                let empty = self.slot(value_slot(IrType::Bool))?;
+                self.emit(TaskOp::Binary {
+                    dst: empty,
+                    op: TaskBinaryOp::Equal,
+                    left: dst,
+                    right: zero,
                 })?;
-                if name == "is_empty" {
-                    let zero = self.constant(TaskConstant::Int(0), IrType::Int)?;
-                    let empty = self.slot(value_slot(IrType::Bool))?;
-                    self.emit(TaskOp::Binary {
-                        dst: empty,
-                        op: TaskBinaryOp::Equal,
-                        left: dst,
-                        right: zero,
-                    })?;
-                    return Ok(Some(empty));
-                }
-                return Ok(Some(dst));
+                return Ok(Some(empty));
             }
+            return Ok(Some(dst));
         }
         Ok(None)
     }
@@ -1981,26 +2164,47 @@ impl<'a> FunctionLowerer<'a> {
         depth: usize,
     ) -> KuResult<SlotId> {
         let source = self.expression(object, depth + 1)?;
-        let TaskSlotType::Value {
-            ty,
-            borrowed: false,
-        } = &self.function.slots[source.0].ty
-        else {
-            return Err(unsupported("try_get on a non-owned flat array", span));
+        self.array_read_slot(object, source, index, span, depth, true)
+    }
+
+    #[inline(never)]
+    fn array_read_slot(
+        &mut self,
+        object: &Expr,
+        source: SlotId,
+        index: &Expr,
+        span: Span,
+        depth: usize,
+        recoverable: bool,
+    ) -> KuResult<SlotId> {
+        let TaskSlotType::Value { ty, borrowed } = &self.function.slots[source.0].ty else {
+            return Err(unsupported("indexing a non-array value", span));
         };
         let IrType::Array(element) = ty else {
             return Err(unsupported("try_get on a non-array value", span));
         };
-        if !task::flat_array(ty) {
+        let optional = matches!(element.as_ref(), IrType::Nullable(_)) && task::local_map_array(ty);
+        if !(task::flat_array(ty) || optional) || recoverable && (*borrowed || optional) {
             return Err(unsupported(
-                "try_get on a nested or unsupported array",
+                "try_get on a nested, borrowed or unsupported array",
                 span,
             ));
         }
+        let snapshot_allowed = !*borrowed && !optional;
         let array_type = ty.clone();
-        let result_type = IrType::Result(element.clone());
+        let result_type = if recoverable {
+            IrType::Result(element.clone())
+        } else {
+            (**element).clone()
+        };
         let temporary = !matches!(&object.kind, ExprKind::Variable(_));
         let array = if !temporary && !self.pure_array_index(index)? {
+            if !snapshot_allowed {
+                return Err(unsupported(
+                    "evaluate this index before reading a borrowed row or an optional element",
+                    index.span,
+                ));
+            }
             let snapshot = self.slot(value_slot(array_type))?;
             self.emit(TaskOp::ArrayClone {
                 dst: snapshot,
@@ -2015,10 +2219,18 @@ impl<'a> FunctionLowerer<'a> {
             return Err(unsupported("try_get with a non-int index", span));
         }
         let destination = self.slot(value_slot(result_type))?;
-        self.emit(TaskOp::ArrayTryGet {
-            dst: destination,
-            array,
-            index,
+        self.emit(if !recoverable {
+            TaskOp::ArrayRead {
+                dst: destination,
+                array,
+                index,
+            }
+        } else {
+            TaskOp::ArrayTryGet {
+                dst: destination,
+                array,
+                index,
+            }
         })?;
         if temporary || array != source {
             self.emit(TaskOp::Drop { slot: array })?;
@@ -2035,7 +2247,32 @@ impl<'a> FunctionLowerer<'a> {
         depth: usize,
     ) -> KuResult<SlotId> {
         let source = self.expression(object, depth + 1)?;
+        if name != "byte_len" {
+            if let Some(dst) = self.array_slot_method(source, name)? {
+                if !matches!(object.kind, ExprKind::Variable(_)) {
+                    self.emit(TaskOp::Drop { slot: source })?;
+                }
+                return Ok(dst);
+            }
+        }
+        if name == "is_empty" {
+            return Err(unsupported("is_empty on a non-array receiver", span));
+        }
         let ty = self.function.slots[source.0].ty.clone();
+        if name == "clone"
+            && (matches!(object.kind, ExprKind::Index { .. })
+                || matches!(
+                    self.current.and_then(|state| self.function.states[state.0].operations.last()),
+                    Some(TaskOp::RecordField {dst,src,take:false,..}) if *dst==source
+                    && matches!(self.function.slots[src.0].ty, TaskSlotType::Value{borrowed:true,..})
+                ))
+            && ty == value_slot(IrType::Str)
+            && !self.stable_slots[source.0]
+            && self.slot_owners[source.0] == self.scopes.last().copied()
+        {
+            // The element read already produced an independent owner.
+            return Ok(source);
+        }
         if name == "clone"
             && matches!(
                 object.kind,
@@ -2220,6 +2457,30 @@ impl<'a> FunctionLowerer<'a> {
         if let Some(value) = self.payload_enum_constructor(object, name, args, span, depth)? {
             return Ok(value);
         }
+        if name == "get_or" {
+            match args {
+                [input, key, default] if matches!(&object.kind,ExprKind::Variable(id) if id=="object" && self.local_binding(id).is_none() && !self.signatures.contains_key(id) && !self.sync_signatures.contains_key(id)) => {
+                    return self.object_default(input, key, default, span, depth)
+                }
+                [key, default] => return self.object_default(object, key, default, span, depth),
+                _ => {}
+            }
+        }
+        if let ("map", [mapper]) = (name, args) {
+            return self.map_expression(object, mapper, span, depth);
+        }
+        if self.is_array_namespace(object) && matches!(name, "len" | "is_empty") {
+            if let [receiver] = args {
+                return self.string_or_callable_method_expression(receiver, name, span, depth);
+            }
+        }
+        if matches!(&object.kind,ExprKind::Variable(id) if id=="math" && self.local_binding(id).is_none() && !self.signatures.contains_key(id) && !self.sync_signatures.contains_key(id))
+        {
+            return self.math_call(name, args, span, depth);
+        }
+        if let Some(value) = self.text_call(object, name, args, span, depth)? {
+            return Ok(value);
+        }
         if let Some(value) = self.array_collection_call(object, name, args, span, depth)? {
             return Ok(value);
         }
@@ -2235,6 +2496,7 @@ impl<'a> FunctionLowerer<'a> {
         if matches!(&object.kind,ExprKind::Variable(module) if module=="json")
             && matches!(name, "encode" | "stringify")
             && self.std_json
+            && !self.sync_signatures.contains_key("json")
             && self.local_binding("json").is_none()
             && !self.signatures.contains_key("json")
         {
@@ -2243,6 +2505,7 @@ impl<'a> FunctionLowerer<'a> {
         if matches!(&object.kind,ExprKind::Variable(module) if module=="json")
             && matches!(name, "decode" | "parse")
             && self.std_json
+            && !self.sync_signatures.contains_key("json")
             && self.local_binding("json").is_none()
             && !self.signatures.contains_key("json")
         {
@@ -2435,6 +2698,32 @@ impl<'a> FunctionLowerer<'a> {
             };
         }
         if matches!(&object.kind, ExprKind::Variable(module) if module == "time")
+            && self.std_time
+            && self.local_binding("time").is_none()
+            && !self.signatures.contains_key("time")
+            && !self.sync_signatures.contains_key("time")
+        {
+            let method = match name {
+                "is_leap" => Some(task::TaskTime::IsLeap),
+                "days_in_month" => Some(task::TaskTime::DaysInMonth),
+                "steady_millis" => Some(task::TaskTime::SteadyMillis),
+                "now" => Some(task::TaskTime::Now),
+                "instant" => Some(task::TaskTime::Instant),
+                "from_unix" => Some(task::TaskTime::FromUnix),
+                "from_millis" => Some(task::TaskTime::FromMillis),
+                "unix" if args.is_empty() => Some(task::TaskTime::UnixNow),
+                "millis" if args.is_empty() => Some(task::TaskTime::Now),
+                "unix" => Some(task::TaskTime::Unix),
+                "millis" => Some(task::TaskTime::Millis),
+                "elapsed" => Some(task::TaskTime::Elapsed),
+                "compare" => Some(task::TaskTime::Compare),
+                _ => None,
+            };
+            if let Some(method) = method {
+                return self.time_scalar_call(method, args, span, depth);
+            }
+        }
+        if matches!(&object.kind, ExprKind::Variable(module) if module == "time")
             && name == "sleep"
             && self.std_time
             && self.local_binding("time").is_none()
@@ -2485,12 +2774,7 @@ impl<'a> FunctionLowerer<'a> {
                 )),
             };
         }
-        if args.is_empty() && matches!(name, "len" | "is_empty" | "clone") {
-            if let Some(destination) = self.array_method_expression(object, name)? {
-                return Ok(destination);
-            }
-        }
-        if args.is_empty() && matches!(name, "len" | "byte_len" | "clone") {
+        if args.is_empty() && matches!(name, "len" | "byte_len" | "is_empty" | "clone") {
             return self.string_or_callable_method_expression(object, name, span, depth);
         }
         self.indirect_call(callee, args, span, depth)
@@ -2678,6 +2962,7 @@ impl<'a> FunctionLowerer<'a> {
         index: &Expr,
         span: Span,
         depth: usize,
+        optional: bool,
     ) -> KuResult<SlotId> {
         if let ExprKind::Field {
             target: request,
@@ -2705,23 +2990,31 @@ impl<'a> FunctionLowerer<'a> {
                 return Ok(dst);
             }
         }
-        self.json_read_expression(target, index, span, depth)
-    }
-
-    fn json_read_expression(
-        &mut self,
-        object: &Expr,
-        key: &Expr,
-        span: Span,
-        depth: usize,
-    ) -> KuResult<SlotId> {
-        let source = self.expression(object, depth + 1)?;
+        if !optional && matches!(target.kind, ExprKind::Index { .. }) {
+            if let Some(slot) = self.nested_index_read(target, index, span, depth)? {
+                return Ok(slot);
+            }
+        }
+        let source = self.expression(target, depth + 1)?;
+        if !optional
+            && matches!(&self.function.slots[source.0].ty,TaskSlotType::Value{ty,..}
+                if task::flat_array(ty) || (task::local_map_array(ty)
+                  && matches!(ty, IrType::Array(item) if matches!(item.as_ref(),IrType::Nullable(_)))))
+        {
+            return self.array_read_slot(target, source, index, span, depth, false);
+        }
+        if !optional && matches!(target.kind, ExprKind::Variable(_)) {
+            if let Some(slot) = self.map_object_index(source, target, index, span, depth)? {
+                return Ok(slot);
+            }
+        }
         self.json_read_materialized(
             source,
-            !matches!(&object.kind, ExprKind::Variable(_)),
-            key,
+            !matches!(&target.kind, ExprKind::Variable(_)),
+            index,
             span,
             depth,
+            optional,
         )
     }
 
@@ -2732,6 +3025,7 @@ impl<'a> FunctionLowerer<'a> {
         key: &Expr,
         span: Span,
         depth: usize,
+        optional: bool,
     ) -> KuResult<SlotId> {
         if !matches!(&self.function.slots[source.0].ty,TaskSlotType::Value{ty,borrowed:false} if task::json_value_type(ty))
         {
@@ -2741,14 +3035,23 @@ impl<'a> FunctionLowerer<'a> {
         if self.function.slots[key_slot.0].ty != value_slot(IrType::Str) {
             return Err(unsupported("Task JSON object key other than str", span));
         }
-        let dst = self.slot(value_slot(IrType::Result(Box::new(IrType::Named(
-            "__ku_value".into(),
-        )))))?;
+        let (ty, operation) = if !optional && self.object_origins.contains_key(&source) {
+            (
+                self.object_projection_type(source, key, span)?,
+                task::TaskJsonOperation::RequiredGet,
+            )
+        } else {
+            (
+                IrType::Result(Box::new(IrType::Named("__ku_value".into()))),
+                task::TaskJsonOperation::Get,
+            )
+        };
+        let dst = self.slot(value_slot(ty))?;
         self.emit(TaskOp::JsonValue {
             dst,
             source,
             key: Some(key_slot),
-            operation: task::TaskJsonOperation::Get,
+            operation,
         })?;
         if !matches!(&key.kind, ExprKind::Variable(_)) {
             self.emit(TaskOp::Drop { slot: key_slot })?;
@@ -2814,6 +3117,65 @@ impl<'a> FunctionLowerer<'a> {
         Ok(dst)
     }
 
+    #[inline(never)]
+    fn object_default(
+        &mut self,
+        input: &Expr,
+        key: &Expr,
+        default: &Expr,
+        span: Span,
+        depth: usize,
+    ) -> KuResult<SlotId> {
+        let source = self.expression(input, depth + 1)?;
+        if !matches!(&self.function.slots[source.0].ty,TaskSlotType::Value{ty,borrowed:false} if task::json_value_type(ty))
+        {
+            return Err(unsupported(
+                "get_or requires an object in a Task",
+                input.span,
+            ));
+        }
+        // A mutable receiver could otherwise be replaced between evaluation
+        // and lookup. There is no general-purpose implicit object copy.
+        if matches!(input.kind, ExprKind::Variable(_))
+            && (!self.pure_array_index(key)? || !self.pure_array_index(default)?)
+        {
+            return Err(unsupported(
+                "evaluate key and default before the Task object lookup",
+                span,
+            ));
+        }
+        let name = self.expression(key, depth + 1)?;
+        if self.function.slots[name.0].ty != value_slot(IrType::Str) {
+            return Err(unsupported("get_or requires a string key", key.span));
+        }
+        let old = self.expression(default, depth + 1)?;
+        let fallback = self.copy_or_move(old)?;
+        if !matches!(&self.function.slots[fallback.0].ty,TaskSlotType::Value{ty,borrowed:false} if task::json_scalar(ty))
+        {
+            return Err(unsupported(
+                "get_or requires a scalar default in a Task",
+                default.span,
+            ));
+        }
+        let dst = self.slot(value_slot(IrType::Named("__ku_value".into())))?;
+        self.emit(TaskOp::JsonValue {
+            dst,
+            source,
+            key: Some(name),
+            operation: task::TaskJsonOperation::GetOr(fallback),
+        })?;
+        if owned_value(&self.function.slots[fallback.0].ty) {
+            self.emit(TaskOp::Drop { slot: fallback })?;
+        }
+        if !matches!(key.kind, ExprKind::Variable(_)) {
+            self.emit(TaskOp::Drop { slot: name })?;
+        }
+        if !matches!(input.kind, ExprKind::Variable(_)) {
+            self.emit(TaskOp::Drop { slot: source })?;
+        }
+        Ok(dst)
+    }
+
     fn json_encode_literal(&mut self, args: &[Expr], span: Span, depth: usize) -> KuResult<SlotId> {
         let [argument] = args else {
             return Err(unsupported("json.encode argument count", span));
@@ -2850,10 +3212,10 @@ impl<'a> FunctionLowerer<'a> {
             return Ok(dst);
         }
         let source = self.expression(argument, depth + 1)?;
-        if !matches!(&self.function.slots[source.0].ty,TaskSlotType::Value{ty,borrowed:false} if task::json_value_type(ty))
+        if !matches!(&self.function.slots[source.0].ty,TaskSlotType::Value{ty,borrowed:false} if task::json_value_type(ty) || task::json_scalar(ty))
         {
             return Err(unsupported(
-                "Task JSON encoding requires a JSON value or scalar object literal",
+                "Task JSON encoding requires a JSON value, scalar or scalar object literal",
                 span,
             ));
         }
@@ -2888,6 +3250,9 @@ impl<'a> FunctionLowerer<'a> {
             return self.field_call_expression(object, name, callee, args, span, depth);
         }
         let ExprKind::Variable(name) = &callee.kind else {
+            if let Some(closure) = self.factory_closure(callee, depth + 1)? {
+                return self.call_temporary_closure(closure, args, span, depth);
+            }
             return self.indirect_call(callee, args, span, depth);
         };
         if let Some(LocalBinding::Closure(closure)) = self.local_binding(name) {
@@ -2903,7 +3268,13 @@ impl<'a> FunctionLowerer<'a> {
             }
             return Err(unsupported("a call through a local value", span));
         }
-        if let Some((declaration, body)) = self.object_constructors.get(name.as_str()).copied() {
+        if let Some((declaration, body)) = self.constructors.get(name.as_str()).copied() {
+            if matches!(body.kind, ExprKind::Function { .. }) {
+                return Err(unsupported(
+                    "a Task factory closure escaping its lexical binding",
+                    span,
+                ));
+            }
             return self.call_object_constructor(declaration, body, args, span, depth);
         }
         if !self.signatures.contains_key(name) {
@@ -2996,11 +3367,19 @@ impl<'a> FunctionLowerer<'a> {
     ) -> KuResult<SlotId> {
         if signature.parameters.len() > 64
             || signature.parameters.len() != args.len()
-            || signature.modes.iter().any(|mode| *mode != ParamMode::Owned)
+            || signature.parameters.len() != signature.modes.len()
+            || !signature
+                .parameters
+                .iter()
+                .zip(&signature.modes)
+                .all(|(ty, mode)| {
+                    task::sync_call_mode(ty, *mode)
+                        || (*ty == IrType::Str && *mode == ParamMode::View)
+                })
             || !signature.parameters.iter().all(task::sync_call_value_type)
             || !task::sync_call_result_type(&signature.result)
         {
-            return Err(unsupported(&format!("synchronous helper `{name}` with this signature; native Task calls require owned scalar parameters and scalar/Result output"), span));
+            return Err(unsupported(&format!("synchronous helper `{name}` with this signature; native Task calls require owned scalars or read-only scalar views and scalar/Result output"), span));
         }
         self.budget.analysis(args.len() + 1, span)?;
         self.budget.text(name.len(), span)?;
@@ -3019,7 +3398,9 @@ impl<'a> FunctionLowerer<'a> {
                     )
             )
         });
-        for (argument, expected) in args.iter().zip(&signature.parameters) {
+        let mut string_views = 0u64;
+        for (i, (argument, expected)) in args.iter().zip(&signature.parameters).enumerate() {
+            let string_view = *expected == IrType::Str && signature.modes[i] == ParamMode::View;
             let expected = value_slot(expected.clone());
             let value = self.direct_argument_expression(argument, &expected, depth + 1)?;
             if !self.nullable_argument_matches(value, &expected) {
@@ -3032,6 +3413,15 @@ impl<'a> FunctionLowerer<'a> {
                 && self.function.slots[value.0].ty == expected
                 && !self.nullable_views.contains_key(&value)
                 && !self.nullable_views.values().any(|owner| *owner == value);
+            if string_view {
+                // The pointer is created only at the call instruction. Reject
+                // an unstable place rather than taking a hidden deep copy or
+                // retaining a pointer through evaluation of another argument.
+                if !direct {
+                    return Err(unsupported("store arguments in local variables before borrowing a string in a synchronous Task helper", argument.span));
+                }
+                string_views |= 1u64 << i;
+            }
             arguments.push(if direct {
                 value
             } else {
@@ -3051,22 +3441,22 @@ impl<'a> FunctionLowerer<'a> {
             parameters: signature.parameters.clone(),
             result: signature.result.clone(),
             arguments,
+            string_views,
         })?;
         self.has_sync_calls = true;
         Ok(dst)
     }
 
     #[inline(never)]
-    fn call_object_constructor(
+    fn constructor_inputs(
         &mut self,
         declaration: &FnDecl,
-        body: &Expr,
         args: &[Expr],
         span: Span,
         depth: usize,
-    ) -> KuResult<SlotId> {
+    ) -> KuResult<LocalScope<'a>> {
         if self.in_finally_body || declaration.params.len() != args.len() {
-            return Err(unsupported("this call to a Task object constructor", span));
+            return Err(unsupported("this call to a Task constructor", span));
         }
         let mut locals = LocalScope::default();
         // Snapshot each argument before evaluating the next one, including
@@ -3083,7 +3473,7 @@ impl<'a> FunctionLowerer<'a> {
             let value = self.direct_argument_expression(argument, &expected, depth + 1)?;
             if !self.nullable_argument_matches(value, &expected) {
                 return Err(unsupported(
-                    "this Task object constructor argument type",
+                    "this Task constructor argument type",
                     argument.span,
                 ));
             }
@@ -3091,11 +3481,24 @@ impl<'a> FunctionLowerer<'a> {
             self.stable_slots[snapshot.0] = true;
             if locals.insert(parameter.name.clone(), snapshot).is_some() {
                 return Err(unsupported(
-                    "duplicate Task object constructor parameter",
+                    "duplicate Task constructor parameter",
                     parameter.span,
                 ));
             }
         }
+        Ok(locals)
+    }
+
+    #[inline(never)]
+    fn call_object_constructor(
+        &mut self,
+        declaration: &FnDecl,
+        body: &Expr,
+        args: &[Expr],
+        span: Span,
+        depth: usize,
+    ) -> KuResult<SlotId> {
+        let locals = self.constructor_inputs(declaration, args, span, depth)?;
         // The admitted body refers only to its own parameters and literals.
         // The existing object operation takes field owners and cleans up on
         // allocation refusal. Any unused owned argument still belongs here.
@@ -3154,10 +3557,17 @@ impl<'a> FunctionLowerer<'a> {
         if args.len() != 1 {
             return Err(unsupported("ok with other than one argument", span));
         }
-        let mut source = self.expression(&args[0], depth + 1)?;
         let expected = match &self.function.result {
             IrType::Result(inner) => Some(value_slot(*inner.clone())),
             _ => None,
+        };
+        let mut source = match &expected {
+            Some(slot @ TaskSlotType::Value { ty, .. })
+                if task::array_layers(ty) >= 2 && matches!(&args[0].kind, ExprKind::Array(_)) =>
+            {
+                self.direct_argument_expression(&args[0], slot, depth + 1)?
+            }
+            _ => self.expression(&args[0], depth + 1)?,
         };
         if let Some(expected) = expected {
             source = self.nullable_coerce(source, &expected)?;
@@ -3168,9 +3578,11 @@ impl<'a> FunctionLowerer<'a> {
         let TaskSlotType::Value { ty, .. } = &self.function.slots[source.0].ty else {
             return Err(unsupported("Task payloads inside Result", span));
         };
-        if !matches!(ty, IrType::Int | IrType::Bool | IrType::Null | IrType::Str)
-            && !task::nullable_leaf(ty)
-            && !task::flat_array(ty)
+        if !matches!(
+            ty,
+            IrType::Float | IrType::Int | IrType::Bool | IrType::Null | IrType::Str
+        ) && !task::nullable_leaf(ty)
+            && !task::frame_array(ty)
             && !task::http_response_type(ty)
             && !task::record_type(ty)
             && task::enum_name(ty).is_none()
@@ -3844,8 +4256,12 @@ impl<'a> FunctionLowerer<'a> {
             },
         ) = (&value.kind, expected)
         {
-            if elements.is_empty()
-                && matches!(element.as_ref(), IrType::Int | IrType::Bool | IrType::Str)
+            if (elements.is_empty()
+                && matches!(
+                    element.as_ref(),
+                    IrType::Int | IrType::Bool | IrType::Str | IrType::Float
+                ))
+                || task::frame_array(element)
             {
                 self.budget.expression(depth, value.span)?;
                 return self.array_expression(
@@ -3874,6 +4290,12 @@ impl<'a> FunctionLowerer<'a> {
                 return Err(unsupported("reassignment of a Task lexical closure", span));
             }
             if let Some(destination) = self.local(name) {
+                if self.iterated_results.contains(&destination) {
+                    return Err(unsupported(
+                        "replacing a Result array during Task iteration",
+                        span,
+                    ));
+                }
                 let expected = self.function.slots[destination.0].ty.clone();
                 let copy = copy_value(&expected);
                 let owned = matches!(
@@ -3971,15 +4393,25 @@ impl<'a> FunctionLowerer<'a> {
         if matches!(value.kind, ExprKind::Function { .. }) {
             return self.bind_lexical_closure(name, annotation, value);
         }
-        if let ExprKind::Variable(source) = &value.kind {
-            if let Some(LocalBinding::Closure(closure)) = self.local_binding(source) {
-                return self.bind_lexical_closure_alias(
-                    name,
-                    annotation,
-                    closure.clone(),
-                    value.span,
-                    depth,
-                );
+        if let Some(closure) = self.factory_closure(value, depth)? {
+            return self.bind_lexical_closure_alias(name, annotation, closure, value.span, depth);
+        }
+        // A clone of a lexical function shares its captured cells. Static
+        // aliases cannot outlive their scope, so no runtime refcount is needed.
+        let alias = match &value.kind {
+            ExprKind::Call { callee, args } if args.is_empty() => match &callee.kind {
+                ExprKind::Field { target, name } if name == "clone" => target.as_ref(),
+                _ => value,
+            },
+            _ => value,
+        };
+        if let ExprKind::Variable(source) = &alias.kind {
+            if let Some(LocalBinding::Closure(closure)) = self.local_binding(source).cloned() {
+                if matches!(value.kind, ExprKind::Call { .. }) {
+                    self.budget.expression(depth + 1, alias.span)?;
+                }
+                return self
+                    .bind_lexical_closure_alias(name, annotation, closure, value.span, depth);
             }
         }
         self.budget.text(name.len(), span)?;
@@ -3989,17 +4421,23 @@ impl<'a> FunctionLowerer<'a> {
             // The annotated empty-array entry still consumes the ordinary
             // expression depth/work budget before using its expected type.
             self.budget.expression(depth, value.span)?;
-            self.array_expression(elements, primitive(inner), span, depth)?
+            let expected = result_payload(inner).or_else(|| {
+                value_type(inner, span, self.layouts)
+                    .ok()
+                    .filter(task::local_map_element)
+            });
+            self.array_expression(elements, expected, span, depth)?
         } else {
             self.expression(value, depth)?
         };
         let source = if let Some(annotation) = annotation {
-            self.nullable_coerce(source, &local_type(annotation, span, self.layouts)?)?
+            self.nullable_coerce(source, &binding_type(annotation, span, self.layouts)?)?
         } else {
             source
         };
         if let Some(annotation) = annotation {
-            if !self.nullable_argument_matches(source, &local_type(annotation, span, self.layouts)?)
+            if !self
+                .nullable_argument_matches(source, &binding_type(annotation, span, self.layouts)?)
             {
                 return Err(unsupported("a mismatched local annotation", span));
             }
@@ -4133,6 +4571,14 @@ impl<'a> FunctionLowerer<'a> {
                     span,
                 } => {
                     self.record_pattern(bindings, rest.as_ref(), value, *span, depth)?;
+                }
+                Stmt::CompoundAssign {
+                    target: crate::ast::AssignTarget::Variable(name),
+                    op,
+                    value,
+                    span,
+                } => {
+                    self.compound_binding(name, *op, value, *span, depth)?;
                 }
                 Stmt::Assign { name, value, span } => {
                     self.bind(name, None, value, *span, false, depth)?
@@ -4580,13 +5026,21 @@ impl<'a> FunctionLowerer<'a> {
         // Evaluate once in the outer lexical environment. Keep a distinct
         // snapshot even when the expression is an existing mutable local.
         let source = self.expression(iterable, depth + 1)?;
-        if matches!(&self.function.slots[source.0].ty,TaskSlotType::Value {ty,..} if task::flat_array(ty))
+        if matches!(&self.function.slots[source.0].ty,TaskSlotType::Value {ty,..}
+            if task::flat_array(ty)
+                || (task::local_map_array(ty) && matches!(ty,IrType::Array(item) if matches!(item.as_ref(),IrType::Result(_))))
+                || task::local_map_array(ty) && matches!(&iterable.kind, ExprKind::Call {callee,..}
+                    if matches!(&callee.kind, ExprKind::Field { name,.. } if name == "map"))
+                || task::array_layers(ty) >= 2 && (matches!(&iterable.kind,
+                    ExprKind::Array(_) | ExprKind::TryUnwrap { .. })
+                    || matches!(&iterable.kind, ExprKind::Call {callee,..}
+                        if matches!(&callee.kind, ExprKind::Field { name,.. } if name == "clone"))))
         {
             return self.lower_array_for(name, iterable, source, body, span, depth);
         }
         if self.function.slots[source.0].ty != value_slot(IrType::Int) {
             return Err(unsupported(
-                "for iterables other than int or flat array",
+                "for iterables other than int, flat array or owned temporary rows",
                 span,
             ));
         }
@@ -4666,7 +5120,7 @@ impl<'a> FunctionLowerer<'a> {
             ..
         } = &self.function.slots[source.0].ty
         else {
-            unreachable!("validated flat array");
+            unreachable!("validated array");
         };
         let element = element.as_ref().clone();
         self.budget.analysis(1, span)?;
@@ -4678,13 +5132,32 @@ impl<'a> FunctionLowerer<'a> {
             scope,
             tasks: Vec::new(),
         })?;
-        let snapshot = self.slot(self.function.slots[source.0].ty.clone())?;
-        self.emit(TaskOp::ArrayClone {
-            dst: snapshot,
-            src: source,
-        })?;
-        if !matches!(iterable.kind, ExprKind::Variable(_)) {
-            self.emit(TaskOp::Drop { slot: source })?;
+        let named_result =
+            matches!(&element, IrType::Result(_)) && matches!(iterable.kind, ExprKind::Variable(_));
+        let snapshot = if named_result {
+            source
+        } else {
+            self.slot(self.function.slots[source.0].ty.clone())?
+        };
+        if named_result {
+            // Read one active payload at a time, preserving both the source
+            // and any subsequent iteration. Never snapshot the entire vector.
+            self.iterated_results.push(source);
+        } else if task::frame_array(&element) || task::local_map_element(&element) {
+            // Array literals, successful Result extraction and explicit clone
+            // all produce a fresh owner. Never consume a named row set here.
+            self.emit(TaskOp::Move {
+                dst: snapshot,
+                src: source,
+            })?;
+        } else {
+            self.emit(TaskOp::ArrayClone {
+                dst: snapshot,
+                src: source,
+            })?;
+            if !matches!(iterable.kind, ExprKind::Variable(_)) {
+                self.emit(TaskOp::Drop { slot: source })?;
+            }
         }
         let limit = self.slot(value_slot(IrType::Int))?;
         self.emit(TaskOp::ArrayLen {
@@ -4713,10 +5186,18 @@ impl<'a> FunctionLowerer<'a> {
         })?;
         self.current = Some(body_entry);
         let item = self.slot(value_slot(element))?;
-        self.emit(TaskOp::ArrayTake {
-            dst: item,
-            array: snapshot,
-            index: counter,
+        self.emit(if named_result {
+            TaskOp::ArrayRead {
+                dst: item,
+                array: snapshot,
+                index: counter,
+            }
+        } else {
+            TaskOp::ArrayTake {
+                dst: item,
+                array: snapshot,
+                index: counter,
+            }
         })?;
         self.loops.push(LoopContext {
             break_target: after,
@@ -4726,6 +5207,9 @@ impl<'a> FunctionLowerer<'a> {
             finally_depth: self.finalies.len(),
         });
         let end = self.lower_bound_arm(body, body_entry, depth + 1, Some((name, item)))?;
+        if named_result {
+            self.iterated_results.pop();
+        }
         let context = self.loops.pop().expect("loop context exists");
         if let Some(end) = end {
             self.function.states[end.0].terminator = TaskTerminator::Jump { target: latch };
@@ -4989,5 +5473,83 @@ impl<'a> FunctionLowerer<'a> {
             self.budget.analysis(units, span)
         })?;
         Ok(self.function)
+    }
+}
+
+impl FunctionLowerer<'_> {
+    #[inline(never)]
+    fn time_scalar_call(
+        &mut self,
+        method: task::TaskTime,
+        args: &[Expr],
+        span: Span,
+        depth: usize,
+    ) -> KuResult<SlotId> {
+        let (count, input, output) = method.signature();
+        if args.len() != count {
+            return Err(unsupported(
+                "incorrect argument count for a scalar time operation",
+                span,
+            ));
+        }
+        let mut values = [None; 2];
+        for (arg, slot) in args.iter().zip(&mut values) {
+            let value = self.expression(arg, depth + 1)?;
+            if self.function.slots[value.0].ty != value_slot(input.clone()) {
+                let message = if task::local_time_type(&input) {
+                    "expected a native Time value"
+                } else {
+                    "expected an integer time argument"
+                };
+                return Err(unsupported(message, arg.span));
+            }
+            // Evaluate left-to-right and keep the first argument across any
+            // await in the second. Never store a pointer into a suspended frame.
+            *slot = Some(self.copy_or_move(value)?);
+        }
+        let dst = self.slot(value_slot(output))?;
+        self.emit(TaskOp::Collection {
+            dst,
+            source: values[0],
+            other: values[1],
+            operation: TaskCollectionOperation::Time(method),
+        })?;
+        Ok(dst)
+    }
+
+    #[inline(never)]
+    fn math_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+        depth: usize,
+    ) -> KuResult<SlotId> {
+        let index = crate::stdlib::math::OPERATIONS
+            .iter()
+            .position(|&(op, n)| op == name && args.len() == n)
+            .and_then(|i| u8::try_from(i).ok())
+            .ok_or_else(|| unsupported("unknown math method or incorrect arity", span))?;
+        let source = args
+            .first()
+            .map(|e| self.expression(e, depth + 1))
+            .transpose()?;
+        let other = args
+            .get(1)
+            .map(|e| self.expression(e, depth + 1))
+            .transpose()?;
+        let output = if matches!(name, "is_nan" | "is_finite") {
+            IrType::Bool
+        } else {
+            IrType::Float
+        };
+        let dst = self.slot(value_slot(output))?;
+        self.emit(TaskOp::Collection {
+            dst,
+            source,
+            other,
+            operation: TaskCollectionOperation::Math(index),
+        })?;
+        Ok(dst)
     }
 }

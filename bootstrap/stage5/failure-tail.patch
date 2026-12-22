@@ -1,0 +1,109 @@
+--- a/bootstrap/semantics/linked_null_c.ku
++++ b/bootstrap/semantics/linked_null_c.ku
+@@ -20,7 +20,7 @@
+ import { LowerLinkedNullRead } from "./linked_null_read_c.ku"
+ import { ResolveLinkedCursor, FinishLinkedAppendThunk, IsLinkedAppendThunk, LowerLinkedArrayAppend, LowerLinkedLocal, LowerLinkedOwnerRebind, LowerLinkedTypedArrayLocal, ReadLinkedAppendThunk } from "./linked_owner_assignment_c.ku"
+ import { ReadLinkedCatchParts } from "./scalar_result_null.ku"
+-import { CountedScope, CheckLinkedFinallyContext, EnterLinkedCatchBeforeFinally, FinishLinkedFinally, LeaveLinkedProtectedScope, LowerLinkedFailure, OpenLinkedNamedCatch, ReadLinkedWhileCondition, IsLinkedDirectBreak, LowerLinkedDirectBreak, LowerLinkedRetainedPair } from "./linked_statement_c.ku"
++import { LinkedFailureTail, RejectEarlyExit, CountedScope, CheckLinkedFinallyContext, EnterLinkedCatchBeforeFinally, FinishLinkedFinally, LeaveLinkedProtectedScope, LowerLinkedFailure, OpenLinkedNamedCatch, ReadLinkedWhileCondition, IsLinkedDirectBreak, LowerLinkedDirectBreak, LowerLinkedRetainedPair } from "./linked_statement_c.ku"
+ import { ContainsIndex } from "./struct_projection_c.ku"
+
+
+@@ -118,7 +118,7 @@
+     returning = tail.kind == "Return"
+     terminal = returning || tail.kind == "Fail"
+     if (terminal && !last) {
+-        RejectLayout("unsupported_linked_terminal", "expected the terminal at the end of its block", DeclarationSpan(node))?
++        RejectEarlyExit(node)?
+     }
+     outer = state.slots.clone()
+     opened = BeginLinkedFinally(project, state, node, result, "finally" + str(id), returning)?
+@@ -145,7 +145,7 @@
+         RejectLayout("linked_finally_branch_mode", "try and catch must both fall through or both return or fail", DeclarationSpan(node))?
+     }
+     if (terminal && !last) {
+-        RejectLayout("unsupported_linked_terminal", "expected the terminal at the end of its block", DeclarationSpan(node))?
++        RejectEarlyExit(node)?
+     }
+     returning = body.kind == "Return" || handler.kind == "Return"
+     outer = state.slots.clone()
+@@ -208,7 +208,7 @@
+     }
+     if (handled.terminal) {
+         if (!last) {
+-            RejectLayout("unsupported_linked_terminal", "expected the terminal at the end of its block", DeclarationSpan(node))?
++            RejectEarlyExit(node)?
+         }
+         return ok(handled)
+     }
+@@ -250,7 +250,7 @@
+             jump = break_scope.conditional && (statement.kind == "Break" || statement.kind == "Continue")
+             if (statement.kind == "Return" || statement.kind == "Fail" || jump) {
+                 if (index != limit - 1) {
+-                    RejectLayout("unsupported_linked_terminal", "expected the terminal at the end of its block", DeclarationSpan(statement))?
++                    LinkedFailureTail(project, next, region, index, statement, result)?
+                 }
+                 if (jump) {
+                     next = EndCursorJump(next, statement, break_scope, index > start)?
+@@ -337,7 +337,7 @@
+                 branch = addGuardedRegion(project, next, statement, break_scope, result, depth)?
+                 if (branch.terminal) {
+                     if (index != limit - 1) {
+-                        RejectLayout("unsupported_linked_terminal", "expected the terminal at the end of its block", DeclarationSpan(statement))?
++                        RejectEarlyExit(statement)?
+                     }
+                     return ok(branch)
+                 }
+--- a/bootstrap/semantics/linked_statement_c.ku
++++ b/bootstrap/semantics/linked_statement_c.ku
+@@ -3,7 +3,7 @@
+ import { FindLinkedLocalRead } from "./call_contracts.ku"
+ import { ResolveProjectionDirectFunction } from "./struct_projection_c.ku"
+ import { Node } from "../stage2/ast.ku"
+-import { DeclarationSpan } from "./names.ku"
++import { DeclarationSpan, IsInertSuccess } from "./names.ku"
+ import { LinkedErrorInitializer, LinkedErrorInitializerField, RejectLayout, ReadLinkedErrorInitializer } from "./struct_layouts.ku"
+ import { LinkedBooleanWhileCondition, LinkedBuiltinNameAvailable, LinkedChildKindIs } from "./link_plan_json_c.ku"
+ import { LinkedLiveIntBinding, LinkedCountedBoundWrite, BindLinkedCatch, DropLinkedNullScope, MoveLinkedNullSlot, UnwindLinkedNullScope } from "./linked_member_ownership.ku"
+@@ -399,3 +399,17 @@
+ fn CountedScope(boundary: int, before: [LinkedNullSlot], &positive: str): LinkedCountedBreak {
+     return LinkedCountedBreak { boundary: boundary, last_item: 0, before: before, conditional: false, advances: false, positive: positive.clone() }
+ }
++
++fn RejectEarlyExit(&statement: Node): null! {
++    return RejectLayout("unsupported_linked_terminal", "expected the terminal at the end of its block", DeclarationSpan(statement))
++}
++
++// Only an inert success epilogue of a null! function can be elided.
++// Keep both binding and payload validation without copying compiler state.
++fn LinkedFailureTail(&project: LinkedNullProject, &state: LinkedNullState, &region: Node, index: int,
++                     &statement: Node, &result: TypeNameBinding): null! {
++    if (statement.kind == "Fail" && !state.plain_value_result && !LinkedNullHasResultValue(result)
++        && index + 2 == region.edge_count && IsInertSuccess(project.supplied[0].named, region, index + 1)
++        && LinkedBuiltinNameAvailable(project.supplied[0].named.names.declarations, project.binding.modules[0].imports, state.slots, "ok")) return ok(null)
++    return RejectEarlyExit(statement)
++}
+--- a/bootstrap/semantics/names.ku
++++ b/bootstrap/semantics/names.ku
+@@ -432,3 +432,21 @@
+     }
+     return joined
+ }
++
++// Structural check only. The caller must check the return type and
++// resolve the builtin before skipping this unreachable statement.
++fn IsInertSuccess(&named: NamedModule, &region: Node, index: int): bool {
++    if (index < 0 || index >= region.edge_count) return false
++    at = named.parsed.arena.edges[region.first_edge + index]
++    tail = named.parsed.arena.nodes[at - 1].clone()
++    if (tail.kind != "Return" || tail.edge_count != 1) return false
++    expression = named.parsed.arena.edges[tail.first_edge]
++    call = named.parsed.arena.nodes[expression - 1].clone()
++    if (call.kind != "Call" || call.edge_count != 2) return false
++    symbol = named.parsed.arena.edges[call.first_edge]
++    target = named.parsed.arena.nodes[symbol - 1].clone()
++    if (target.kind != "Variable" || target.edge_count != 0 || target.text != "ok") return false
++    argument = named.parsed.arena.edges[call.first_edge + 1]
++    literal = named.parsed.arena.nodes[argument - 1].clone()
++    return literal.kind == "Null" && literal.edge_count == 0
++}

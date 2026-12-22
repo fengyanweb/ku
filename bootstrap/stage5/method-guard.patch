@@ -1,0 +1,104 @@
+--- a/bootstrap/semantics/linked_char_iter_c.ku
++++ b/bootstrap/semantics/linked_char_iter_c.ku
+@@ -17,20 +17,8 @@
+ import { FinishLinkedFunctionC } from "./guarded_struct_c.ku"
+ import { ManagedSourceCharactersErrors } from "./guarded_string_parts.ku"
+-import { HoldLinkedCopyOperand, LinkedChildKindIs, RestoreLinkedThunkFrame } from "./link_plan_json_c.ku"
++import { LinkedReadMethod } from "./scalar_program_c.ku"
++import { LinkedLocalThunk, LinkedLocalBody, HoldLinkedCopyOperand, LinkedChildKindIs, RestoreLinkedThunkFrame } from "./link_plan_json_c.ku"
+ import { EmitLinkedOptionalIntTest, HasLinkedContextualArgument, StartLinkedThunkFrame } from "./scalar_result_null.ku"
+ import { LinkedForLoop, OpenLinkedOwnedForLoop, ReadLinkedLocalCaptures, StoreLinkedCopyAssignment } from "./linked_owner_assignment_c.ku"
+-
+-struct LinkedLocalThunk {
+-    result: TypeNameBinding
+-    owners: [int]
+-    environment: str
+-    fields: str
+-    initializers: str
+-}
+-
+-struct LinkedLocalBody {
+-    state: LinkedNullState
+-    thunk: LinkedLocalThunk
+-}
+
+ fn ReadLinkedLocalThunk(&project: LinkedNullProject, &parent: LinkedNullState,
+@@ -69,5 +57,5 @@
+         }
+         ty = outer.value.ty.clone()
+-        if (array_view) { ty.declaration_kind = "StructArray" }
++        if (array_view) ty.declaration_kind = "StructArray"
+         field = "c" + str(index)
+         text = "capture->" + field.clone()
+@@ -79,5 +67,5 @@
+             text = "(*" + text + ")"
+         }
+-        if (owned_array) { owners = owners.push(index) }
++        if (owned_array) owners = owners.push(index)
+         fields += " " + typedef + " " + field.clone() + ";"
+         initializers += " ." + field + " = " + initializer + ","
+@@ -177,11 +165,17 @@
+         left_id = LinkedNullChild(project, 1, node, 0)
+         fallible = LinkedChildKindIs(project, node, 1, "TryUnwrap")
+-        called = LinkedChildKindIs(project, node, 0, "Call")
+-        first = fallible && (LinkedChildKindIs(project, node, 0, "Variable") || called)
+-        checked = LinkedChildKindIs(project, node, 0, "TryUnwrap")
++        lhs = LinkedNullNode(project, 1, left_id)
++        called = lhs.kind == "Call"
++        first = fallible && (lhs.kind == "Variable" || called)
++        typed = first || lhs.kind == "TryUnwrap"
+         // Equality with a string literal gives a known string context.
+         // A call can produce a new owner, so compare before dropping it.
++        // Read methods already keep their receiver and result alive until
++        // scope exit. A qualified function is not necessarily a method.
+         returned = called && LinkedChildKindIs(project, node, 1, "String")
+-        typed = first || checked
++        if (returned) {
++            target = LinkedNullNode(project, 1, LinkedNullChild(project, 1, lhs, 0))
++            returned = !LinkedReadMethod(project, state, lhs, target)
++        }
+         if (typed || returned || ProjectionCloneSource(project.supplied[0].named.parsed.arena.nodes,
+             project.supplied[0].named.parsed.arena.edges, left_id) != 0) {
+@@ -214,5 +208,5 @@
+             // retaining evaluation order and the existing tag-before-union checks.
+             other = right.value
+-            tagged = checked && left.ty.declaration_kind == "LocalJson"
++            tagged = lhs.kind == "TryUnwrap" && left.ty.declaration_kind == "LocalJson"
+             if (first && other.ty.declaration_kind == "LocalJson") {
+                 scalar = left
+@@ -230,7 +224,5 @@
+             } else {
+                 if (!LinkedStringResult(left.ty) || !LinkedStringResult(other.ty)) {
+-                    if (!typed) {
+-                        RejectLayout("linked_cloned_comparison", "expected a cloned str and a readonly str", DeclarationSpan(node))?
+-                    }
++                    if (!typed) RejectLayout("linked_cloned_comparison", "expected a cloned str and a readonly str", DeclarationSpan(node))?
+                     RejectLayout("linked_checked_comparison", "expected a checked int, bool or str and a matching readonly value", DeclarationSpan(node))?
+                 }
+@@ -364,6 +356,5 @@
+ fn LinkedCountedInitial(&project: LinkedNullProject, &state: LinkedNullState, &region: Node,
+                         &loop: Node, start: int, index: int): Node! {
+-    previous = LinkedNullChild(project, 1, region, index - 1)
+-    initial = LinkedNullNode(project, 1, previous)
++    initial = LinkedNullNode(project, 1, LinkedNullChild(project, 1, region, index - 1))
+     guard = LinkedIncreasingGuard(project, loop)
+     if (guard.kind != "Binary" || (guard.text != "<" && guard.text != "<=") || guard.edge_count != 2) { return ok(initial) }
+--- a/bootstrap/semantics/link_plan_json_c.ku
++++ b/bootstrap/semantics/link_plan_json_c.ku
+@@ -252,3 +252,16 @@
+     next.code += "    if (" + test.value.text + ") {\n"
+     return ok(next)
++}
++
++struct LinkedLocalThunk {
++    result: TypeNameBinding
++    owners: [int]
++    environment: str
++    fields: str
++    initializers: str
++}
++
++struct LinkedLocalBody {
++    state: LinkedNullState
++    thunk: LinkedLocalThunk
+ }

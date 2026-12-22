@@ -1,0 +1,28 @@
+// Generated only for a Task that owns a PG result. The adapter zeroes the
+// inline frame, counts sizeof(frame) once, and charges its dynamic owners
+// during every reconciliation. Captures and blocking jobs belong to the host.
+import { PgFact } from "./pg_service.ku"
+
+fn PgRowSupport():str {
+    return "typedef struct { KuTaskDriverTicketV1 ticket; KuTaskControlV1 *control; KuTaskBlockingTokenV1 *token; void *context; } KuStagePgIdentity;\nstatic inline bool ku_stage_pg_belongs(const KuStagePgIdentity *id,KuTaskAdapterHostV1 *h) {\n    return ku_task_host_net_valid(h) && id->control==h->control && id->token==h->blocking && id->context==h->allocation_context\n        && id->ticket.driver && id->ticket.driver==h->ticket->driver && id->ticket.slot==h->ticket->slot\n        && id->ticket.generation==h->ticket->generation;\n}\nstatic inline bool ku_stage_pg_attach(KuStagePgIdentity *id,KuTaskAdapterHostV1 *h) {\n    if (!ku_task_host_net_valid(h) || !h->ticket->driver || h->blocking->pool || h->blocking->charged_bytes\n        || ku_task_control_atomic_load(&h->control->phase)!=KU_TASK_CONTROL_LIVE) return false;\n    if (!id->control) *id=(KuStagePgIdentity){*h->ticket,h->control,h->blocking,h->allocation_context};\n    return ku_stage_pg_belongs(id,h);\n}\nstatic inline bool ku_stage_pg_out(KuError *e,int32_t *edge) {\n    return e && edge && ku_stage_pg_blank(e->domain) && ku_stage_pg_blank(e->code) && ku_stage_pg_blank(e->message);\n}\nstatic inline uint32_t ku_stage_pg_recount(KuTaskAdapterHostV1 *h) {\n    return h->reconcile_charge(h->allocation_context)==KU_TASK_DRIVER_OK ? KU_TASK_CONTROL_OK : KU_TASK_CONTROL_INVALID_STATE;\n}\n"
+}
+
+// Same spelling in different scopes does not imply the same owner.
+// A successful query.replace reuses the original binding, never another slot.
+fn PgRowFrame(&facts:[PgFact],procedure:int):str! {
+    p=str(procedure)
+    ty="KuStagePgRows_"+p.clone()
+    fields="typedef struct {\n    KuStagePgIdentity owner;\n    KuStagePgWait wait;\n"
+    count="static inline uint32_t ku_stage_pg_size_"+p.clone()+"(const "+ty.clone()+" *f,size_t *total) {\n    if (!f || !total) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n    size_t n=*total,part=0;\n    uint32_t rc=ku_stage_pg_charge(&f->wait,&n);\n    if (rc!=KU_TASK_DRIVER_OK) return rc;\n"
+    clear="static inline uint32_t ku_stage_pg_release_"+p+"("+ty.clone()+" *f,KuTaskAdapterHostV1 *h) {\n    if (!f) return KU_TASK_CONTROL_INVALID_ARGUMENT;\n    if (!f->owner.control) return KU_TASK_CONTROL_OK;\n    if (!ku_stage_pg_belongs(&f->owner,h)) return KU_TASK_CONTROL_INVALID_STATE;\n    if (h->blocking->pool || h->blocking->charged_bytes) return KU_TASK_CONTROL_PENDING;\n    uint32_t rc=ku_stage_pg_clear(&f->wait,h);\n    if (rc!=KU_TASK_CONTROL_OK) return rc;\n"
+    exits=""
+    for i in facts.len() {
+        if (!facts[i].suspended || facts[i].procedure!=procedure || facts[i].action!="query") continue
+        b=str(facts[i].binding)
+        fields+="    KuPgResult *r"+b.clone()+";\n"
+        count+="    if (!ku_pg_result_owned_bytes(f->r"+b.clone()+",&part)) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n    if (part>SIZE_MAX-n) return KU_TASK_DRIVER_LIMIT;\n    n+=part;\n"
+        clear+="    ku_drop_pg_result(&f->r"+b.clone()+");\n"
+        exits+="static inline uint32_t ku_stage_pg_leave_"+b.clone()+"("+ty.clone()+" *f,KuTaskAdapterHostV1 *h) {\n    if (!f || !ku_stage_pg_belongs(&f->owner,h) || f->wait.phase!=KU_STAGE_PG_IDLE\n        || h->blocking->pool || h->blocking->charged_bytes) return KU_TASK_CONTROL_INVALID_STATE;\n    ku_drop_pg_result(&f->r"+b+");\n    return ku_stage_pg_recount(h);\n}\n"
+    }
+    return ok(fields+"} "+ty+";\n"+count+"    *total=n; return KU_TASK_DRIVER_OK;\n}\n"+clear+"    f->owner=(KuStagePgIdentity){0};\n    return ku_stage_pg_recount(h);\n}\n"+exits)
+}

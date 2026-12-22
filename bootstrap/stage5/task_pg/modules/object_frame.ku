@@ -1,0 +1,106 @@
+// The surrounding scheduler owns dispatch fuel, cancellation and the host.
+// Start with zeroed storage charged as part of that adapter. Never drive the
+// same frame recursively. Each _step spends exactly one generated state.
+import { Op } from "./numeric.ku"
+import { UnderPgRegion } from "./pg_tree.ku"
+import { PgBytes } from "./pg_operands.ku"
+import { ObjectLayout, ObjectShape, ObjectSlot } from "./object_shape.ku"
+import { ObjectSequence, ObjectUnwind } from "./object_region.ku"
+
+fn storage(&s:ObjectShape):str {
+    fields=""
+    limit=s.task
+    for i in limit {
+        if (s.origins[i]!=i) continue
+        t="int64_t"
+        if (s.types[i]=="str") t="KuString"
+        if (s.types[i]=="KuValue") t="KuValue"
+        if (s.types[i]=="bool") t="bool"
+        fields+="    "+t+" s"+str(i)+";\n"
+    }
+    return fields
+}
+
+fn bill(value:str):str {
+    return "    if (!r) r=ku_task_adapter_string_charge("+value+",&n);\n"
+}
+
+fn charge(&ops:[Op],&s:ObjectShape):str {
+    code="    if (!f || !bytes) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n"
+        +"    size_t n=*bytes;\n"
+        +"    uint32_t r=ku_task_json_owned_charge(f->scratch,&n,0u);\n"
+    limit=s.task
+    for i in limit {
+        if (s.origins[i]!=i) continue
+        if (s.types[i]=="str") code+=bill(ObjectSlot(i))
+        if (s.types[i]=="KuValue") code+="    if (!r) r=ku_task_json_owned_charge("+ObjectSlot(i)+",&n,0u);\n"
+    }
+    for field in ops[s.record].args.clone() {
+        if (ops[ops[field].args[0]].text=="str") code+=bill("f->out.value."+ops[field].text.clone())
+    }
+    code+=bill("f->out.error.domain")+bill("f->out.error.code")+bill("f->out.error.message")
+    return code+"    if (!r) *bytes=n;\n    return r;\n"
+}
+
+fn helpers(&ops:[Op],&s:ObjectShape,&frame:str,&name:str,&tag:str):str {
+    code="typedef struct {\n    KuTaskDriverTicketV1 ticket;\n    KuTaskControlV1 *control;\n"
+        +"    uint32_t phase,pc;\n    int64_t offset,matched;\n    KuValue scratch;\n"
+        +storage(s)+"    KuResult_"+tag.clone()+" out;\n} "+frame.clone()+";\n"
+    code+="static inline uint32_t "+name.clone()+"charge(const "+frame.clone()+" *f,size_t *bytes) {\n"
+        +charge(ops,s)+"}\n"
+    code+="static inline void "+name.clone()+"drop("+frame.clone()+" *f) {\n    if (!f) return;\n"
+        +"    ku_result_drop_"+tag.clone()+"(&f->out);\n"+ObjectUnwind(s,-1)
+        +"    *f=("+frame.clone()+"){0};\n}\n"
+    code+="static inline bool "+name.clone()+"host(KuTaskAdapterHostV1 *h) {\n"
+        +"    return h && h->control && h->ticket && h->ticket->driver && h->allocation_context\n"
+        +"        && h->allocation_host_bytes==sizeof(*h) && h->allocation_host_abi==KU_TASK_ALLOCATION_HOST_ABI_VERSION\n"
+        +"        && h->reconcile_charge;\n}\n"
+    code+="static inline bool "+name.clone()+"owner(const "+frame.clone()+" *f,KuTaskAdapterHostV1 *h) {\n"
+        +"    return f && "+name.clone()+"host(h) && f->control==h->control && f->ticket.driver==h->ticket->driver\n"
+        +"        && f->ticket.generation==h->ticket->generation && f->ticket.slot==h->ticket->slot;\n}\n"
+    code+="static inline bool "+name.clone()+"overlap(const "+frame.clone()+" *f,const void *p,size_t size) {\n"
+        +"    uintptr_t a=(uintptr_t)f,b=(uintptr_t)p;\n"
+        +"    return a<=b ? b-a<sizeof(*f) : a-b<size;\n}\n"
+    code+="static inline uint32_t "+name.clone()+"start("+frame.clone()+" *f,KuTaskAdapterHostV1 *h,KuString *input) {\n"
+        +"    if (!f || f->phase || !"+name.clone()+"host(h) || !input || "+name.clone()+"overlap(f,input,sizeof(*input)))\n"
+        +"        return KU_TASK_DRIVER_INVALID_ARGUMENT;\n"
+        +"    if (ku_task_control_atomic_load(&h->control->phase)!=KU_TASK_CONTROL_LIVE) return KU_TASK_DRIVER_PENDING;\n"
+        +"    size_t live=0;\n"
+        +"    if (input->len>(size_t)INT64_MAX || ku_task_adapter_string_charge(*input,&live)) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n"
+        +"    uint32_t r=h->reconcile_charge(h->allocation_context);\n    if (r) return r;\n"
+        +"    f->ticket=*h->ticket; f->control=h->control; f->phase=1u;\n"
+        +"    "+ObjectSlot(s.input)+"=ku_string_move(input); f->pc="+str(ops[s.task].body[0]+1)+"u;\n"
+        +"    return KU_TASK_DRIVER_OK;\n}\n"
+    code+="static inline uint32_t "+name.clone()+"take("+frame.clone()+" *f,KuTaskAdapterHostV1 *h,KuResult_"
+        +tag.clone()+" *out) {\n"
+        +"    if (!"+name.clone()+"owner(f,h) || f->phase!=2u || !out || "+name.clone()+"overlap(f,out,sizeof(*out)))\n"
+        +"        return KU_TASK_DRIVER_INVALID_ARGUMENT;\n"
+        +"    if (out->ok || out->error.domain.ptr || out->error.code.ptr || out->error.message.ptr) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n"
+        +"    if (ku_task_control_atomic_load(&h->control->phase)!=KU_TASK_CONTROL_LIVE) return KU_TASK_DRIVER_PENDING;\n"
+        +"    *out=ku_result_move_"+tag.clone()+"(&f->out); f->phase=3u;\n    return KU_TASK_DRIVER_OK;\n}\n"
+    return code
+}
+
+fn ObjectTaskCode(&ops:[Op],task:int):str! {
+    s=ObjectLayout(ops,task)?
+    code=ObjectSequence(ops,s,ops[task].body,-1,-1,0)?
+    literals=""
+    for i in task {
+        if (ops[i].kind=="String" && UnderPgRegion(s.up,task+1,i)) {
+            literals+=PgBytes(i,ops[i].text)?
+            if (literals.byte_len()>524288) fail "object literal limit"
+        }
+    }
+    tag="struct___ku_task_record_"+ops[s.record].text.clone()
+    name="ku_stage_object_"+str(task)+"_"
+    frame="KuStageObject"+str(task)
+    prefix=helpers(ops,s,frame,name,tag)
+    return ok(prefix+"static inline uint32_t "+name.clone()+"step("+frame+" *f,KuTaskAdapterHostV1 *h) {\n"
+        +"    if (!"+name+"owner(f,h) || f->phase!=1u) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n"
+        +"    if (ku_task_control_atomic_load(&h->control->phase)!=KU_TASK_CONTROL_LIVE) return KU_TASK_DRIVER_PENDING;\n"
+        +literals+"    switch (f->pc) {\n"+code
+        +"    default: return KU_TASK_DRIVER_INVALID_ARGUMENT;\n    }\n"
+        +"    if (!f->pc) {\n"+ObjectUnwind(s,-1)+"        f->phase=2u;\n    }\n"
+        +"    uint32_t r=h->reconcile_charge(h->allocation_context);\n"
+        +"    if (r) f->phase=4u;\n    return r;\n}\n")
+}

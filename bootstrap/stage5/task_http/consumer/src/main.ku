@@ -1,0 +1,11 @@
+// Standalone entry. The working directory contains declared.ir and runtime/.
+// Validation and emission finish before any bytes reach standard output.
+import { ProductTree } from "./products_read.ku"
+import { PortProgram } from "./port_program.ku"
+
+fn main():null! {
+    ops=ProductTree("declared.ir",true,true)?
+    code=PortProgram(ops)?
+    print(code)
+    return ok(null)
+}

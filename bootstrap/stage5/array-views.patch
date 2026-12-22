@@ -1,0 +1,160 @@
+--- a/bootstrap/semantics/linked_null_read_c.ku
++++ b/bootstrap/semantics/linked_null_read_c.ku
+@@ -1,8 +1,8 @@
+ import { FinishLinkedEnumComparison, HoldLinkedEnumTag, RequireLinkedReadonlyCall } from "./scalar_project_c.ku"
+ import { ResolveLinkedCall } from "./scalar_result_null.ku"
+ import { IsLinkedBuiltinLenCall } from "./link_plan_json_c.ku"
+-import { FinishLinkedLength, FinishLinkedTrim } from "./scalar_program_c.ku"
+-import { EmitLinkedArrayIndexGuard, EmitLinkedLogicalBranch } from "./guarded_string_parts.ku"
++import { FinishLinkedLength, FinishLinkedTrim, IsStdArrayQuery, ReadArraySize, ReadArrayItem } from "./scalar_program_c.ku"
++import { EmitLinkedLogicalBranch } from "./guarded_string_parts.ku"
+ import { AddLinkedNullSlot, CloneLinkedRecord, ReadLinkedUnitEnum, RegisterLinkedNullType, RequireLinkedArrayValidation } from "./linked_parameters_c.ku"
+ import { CheckLinkedAddition, EmitLinkedMultiplyDivide, LinkedMemberPath, LinkedMemberUnavailable, LinkedViewArgument } from "./linked_member_ownership.ku"
+ import { Span } from "../stage2/span.ku"
+@@ -11,7 +11,7 @@
+ import { IsLinkedNegation, ValidLinkedNegation } from "./type_names.ku"
+ import { DeclarationSpan } from "./names.ku"
+ import { FieldIndex, LayoutIndex, ReadLinkedErrorMember, RejectLayout } from "./struct_layouts.ku"
+-import { EmitLinkedReadonlyCall, LinkedDirectCallExpression, LinkedErrorField, LinkedNullFunction, ReadLinkedNullBinding, LinkedNullArrayHeader, LinkedNullReadableArray, LinkedNullBinding, LinkedReadonlyExpression, LinkedRecordFields, LinkedNullExpression, LinkedNullIntArrayOwner, LinkedNullOwner, LinkedNullState, LinkedNullValue, RememberLinkedCall } from "./link_plan_c.ku"
++import { EmitLinkedReadonlyCall, LinkedDirectCallExpression, LinkedErrorField, LinkedNullFunction, ReadLinkedNullBinding, LinkedNullBinding, LinkedReadonlyExpression, LinkedRecordFields, LinkedNullExpression, LinkedNullIntArrayOwner, LinkedNullOwner, LinkedNullState, LinkedNullValue, RememberLinkedCall } from "./link_plan_c.ku"
+ import { EmitCheckedScalarArithmetic, EmitScalarStringPair } from "./scalar_int_emit.ku"
+ import { ContainsIndex } from "./struct_projection_c.ku"
+ import { GuardLinkedStringPredicate } from "./guarded_struct_c.ku"
+@@ -120,6 +120,10 @@
+ fn readLinkedMethod(&project: LinkedNullProject, state: LinkedNullState, &call: Node, &target: Node, id: int, depth: int): LinkedNullExpression! {
+     next = state
+     at = DeclarationSpan(call)
++    if (IsStdArrayQuery(project, next, call, target)) {
++        input = LowerLinkedNullRead(project, next, LinkedNullChild(project, 1, call, 1), depth + 1)?
++        return ReadArraySize(input, call, target, id)
++    }
+     if (call.edge_count == 1) {
+         value = LowerLinkedNullRead(project, next, LinkedNullChild(project, 1, target, 0), depth + 1)?
+         if (target.text == "len") { return FinishLinkedLength(value, call, id, true) }
+@@ -148,28 +152,7 @@
+ fn ReadLinkedArrayElementAfterBase(&project: LinkedNullProject, array: LinkedNullExpression,
+                                   &node: Node, id: int, depth: int): LinkedNullExpression! {
+     index = LowerLinkedNullRead(project, array.state, LinkedNullChild(project, 1, node, 1), depth + 1)?
+-    return readArrayItem(array.value, index, node, id)
+-}
+-
+-fn readArrayItem(&array: LinkedNullValue, input: LinkedNullExpression, &node: Node, id: int): LinkedNullExpression! {
+-    index = input
+-    if (!LinkedNullReadableArray(array.ty) || index.value.ty.name != "int" ||
+-        index.value.ty.declaration_kind != "Builtin") {
+-        RejectLayout("linked_index_type", "expected a readonly struct array and int index", DeclarationSpan(node))?
+-    }
+-    offset = "i" + str(id)
+-    header = LinkedNullArrayHeader(array.ty, array.text)
+-    index.state.uses_index = true
+-    index.state.code += EmitLinkedArrayIndexGuard(offset, index.value.text, header)
+-    item = LinkedReadonlyExpression(index.state, LinkedNullArrayElement(array.ty.clone()), header + "->data[" + offset + "]")
+-    if (item.value.ty.declaration_kind == "Builtin" && item.value.ty.name == "str") {
+-        item.state.checks_str_item = true
+-        item.state.code += "    if (" + item.value.text.clone() + ".len && !" + item.value.text.clone()
+-            + ".ptr) { invalid_array = true; goto cleanup; }\n"
+-    }
+-    item.value.borrowed = LinkedNullOwner(item.value.ty)
+-    item.value.slot = array.slot
+-    return ok(item)
++    return ReadArrayItem(array.value, index, node, id)
+ }
+
+ fn CloneLinkedRecordArray(&project: LinkedNullProject, source: LinkedNullExpression, id: int): LinkedNullExpression! {
+@@ -205,7 +188,7 @@
+             "INT64_C(" + str(reader.index_shift) + ")", shifted)
+         argument.value.text = shifted
+     }
+-    item = readArrayItem(array, argument, at, id)?
++    item = ReadArrayItem(array, argument, at, id)?
+     definition = LinkedNullNode(project, 1, reader.node)
+     exit = LinkedNullNode(project, 1, LinkedNullChild(project, 1, definition, 2))
+     call = LinkedNullNode(project, 1, LinkedNullChild(project, 1, exit, 0))
+--- a/bootstrap/semantics/scalar_program_c.ku
++++ b/bootstrap/semantics/scalar_program_c.ku
+@@ -1,4 +1,7 @@
+-import { LinkedViewArgument } from "./linked_member_ownership.ku"
++import { FindLinkedLocalRead } from "./call_contracts.ku"
++import { EmitLinkedArrayIndexGuard } from "./guarded_string_parts.ku"
++import { LinkedBuiltinNameAvailable } from "./link_plan_json_c.ku"
++import { LinkedViewArgument, LinkedMemberUnavailable } from "./linked_member_ownership.ku"
+ import { Span } from "../stage2/span.ku"
+ import { Node } from "../stage2/ast.ku"
+ import { DeclarationSpan, TopLevelName } from "./names.ku"
+@@ -7,8 +10,8 @@
+ import { EmitScalarIntString, ScalarIntClause, ScalarIntFunction, ScalarIntInstruction, ScalarIntParameter, ScalarStringPart } from "./scalar_int_emit.ku"
+ import { LowerScalarBool, RejectScalarInt } from "./scalar_int_operands.ku"
+ import { LowerNullResultExit } from "./scalar_result_null.ku"
+-import { LinkedNullFunction, LinkedNullValue, RememberLinkedCall, LinkedNullBinding, LinkedNullState, LinkedNullArrayHeader, LinkedNullExpression, LinkedNullReadableArray, LinkedReadonlyExpression } from "./link_plan_c.ku"
+-import { LinkedNullChild, LinkedNullNode, LinkedNullProject, LinkedBuiltin, LinkedStringResult } from "./linked_null_types_c.ku"
++import { LinkedLocalAppendIndex, LinkedNullOwner, LinkedNullFunction, LinkedNullValue, RememberLinkedCall, LinkedNullBinding, LinkedNullState, LinkedNullArrayHeader, LinkedNullExpression, LinkedNullReadableArray, LinkedReadonlyExpression } from "./link_plan_c.ku"
++import { LinkedNullArrayElement, LinkedNullChild, LinkedNullNode, LinkedNullProject, LinkedBuiltin, LinkedStringResult } from "./linked_null_types_c.ku"
+ import { RejectLayout } from "./struct_layouts.ku"
+ import { ProjectionStringLength } from "./struct_projection_c.ku"
+
+@@ -247,6 +250,7 @@
+ fn LinkedReadMethod(&project: LinkedNullProject, &state: LinkedNullState, &call: Node, &target: Node): bool {
+     if (target.kind != "Field" || target.edge_count != 1) { return false }
+     if (call.edge_count == 1 && target.text == "len") { return true }
++    if (IsStdArrayQuery(project, state, call, target)) { return true }
+     predicate = target.text == "starts_with" || target.text == "ends_with" || target.text == "contains"
+     if (!(call.edge_count == 1 && (target.text == "byte_len" || target.text == "trim")) && !(call.edge_count == 2 && predicate)) {
+         return false
+@@ -278,3 +282,57 @@
+     next.state.slots[next.value.slot - 1].live = true
+     return ok(next)
+ }
++
++// Both operations evaluate their argument once as a view. Do not route an
++// ordinary method or an imported name into the standard library namespace.
++fn IsStdArrayQuery(&project: LinkedNullProject, &state: LinkedNullState, &call: Node, &target: Node): bool {
++    if (call.edge_count != 2 || (target.text != "is_empty" && target.text != "len")) { return false }
++    receiver = LinkedNullNode(project, 1, LinkedNullChild(project, 1, target, 0))
++    if (receiver.kind != "Variable" || receiver.text != "array" || receiver.edge_count != 0) { return false }
++    if (LinkedNullBinding(state.slots, receiver.text) != 0 ||
++        LinkedLocalAppendIndex(state, receiver.text) != 0 ||
++        FindLinkedLocalRead(state.local_readers, receiver.text) != 0) { return false }
++    if (LinkedBuiltinNameAvailable(project.supplied[0].named.names.declarations,
++        project.binding.modules[0].imports, state.slots, receiver.text)) { return true }
++    index = 0
++    count = project.binding.modules[0].imports.len()
++    while (index < count) {
++        binding = project.binding.modules[0].imports[index].clone()
++        if (binding.local_name == receiver.text) {
++            return binding.source_name == receiver.text && binding.module_index == 0 && binding.target_node == 0
++                && (binding.path == "std" || binding.path == "std.array")
++        }
++        index = index + 1
++    }
++    return false
++}
++
++fn ReadArraySize(input: LinkedNullExpression, &call: Node, &target: Node, id: int): LinkedNullExpression! {
++    if (!LinkedNullReadableArray(input.value.ty) || LinkedMemberUnavailable(input.state, input.value, true)) {
++        RejectLayout("linked_array_view", "expected an intact array view", DeclarationSpan(call))?
++    }
++    size = FinishLinkedLength(input, call, id, false)?
++    if (target.text == "len") { return ok(size) }
++    return ok(LinkedReadonlyExpression(size.state, LinkedBuiltin("bool", DeclarationSpan(call)), "(" + size.value.text + " == 0)"))
++}
++
++fn ReadArrayItem(&array: LinkedNullValue, input: LinkedNullExpression, &node: Node, id: int): LinkedNullExpression! {
++    index = input
++    if (!LinkedNullReadableArray(array.ty) || index.value.ty.name != "int" ||
++        index.value.ty.declaration_kind != "Builtin") {
++        RejectLayout("linked_index_type", "expected a readonly struct array and int index", DeclarationSpan(node))?
++    }
++    offset = "i" + str(id)
++    header = LinkedNullArrayHeader(array.ty, array.text)
++    index.state.uses_index = true
++    index.state.code += EmitLinkedArrayIndexGuard(offset, index.value.text, header)
++    item = LinkedReadonlyExpression(index.state, LinkedNullArrayElement(array.ty.clone()), header + "->data[" + offset + "]")
++    if (item.value.ty.declaration_kind == "Builtin" && item.value.ty.name == "str") {
++        item.state.checks_str_item = true
++        item.state.code += "    if (" + item.value.text.clone() + ".len && !" + item.value.text.clone()
++            + ".ptr) { invalid_array = true; goto cleanup; }\n"
++    }
++    item.value.borrowed = LinkedNullOwner(item.value.ty)
++    item.value.slot = array.slot
++    return ok(item)
++}

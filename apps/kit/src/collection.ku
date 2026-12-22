@@ -1,0 +1,67 @@
+// Stable bottom-up merge. Consume one array and return an ordered array.
+fn SortInts(inputValues: [int]): [int] {
+    values = inputValues
+    width = 1
+    n = values.len()
+    while (width < n) {
+        next: [int] = []
+        start = 0
+        while (start < n) {
+            mid = start + width
+            if (mid > n) mid = n
+            end = mid + width
+            if (end > n) end = n
+            i = start
+            j = mid
+            while (i < mid || j < end) {
+                if (j == end || (i < mid && values[i] <= values[j])) {
+                    next = next.push(values[i])
+                    i += 1
+                } else {
+                    next = next.push(values[j])
+                    j += 1
+                }
+            }
+            start = end
+        }
+        values = next
+        width = width * 2
+    }
+    return values
+}
+
+// Lower bound on a sorted array. The insertion point may be values.len().
+fn LowerBound(&values: [int], key: int): int {
+    left = 0
+    right = values.len()
+    while (left < right) {
+        mid = left + (right - left) / 2
+        if (values[mid] < key) {
+            left = mid + 1
+        } else {
+            right = mid
+        }
+    }
+    return left
+}
+
+fn IndexOf(&values: [int], key: int): int {
+    for i in values.len() {
+        if (values[i] == key) return i
+    }
+    return -1
+}
+
+// Keep the first occurrence of each exact string in input order.
+fn Unique(&values: [str]): [str] {
+    seen = {}
+    distinct: [str] = []
+    for i in values.len() {
+        key = values[i].clone()
+        if (seen.get_or(key, 0) == 0) {
+            seen[key] = 1
+            distinct = distinct.push(values[i].clone())
+        }
+    }
+    return distinct
+}

@@ -1,0 +1,92 @@
+--- a/bootstrap/semantics/scalar_program_c.ku
++++ b/bootstrap/semantics/scalar_program_c.ku
+@@ -8,5 +8,5 @@
+ import { TypeNameBinding, ScalarReturnType, ProjectionBuiltinLinkFor, RetagTypeNameBinding, StandardJsonView } from "./type_names.ku"
+ import { LowerIntExpression, ScalarIntImport } from "./scalar_int_calls.ku"
+-import { EmitScalarIntString, ScalarIntClause, ScalarIntFunction, ScalarIntInstruction, ScalarIntParameter, ScalarStringPart } from "./scalar_int_emit.ku"
++import { EmitScalarIntString, ScalarIntClause, ScalarIntFunction, ScalarIntInstruction, ScalarIntParameter } from "./scalar_int_emit.ku"
+ import { LowerScalarBool, RejectScalarInt } from "./scalar_int_operands.ku"
+ import { LowerNullResultExit, ResolveLinkedCall } from "./scalar_result_null.ku"
+@@ -76,8 +76,6 @@
+
+ fn controlMarker(control: str, condition: str, result: str): ScalarIntClause {
+-    no_instructions: [ScalarIntInstruction] = []
+-    no_strings: [ScalarStringPart] = []
+-    return ScalarIntClause { control: control, condition: condition, instructions: no_instructions,
+-        scalar_result: result, string_parts: no_strings }
++    return ScalarIntClause { control: control, condition: condition, instructions: [],
++        scalar_result: result, string_parts: [] }
+ }
+
+@@ -125,10 +123,8 @@
+             argument = programOutputArgument(nodes, edges, statement, can_print)?
+             instructions = LowerIntExpression(nodes, edges, declarations, bindings, parameters, imports, base, argument)?
+-            no_arguments: [int] = []
+             instructions = instructions.push(ScalarIntInstruction { operation: "println", result_node: statement_id,
+-                operand: argument, right_node: 0, arguments: no_arguments })
+-            no_strings: [ScalarStringPart] = []
++                operand: argument, right_node: 0, arguments: [] })
+             state.clauses = state.clauses.push(ScalarIntClause { control: "output", condition: "", instructions: instructions,
+-                scalar_result: "", string_parts: no_strings })
++                scalar_result: "", string_parts: [] })
+         }
+         cursor = cursor + 1
+@@ -191,7 +187,6 @@
+             instructions = instructions.push(step)
+         }
+-        no_arguments: [int] = []
+         instructions = instructions.push(ScalarIntInstruction { operation: "println", result_node: statement_id,
+-            operand: argument, right_node: 0, arguments: no_arguments })
++            operand: argument, right_node: 0, arguments: [] })
+         cursor = cursor + 1
+     }
+@@ -201,6 +196,5 @@
+     }
+     result = LowerNullResultExit(nodes, edges, parameters, statement, can_use_ok)?
+-    no_strings: [ScalarStringPart] = []
+-    clause = ScalarIntClause { control: "", condition: "", instructions: instructions, scalar_result: result, string_parts: no_strings }
++    clause = ScalarIntClause { control: "", condition: "", instructions: instructions, scalar_result: result, string_parts: [] }
+     return ok(ScalarIntFunction { function_node: entry, parameters: parameters, clauses: [clause], result_type: 4,
+         uses_string_comparison: false, uses_string_contains: false, uses_string_join: false, uses_string_replace: false,
+@@ -209,12 +203,8 @@
+
+ fn ComposeScalarProgramC(source: str, symbol: str): str {
+-    text = "#include <stdio.h>\n\n" + source
+-    text += "\nint main(void) {\n    KuResult_null result = " + symbol + "();\n"
+     // The admitted null Result carries no owned payload. Its Error fields
+     // can only point at static literals, including strings with zero bytes.
+-    text += "    if (result.ok) return 0;\n"
+-    text += "    if (result.error.message.len) {\n"
+-    text += "        (void)fwrite(result.error.message.ptr, 1, result.error.message.len, stderr);\n    }\n"
+-    return text + "    (void)fputc('\\n', stderr);\n    return 1;\n}\n"
++    return "#include <stdio.h>\n\n" + source + "\nint main(void) {\n    KuResult_null result = " + symbol
++        + "();\n    if (result.ok) return 0;\n    if (result.error.message.len) {\n        (void)fwrite(result.error.message.ptr, 1, result.error.message.len, stderr);\n    }\n    (void)fputc('\\n', stderr);\n    return 1;\n}\n"
+ }
+
+@@ -387,10 +377,22 @@
+ }
+
+-// Infer only from a string literal or an existing string binding. Lower
+-// every element exactly once with the contextual array ownership checks.
++// The validated post-order arena has strictly decreasing child IDs.
++// Inspect only the left spine of + without emitting or consuming an
++// operand. A clone or checked value is a candidate, not a proof: the
++// contextual builder still requires an independently owned str at every
++// position. The readonly int path has no checked or int-clone operation.
+ fn LinkedStringElements(&project: LinkedNullProject, &state: LinkedNullState, &literal: Node): bool {
+     first = LinkedNullNode(project, 1, LinkedNullChild(project, 1, literal, 0))
+-    if (first.kind == "String") { return true }
+-    if (first.kind != "Variable") { return false }
++    for depth in 32 {
++        if (first.kind != "Binary" || first.text != "+") break
++        first = LinkedNullNode(project, 1, LinkedNullChild(project, 1, first, 0))
++    }
++    if (first.kind != "Variable") {
++        if (first.kind == "Call" && first.edge_count == 1) {
++            first = LinkedNullNode(project, 1, LinkedNullChild(project, 1, first, 0))
++            return first.kind == "Field" && first.text == "clone"
++        }
++        return first.kind == "String" || first.kind == "TryUnwrap"
++    }
+     slot = LinkedNullBinding(state.slots, first.text)
+     return slot > 0 && LinkedStringResult(state.slots[slot - 1].value.ty)

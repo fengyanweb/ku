@@ -1,0 +1,434 @@
+import { fs } from "std"
+import { Real, Run, PairAvailable, EmitPair } from "./host.ku"
+import { Split, Module, Parent } from "./common.ku"
+import { ExternalUnits, PrepareNative } from "./interop.ku"
+import { ObjectsModule } from "./objects.ku"
+import { StringsJsonModule } from "./strings_json.ku"
+import { ProductGap, ProductsModule, NamespaceUnits, JsonProducts, MethodGap, ClosedMethods } from "./products.ku"
+import { NumericModule, ServiceShape } from "./numeric_module.ku"
+import { Unit, Declaration, BuiltinName, ParseUnit, Matches, Before } from "./plan.ku"
+
+struct Project {
+    bin: str
+    core: str
+    root: str
+    work: str
+    source: str
+}
+
+// Verify the same graph from the private snapshot. Never compile against
+// the caller's directory after this step.
+fn Snapshot(&project: Project, &entry: str, whole: bool): [str]! {
+    fs.mkdir(project.source.clone())?
+    Module(entry)?
+    scan = [project.bin.clone() + "/ku-graph", entry.clone()]
+    manifest = project.work.clone() + "/modules"
+    staging = "--stage"
+    if (!whole) staging = "--stage-interop"
+    Run([scan[0].clone(), entry.clone(), staging, project.source.clone()], project.root, manifest, 60)?
+    text = fs.read(manifest)?
+    if (text.byte_len() > 32768) fail "manifest exceeds 32768 bytes"
+    paths: [str] = []
+    seen = {}
+    for name in Split(text, "\n") {
+        if (name == "") continue
+        Module(name)?
+        if (paths.len() == 0 && name != entry) fail "entry is not the first item in the module graph"
+        if (paths.len() >= 64) fail "expected 1 to 64 distinct module paths"
+        if (seen.get_or(name, 0) != 0) fail "expected 1 to 64 distinct module paths"
+        seen[name] = 1
+        original = project.root.clone() + name.clone()
+        if (!fs.is_file(original) || Real(original)? != original) fail "expected a regular local module: " + name
+        copy = project.source.clone() + "/" + name.clone()
+        if (!fs.is_file(copy) || Real(copy)? != copy) fail "expected a staged regular local module: " + name
+        paths = paths.push(name)
+    }
+    if (paths.len() == 0) fail "empty module graph"
+    again = project.work.clone() + "/again"
+    Run(scan, project.source, again, 60)?
+    if (fs.read(again)? != text) fail "project imports changed during discovery"
+    fs.write_new(project.source.clone() + "/modules.txt", text)?
+    if (!whole) PrepareNative(project.source,project.work)?
+    return ok(paths)
+}
+
+fn SelectModule(&p: Project, &paths: [str], &target: str): null! {
+    variant = target.clone() + "\n"
+    found = false
+    for i in paths.len() {
+        if (paths[i] == target) { found = true }
+        else { variant += paths[i].clone() + "\n" }
+    }
+    if (!found) fail "missing project module: " + target.clone()
+    return fs.write(p.source.clone() + "/modules.txt", variant)
+}
+
+fn EmitUnit(&p: Project, &paths: [str], &target: str, &name: str, ordinal: int, paired: bool): Unit! {
+    SelectModule(p, paths, target)?
+    prefix = p.work.clone() + "/unit-" + str(ordinal)
+    compiler = p.bin.clone() + "/ku-bootstrap"
+    try {
+        if (paired) {
+            EmitPair(compiler, p.source, "modules.txt", name, prefix.clone() + ".json", prefix.clone() + ".c", 60)?
+        } else {
+            Run([compiler.clone(), "emit-unit-plan", "modules.txt", name.clone()], p.source, prefix.clone() + ".json", 60)?
+            Run([compiler, "emit-unit", "modules.txt", name.clone()], p.source, prefix.clone() + ".c", 60)?
+        }
+        unit = ParseUnit(fs.read(prefix.clone() + ".json")?, fs.read(prefix + ".c")?)?
+        if (unit.code.contains("\n#define KU_OB_LINKED 1\n")) {
+            unit.headers = [Parent(p.core)? + "/runtime/objects.h"]
+        }
+        if (unit.code.contains("\n#include \"linked_json.h\"\n")) {
+            unit.headers = unit.headers.push(Parent(p.core)? + "/runtime/linked_json.h")
+        }
+        return ok(unit)
+    } catch (issue) {
+        fail target.clone() + ": " + issue.message
+    }
+}
+
+fn BuiltinUnit(&p: Project, method: str, request: Declaration): Unit! {
+    source = p.core.clone() + "/bootstrap/tools/compiler_driver/"
+    backend = p.core.clone() + "/src/backend/"
+    headers: [str] = []
+    expected: [str] = []
+    symbol = ""
+    text = "Builtin/str/view/KuProjectionString"
+    integer = "Builtin/int/value/int64_t"
+    query = method == "fs_is_file" || method == "fs_is_dir" || method == "fs_exists"
+    temporary = method == "fs_temp_dir" || method == "fs_temp_file"
+    removal = method == "fs_remove_file" || method == "fs_remove_empty_dir"
+    if (query) {
+        source = Parent(p.core)? + "/runtime/"
+        expected = [text, "Builtin/bool/value/bool"]
+        symbol = "KuBootstrapFsIsFile"
+        header = "c_fs_is_file.c"
+        if (method == "fs_is_dir") {
+            symbol = "KuBootstrapFsIsDir"
+            header = "c_fs_kind.c"
+        } else if (method == "fs_exists") {
+            symbol = "KuBootstrapFsExists"
+            header = "c_fs_exists.c"
+        }
+        headers = [source.clone() + "fs_mutation.h", backend.clone() + "c_fs_common.c",
+        backend + "c_fs_current_directory.c", source.clone() + header]
+    } else if (method == "fs_cwd") {
+        source = Parent(p.core)? + "/runtime/"
+        expected = ["Builtin/str/value/KuBootstrapResult_KuProjectionString"]
+        symbol = "KuBootstrapFsCwd"
+        headers = [backend.clone() + "c_fs_common.c", source.clone() + "c_fs_cwd.c"]
+    } else if (temporary) {
+        source = Parent(p.core)? + "/runtime/"
+        expected = [text, "Builtin/str/value/KuBootstrapResult_KuProjectionString"]
+        symbol = "KuBootstrapFsTempDir"
+        if (method == "fs_temp_file") symbol = "KuBootstrapFsTempFile"
+        headers = [source.clone() + "fs_mutation.h", backend.clone() + "c_fs_common.c",
+        backend.clone() + "c_fs_current_directory.c", source.clone() + "c_fs_kind.c",
+        source.clone() + "c_fs_temp.c", source.clone() + "fs_temp.h"]
+    } else if (removal) {
+        source = Parent(p.core)? + "/runtime/"
+        expected = [text, "Builtin/null/value/KuBootstrapResultNull"]
+        symbol = "KuBootstrapFsRemoveFile"
+        if (method == "fs_remove_empty_dir") symbol = "KuBootstrapFsRemoveEmptyDir"
+        headers = [source.clone() + "fs_mutation.h", backend.clone() + "c_fs_common.c",
+        backend.clone() + "c_fs_current_directory.c", source.clone() + "c_fs_kind.c",
+        source.clone() + "c_fs_remove.c", source.clone() + "fs_remove.h"]
+    } else if (method == "fs_read_dir") {
+        source = Parent(p.core)? + "/runtime/"
+        expected = [text, "BuiltinArray/str/value/KuBootstrapResultStringArray"]
+        symbol = "KuBootstrapFsReadDir"
+        headers = [source.clone() + "fs_mutation.h", backend.clone() + "c_fs_common.c",
+        backend.clone() + "c_fs_current_directory.c", source.clone() + "c_fs_read_dir.c"]
+    } else if (method == "json_encode_str") {
+        source = Parent(p.core)? + "/runtime/"
+        expected = [text, "Builtin/str/value/KuBootstrapResult_KuProjectionString"]
+        symbol = "KuBootstrapJsonEncodeStr"
+        headers = [source.clone() + "strings_json.h", source.clone() + "cli_utf8.h"]
+    } else if (method == "json_encode") {
+        source = Parent(p.core)? + "/runtime/"
+        expected = ["BuiltinArray/str/view/KuGuardStringArray", "Builtin/str/value/KuBootstrapResult_KuProjectionString"]
+        symbol = "KuBootstrapJsonEncode"
+        headers = [source.clone() + "strings_json.h", source.clone() + "cli_utf8.h"]
+    } else if (method == "cli_env") {
+        source = Parent(p.core)? + "/runtime/"
+        expected = [text, "Builtin/str/value/KuBootstrapResult_KuProjectionString"]
+        symbol = "KuBootstrapCliEnv"
+        headers = [source.clone() + "c_cli_env.c", backend.clone() + "c_fs_common.c"]
+    } else if (method == "cli_args") {
+        source = Parent(p.core)? + "/runtime/"
+        expected = ["BuiltinArray/str/value/KuBootstrapResultStringArray"]
+        symbol = "KuBootstrapCliArgs"
+        headers = [source.clone() + "c_cli_args.c", source.clone() + "cli_utf8.h"]
+    } else if (method == "input_prompt" || method == "input_line") {
+        source = Parent(p.core)? + "/runtime/"
+        result = "Builtin/str/value/KuBootstrapResult_KuProjectionString"
+        if (method == "input_prompt") {
+            expected = [text, result]
+            symbol = "KuBootstrapInputPrompt"
+        } else {
+            expected = [result]
+            symbol = "KuBootstrapInputLine"
+        }
+        headers = [source.clone() + "input.c", source.clone() + "input_bridge.h"]
+    } else if (method == "fs_move_new") {
+        source = Parent(p.core)? + "/runtime/"
+        expected = [text.clone(), text, "Builtin/null/value/KuBootstrapResultNull"]
+        symbol = "KuBootstrapFsMoveNew"
+        headers = [source.clone() + "fs_mutation.h", backend.clone() + "c_fs_common.c",
+        backend.clone() + "c_fs_current_directory.c", source.clone() + "c_fs_kind.c",
+        source.clone() + "c_fs_move.c"]
+    } else if (method == "fs_write_new" || method == "fs_write_pair" || method == "fs_copy_new") {
+        source = Parent(p.core)? + "/runtime/"
+        result = "Builtin/null/value/KuBootstrapResultNull"
+        if (method == "fs_write_new" || method == "fs_copy_new") {
+            expected = [text.clone(), text, result]
+            symbol = "KuBootstrapFsWriteNew"
+        } else {
+            expected = [text.clone(), text.clone(), text.clone(), text, result]
+            symbol = "KuBootstrapFsWritePair"
+        }
+        headers = [source.clone() + "fs_mutation.h", backend.clone() + "c_fs_common.c",
+        backend.clone() + "c_fs_current_directory.c", source.clone() + "c_fs_publish.c"]
+        if (method == "fs_copy_new") {
+            symbol = "KuBootstrapFsCopyNew"
+            headers = headers.push(source.clone() + "c_fs_kind.c")
+            headers = headers.push(source.clone() + "c_fs_copy.c")
+        }
+    } else if (method == "fs_write" || method == "fs_mkdir") {
+        source = Parent(p.core)? + "/runtime/"
+        result = "Builtin/null/value/KuBootstrapResultNull"
+        if (method == "fs_write") {
+            expected = [text.clone(), text, result]
+            symbol = "KuBootstrapFsWrite"
+        } else {
+            expected = [text, result]
+            symbol = "KuBootstrapFsMkdir"
+        }
+        headers = [source.clone() + "fs_mutation.h", backend.clone() + "c_fs_common.c",
+        backend.clone() + "c_fs_current_directory.c", source.clone() + "c_" + method.clone() + ".c"]
+    } else if (method == "fs_read") {
+        expected = ["Builtin/str/view/KuString", "Builtin/str/value/KuResult_str"]
+        symbol = "KuBootstrapFsRead"
+        headers = [source.clone() + "fs_read.h", backend.clone() + "c_fs_common.c",
+        backend.clone() + "c_fs_current_directory.c", backend.clone() + "c_fs_read.c"]
+    } else if (method == "string_slice") {
+        expected = [text, integer.clone(), integer, "Builtin/str/value/KuBootstrapResult_KuProjectionString"]
+        symbol = "KuBootstrapStringSlice"
+        headers = [backend + "c_string_slice.c"]
+    } else if (method == "string_lower") {
+        source = Parent(p.core)? + "/runtime/"
+        expected = [text, "Builtin/str/value/KuProjectionString"]
+        symbol = "KuBootstrapStringLower"
+        headers = [backend + "c_string_unicode_base.c", source.clone() + "unicode_lower.h"]
+    } else if (method == "string_trim") {
+        expected = [text, "Builtin/str/value/KuProjectionString"]
+        symbol = "KuBootstrapStringTrim"
+        headers = [source.clone() + "string_trim_whitespace.h", backend.clone() + "c_string_unicode_base.c",
+        backend + "c_string_unicode_trim.c"]
+    } else {
+        if (method == "bytes_from_str") {
+            expected = [text, "Builtin/bytes/value/KuBootstrapResult_KuProjectionString"]
+            symbol = "KuBootstrapBytesFromString"
+        } else {
+            expected = ["Builtin/bytes/view/KuProjectionString", integer, "Builtin/int/value/KuBootstrapResult_int64_t"]
+            symbol = "KuBootstrapBytesGet"
+        }
+        headers = [source.clone() + "bytes_abi.h", backend.clone() + "c_bytes_storage.c", backend + "c_bytes_index.c"]
+    }
+    return finishBuiltin(method, request, source, headers, expected, symbol, query, temporary || removal)
+}
+
+// Finalize the common ABI only after the selected provider supplies every field.
+fn finishBuiltin(method:str, request:Declaration, source:str, headers:[str], expected:[str],
+symbol:str, query:bool, mutation:bool): Unit! {
+    if (request.checked != (!query && method != "string_trim" && method != "string_lower") || request.refs.len() != expected.len()) fail "builtin signature mismatch"
+    for i in expected.len() {
+        if (request.refs[i].semantic != expected[i]) fail "builtin signature mismatch"
+    }
+    parts = Split(method, "_")
+    name = parts[1].clone()
+    if (method == "bytes_from_str") name = "from_str"
+    if (query || mutation || method == "fs_move_new" || method == "fs_copy_new" || method == "fs_write_pair" || method == "fs_write_new" || method == "fs_read_dir") name = request.name.clone()
+    if (parts[0] == "input") name = "input"
+    decl = request
+    decl.symbol = symbol
+    decl.name = name
+    needs: [Declaration] = []
+    return ok(Unit { decl: decl, code: fs.read(source + method + ".c")?, builtin: true,
+        headers: headers, needs: needs, plan: "" })
+}
+
+// One breadth-first queue, indexed by (source_path, node). Revisit each
+// edge for identity and signature checks, but emit each provider once.
+fn Collect(&p: Project, &paths: [str]): [Unit]! {
+    // Existing layouts retain their provider ABI and original code.
+    // Only retry explicit representation gaps. Tool and I/O failures,
+    // resource limits and permission errors must propagate unchanged.
+    try {
+        return ok(linked(p,paths)?)
+    } catch (problem) {
+        msg=problem.message
+        // A plain function cannot propagate allocation failure. The closed
+        // product pass can instead prove the keys without a runtime map.
+        // Never reinterpret another linked_value_failure as a layout gap.
+        closedKeys=false
+        for file in paths.clone() {
+            if (msg.starts_with(file.clone()+": error|bootstrap.parser.stage3|linked_value_failure|<source>|dictionary allocation requires a function with a checked result|")) closedKeys=true
+        }
+        if (paths.len()>1) {
+            // Only a module-qualified layout failure from emitUnit can
+            // select object specialization. Project binding has already run.
+            growth=closedKeys
+            for file in paths.clone() {
+                for reason in ["unknown closed object field", "object index requires a proven literal key",
+                "empty object has no fixed layout", "object field must be a scalar or nested literal"] {
+                    if (msg==file.clone()+": "+reason.clone()) growth=true
+                }
+            }
+            if (growth || msg.contains("|call_arity|") || msg.contains("|undefined_type|") || msg.contains("|unsupported_layout_type|")) {
+                // A foreign adapter has already been resolved by PrepareNative.
+                // Namespace specialization must not replace a binding error.
+                if (fs.is_file(p.source.clone()+"/.ku-interop.json")) fail msg
+                specialized = NamespaceUnits(p.bin,p.core,p.source,paths,p.work,growth)?
+                if (specialized.len()!=0) return ok(specialized)
+            }
+            fail msg
+        }
+        // Retry only a checked scalar loop with a separate progress proof.
+        // Other terminal jumps and owner diagnostics remain errors.
+        jump=msg.starts_with(paths[0].clone()+": error|bootstrap.semantics.structs|linked_loop_jump|<source>|expected a terminal jump with proven progress|")
+        unitOutput=msg.starts_with(paths[0].clone()+": error|bootstrap.semantics.structs|linked_output_type|")
+        if (closedKeys || jump || unitOutput) {
+            if (fs.is_file(p.source.clone()+"/.ku-interop.json")) fail msg
+            proven=ProductsModule(p.bin,p.core,p.source,paths[0],p.work,false,jump,unitOutput,"")?
+            if (proven.len()!=0) return ok(proven)
+            fail msg
+        }
+        if (MethodGap(msg)) {
+            closed=ClosedMethods(p.bin,p.core,p.source,paths[0],p.work,msg)?
+            if (closed.len()!=0) return ok(closed)
+            fail msg
+        }
+        // The general borrowed-view ABI excludes temporary owners. Only a
+        // closed string pipeline can bind these through its own checked
+        // temporary storage. Preserve unrelated type errors verbatim.
+        if (msg.contains("|linked_argument_type|")) {
+            encodedView=StringsJsonModule(p.bin,p.core,p.source,paths[0],p.work,true)?
+            if (encodedView.len()!=0) return ok(encodedView)
+            fail msg
+        }
+        // The closed-object pass runs before the declared-tree reader.
+        // An HTTP response may hold expressions (params, clock, etc.).
+        // Only this module's shape rejection can select service lowering.
+        if (msg==paths[0].clone()+": object field must be a scalar or nested literal") {
+            http=ServiceShape(p.bin,p.core,p.source,paths[0],p.work)?
+            if (http.len()!=0) return ok(http)
+        }
+        // The linked parser has no production for a zero-argument arrow.
+        // Require a validated function literal in the declared tree.
+        arrow=msg.contains("|bootstrap.parser.stage3|unexpected_token|<source>|expected expression before closing delimiter|")
+        if (!ProductGap(msg) && !arrow) fail msg
+        if (arrow) {
+            closureUnits=ProductsModule(p.bin,p.core,p.source,paths[0],p.work,true,false,false,"")?
+            if (closureUnits.len()!=0) return ok(closureUnits)
+            fail msg
+        }
+        jsonUnits=JsonProducts(p.bin,p.core,p.source,paths[0],p.work,false)?
+        if (jsonUnits.len()!=0) return ok(jsonUnits)
+        encoded = StringsJsonModule(p.bin,p.core,p.source,paths[0],p.work,false)?
+        if (encoded.len()!=0) return ok(encoded)
+        objects = ObjectsModule(p.bin,p.core,p.source,paths[0],p.work)?
+        if (objects.len() != 0) return ok(objects)
+        products = ProductsModule(p.bin,p.core,p.source,paths[0],p.work,false,false,false,"")?
+        if (products.len() != 0) return ok(products)
+        fail msg
+    }
+}
+
+fn linked(&p: Project, &paths: [str]): [Unit]! {
+    Run([p.bin.clone() + "/ku-bootstrap", "check-project", "modules.txt"],
+    p.source, p.work.clone() + "/check", 60)?
+    if (paths.len() == 1) {
+        numeric = NumericModule(p.bin,p.core,p.source,paths[0],p.work)?
+        if (numeric.len() != 0) return ok(numeric)
+    }
+    paired = PairAvailable(p.bin.clone() + "/ku-bootstrap")?
+    first = EmitUnit(p, paths, paths[0], "main", 0, paired)?
+    if (first.decl.name != "main" || first.decl.path != paths[0]) fail "expected main in the entry module"
+    result = first.decl.refs[0].semantic.clone()
+    if (first.decl.refs.len() != 1 || (result != "Builtin/null/value/uint8_t" && result != "Builtin/null/value/KuBootstrapResultNull")) {
+        fail "expected a zero-argument linked null or null! entry"
+    }
+    return ResolveProviders(p,paths,[first],paired)
+}
+
+fn ResolveProviders(&p:Project,&paths:[str],seed:[Unit],paired:bool):[Unit]! {
+    units=seed
+    known = {}
+    for i in units.len() {
+        key=units[i].decl.key.clone()
+        if (known.get_or(key,0)!=0) fail "duplicate provider"
+        ordinal=i+1
+        known[key]=ordinal
+    }
+    index = 0
+    while (index < units.len()) {
+        deps = units[index].needs.clone()
+        for dep in deps {
+            method = BuiltinName(dep)
+            key = dep.key.clone()
+            slot = known.get_or(key, 0).as_int()?
+            if (slot == 0) {
+                if (units.len() >= 768) fail "application exceeds the 768-provider build limit"
+                if (method != "") {
+                    provider = BuiltinUnit(p, method.clone(), dep.clone())?
+                    units = units.push(provider)
+                } else {
+                    external = ExternalUnits(p.source,dep)?
+                    if (external.len() > 0) {
+                        units = units.push(external[0].clone())
+                    } else {
+                        provider = EmitUnit(p, paths, dep.path, dep.name, units.len(), paired)?
+                        units = units.push(provider)
+                    }
+                }
+                slot = units.len()
+                known[key] = slot
+            }
+            if (units[slot - 1].builtin != (method != "")) fail "project and builtin provider share an identity"
+            Matches(units[slot - 1].decl, dep)?
+        }
+        index += 1
+    }
+    // A checked array can now bind to the general view encoder. Preserve
+    // the direct string lowering after the entire dependency graph has
+    // passed signature and ownership checks, including any shadowing.
+    if (paths.len()==1 && units.len()<=3) {
+        candidate=false
+        for j in units.len() {
+            if (j==0) continue
+            if (!units[j].builtin) return ok(units)
+            if (units[j].decl.symbol=="KuBootstrapJsonEncode") candidate=true
+            else if (units[j].decl.symbol!="KuBootstrapCliArgs") return ok(units)
+        }
+        if (candidate) {
+            direct=StringsJsonModule(p.bin,p.core,p.source,paths[0],p.work,true)?
+            if (direct.len()!=0) return ok(direct)
+        }
+    }
+    return ok(units)
+}
+
+fn Order(&units: [Unit]): [int]! {
+    order: [int] = []
+    for i in units.len() {
+        order = order.push(i)
+        j = i
+        while (j > 0 && Before(units[i].decl, units[order[j - 1]].decl)?) {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = i
+    }
+    return ok(order)
+}

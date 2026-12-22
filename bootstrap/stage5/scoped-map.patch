@@ -1,0 +1,11 @@
+--- a/bootstrap/semantics/project_manifest.ku
++++ b/bootstrap/semantics/project_manifest.ku
+@@ -127,5 +127,7 @@
+     init = LinkedNullNode(project, 1, LinkedNullChild(project, 1, statement, 0))
+     if (init.edge_count != 0) { return LowerLinkedLocal(project, state, statement, id, false) }
+-    if (depth != 0 || LinkedNullBinding(state.slots, statement.text) != 0) {
++    // A fresh owner uses the ordinary region unwind. Its drop zeros
++    // the slot before loop re-entry and remains safe on a later error.
++    if (depth > 32 || LinkedNullBinding(state.slots, statement.text) != 0) {
+         RejectLayout("linked_dictionary_scope", "expected a fresh function-local dictionary", DeclarationSpan(statement))?
+     }

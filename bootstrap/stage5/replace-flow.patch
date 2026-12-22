@@ -1,0 +1,25 @@
+--- a/bootstrap/semantics/struct_string_calls.ku
++++ b/bootstrap/semantics/struct_string_calls.ku
+@@ -250,7 +250,9 @@
+ }
+
+ fn LinkedStringReplaceApplies(&project: LinkedNullProject, &state: LinkedNullState, &target: Node): bool {
+-    if (!state.plain_value_result || target.kind != "Field" || target.text != "replace" || target.edge_count != 1) {
++    // The ordinary cleanup label handles string_failure in both plain
++    // and checked functions. This method borrows all three strings.
++    if (target.kind != "Field" || target.text != "replace" || target.edge_count != 1) {
+         return false
+     }
+     receiver = LinkedNullNode(project, 1, LinkedNullChild(project, 1, target, 0))
+--- a/bootstrap/semantics/linked_owner_assignment_c.ku
++++ b/bootstrap/semantics/linked_owner_assignment_c.ku
+@@ -275,7 +275,8 @@
+                            lowered: LinkedNullRegion, &function: Node, id: int): LinkedNullState! {
+     next = lowered.state
+     if (!lowered.terminal || (next.append_slots.len() == 0 && !LinkedNullIntArrayOwner(thunk.result)) ||
+-        next.uses_print || next.uses_chars ||
++        // The captured append ABI does not carry string_failure.
++        next.uses_print || next.uses_chars || next.uses_replace ||
+         next.uses_str_view || next.uses_struct_view || next.uses_concat || next.uses_div) {
+         RejectLocalCapture(function, "a local append function needs checked exits and append-only captured array effects")?
+     }

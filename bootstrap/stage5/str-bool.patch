@@ -1,0 +1,74 @@
+--- a/bootstrap/semantics/linked_parameters_c.ku
++++ b/bootstrap/semantics/linked_parameters_c.ku
+@@ -312,9 +312,12 @@
+ fn LowerLinkedIntString(&project: LinkedNullProject, input: LinkedNullExpression, &node: Node, id: int): LinkedNullExpression! {
+     at = DeclarationSpan(node)
+-    optional = CheckLinkedIntString(input.value.ty, at)?
++    boolean = CheckLinkedIntString(input.value.ty, at)?
+     output = AddLinkedNullSlot(project, input.state, "", "t" + str(id), LinkedBuiltin("str", at), false)?
+-    output.state.code += EmitLinkedIntString(input.value.text, output.value.text, optional)
+-    output.state.uses_concat = true
+-    output.state.uses_int_format = true
++    output.state.code += EmitLinkedIntString(input.value, output.value.text, boolean)
++    // Static bool text needs neither a checked join nor the digit formatter.
++    if (!boolean) {
++        output.state.uses_concat = true
++        output.state.uses_int_format = true
++    }
+     output.state.slots[output.value.slot - 1].live = true
+     return ok(output)
+--- a/bootstrap/semantics/scalar_program_c.ku
++++ b/bootstrap/semantics/scalar_program_c.ku
+@@ -7,5 +7,5 @@
+ import { Node } from "../stage2/ast.ku"
+ import { DeclarationSpan, TopLevelName } from "./names.ku"
+-import { TypeNameBinding, ScalarReturnType, ProjectionBuiltinLinkFor, RetagTypeNameBinding } from "./type_names.ku"
++import { TypeNameBinding, LinkedCopyResult, ScalarReturnType, ProjectionBuiltinLinkFor, RetagTypeNameBinding } from "./type_names.ku"
+ import { LowerIntExpression, ScalarIntImport } from "./scalar_int_calls.ku"
+ import { EmitScalarIntString, ScalarIntClause, ScalarIntFunction, ScalarIntInstruction, ScalarIntParameter } from "./scalar_int_emit.ku"
+@@ -205,19 +205,18 @@
+
+ fn CheckLinkedIntString(&ty: TypeNameBinding, &at: Span): bool! {
+-    if (ty.declaration_kind == "NullableInt") { return ok(true) }
+-    if (ty.declaration_kind != "Builtin" || ty.name != "int") {
+-        RejectLayout("linked_int_format", "linked str conversion requires an int or int | null argument", at.clone())?
+-    }
+-    return ok(false)
+-}
+-
+-fn EmitLinkedIntString(&value: str, &out: str, optional: bool): str {
+-    if (!optional) { return EmitScalarIntString(value, out) }
++    // True selects the static bool text. A bool array is not a scalar.
++    if (ty.declaration_kind != "NullableInt" && !LinkedCopyResult(ty))
++        RejectLayout("linked_int_format", "linked str conversion requires bool, int or int | null", at.clone())?
++    return ok(ty.name == "bool")
++}
++
++fn EmitLinkedIntString(value: LinkedNullValue, &out: str, boolean: bool): str {
++    if (value.ty.declaration_kind != "NullableInt") return EmitScalarIntString(value.text, out, boolean)
+     // Never read the payload of null. Non-null values use the existing formatter.
+     saved = out + "_optional"
+-    return "    const KuBootstrapOptionalInt " + saved + " = " + value + ";\n"
++    return "    const KuBootstrapOptionalInt " + saved + " = " + value.text + ";\n"
+         + "    if (" + saved + ".is_null) {\n"
+         + "        " + out + " = (KuProjectionString){.ptr=(uint8_t*)\"null\", .len=4u};\n"
+-        + "    } else {\n" + EmitScalarIntString(saved + ".value", out) + "    }\n"
++        + "    } else {\n" + EmitScalarIntString(saved + ".value", out, false) + "    }\n"
+ }
+
+--- a/bootstrap/semantics/scalar_int_emit.ku
++++ b/bootstrap/semantics/scalar_int_emit.ku
+@@ -169,5 +169,12 @@
+ }
+
+-fn EmitScalarIntString(&value: str, &out: str): str {
++fn EmitScalarIntString(&value: str, &out: str, boolean: bool): str {
++    if (boolean) {
++        // Evaluate the expression once. The bytes are static like literal
++        // strings, so returning or dropping the header never frees them.
++        return "    " + out.clone() + " = (" + value.clone() + ")\n"
++            + "        ? (KuProjectionString){.ptr=(uint8_t*)\"true\", .len=4u, .storage=KU_PROJECTION_STRING_STATIC}\n"
++            + "        : (KuProjectionString){.ptr=(uint8_t*)\"false\", .len=5u, .storage=KU_PROJECTION_STRING_STATIC};\n"
++    }
+     name = out.clone()
+     digits = name.clone() + "_digits"

@@ -1,6 +1,7 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TypePattern {
     Int,
+    Float,
     Bool,
     String,
     Null,
@@ -73,11 +74,30 @@ pub(crate) fn argument_modes(name: &str, count: usize) -> Vec<crate::ast::ParamM
             | "fs.try_write"
             | "fs.exists"
             | "fs.read_dir"
+            | "fs.mkdir"
+            | "fs.is_file"
+            | "fs.is_dir"
+            | "fs.size"
+            | "fs.modified_unix"
+            | "fs.temp_file"
+            | "fs.temp_dir"
+            | "fs.remove_file"
+            | "fs.remove_empty_dir"
+            | "fs.copy_new"
+            | "fs.move_new"
+            | "fs.write_new"
+            | "fs.write_pair"
             | "lexer.scan"
             | "parser.parse"
             | "string.len"
             | "string.byte_len"
             | "string.chars"
+            | "string.split"
+            | "string.lines"
+            | "string.index_of"
+            | "string.parse_int"
+            | "string.parse_float"
+            | "array.join"
             | "string.trim"
             | "string.lower"
             | "string.upper"
@@ -111,6 +131,8 @@ pub(crate) fn argument_modes(name: &str, count: usize) -> Vec<crate::ast::ParamM
             | "config.env"
             | "config.env_file"
             | "config.yaml"
+            | "cli.args"
+            | "cli.env"
             | "time.now"
             | "time.instant"
             | "time.unix"
@@ -208,6 +230,17 @@ pub(crate) fn supports_borrowed_call(name: &str) -> bool {
             | "gzip.decompress"
             | "deflate.compress"
             | "deflate.decompress"
+            | "fs.size"
+            | "fs.modified_unix"
+            | "fs.is_file"
+            | "fs.is_dir"
+            | "fs.exists"
+            | "string.split"
+            | "string.lines"
+            | "string.index_of"
+            | "string.parse_int"
+            | "string.parse_float"
+            | "array.join"
             | "string.trim"
             | "string.lower"
             | "string.upper"
@@ -260,21 +293,40 @@ pub(crate) fn builtin_signature(name: &str) -> Option<Signature> {
 pub(crate) fn dotted_signature(module: &str, function: &str) -> Option<Signature> {
     let name = format!("{module}.{function}");
     let args = match (module, function) {
+        ("math", method) => vec![ArgRule::Is(TypePattern::Float); super::math::arity(method)?],
         ("zstd" | "gzip" | "deflate", "compress" | "decompress") => {
             vec![ArgRule::Is(TypePattern::Native(BYTES)), int_arg()]
         }
+        ("fs", "cwd") => vec![],
+        (
+            "fs",
+            "mkdir" | "is_file" | "is_dir" | "temp_dir" | "temp_file" | "remove_file"
+            | "remove_empty_dir",
+        ) => vec![str_arg()],
+        ("fs", "write_new" | "copy_new" | "move_new") => vec![str_arg(), str_arg()],
+        ("fs", "write_pair") => vec![str_arg(), str_arg(), str_arg(), str_arg()],
         ("fs", "read") => vec![str_arg()],
         ("fs", "try_read") => vec![str_arg()],
         ("fs", "write") => vec![str_arg(), str_arg()],
         ("fs", "try_write") => vec![str_arg(), str_arg()],
-        ("fs", "exists" | "read_dir") => vec![str_arg()],
+        ("fs", "exists" | "read_dir" | "size" | "modified_unix") => vec![str_arg()],
         ("lexer", "scan") => vec![str_arg()],
         ("parser", "parse") => vec![ArgRule::Is(TypePattern::StringOrStringArray)],
-        ("string", "len" | "byte_len" | "chars" | "trim" | "lower" | "upper") => vec![str_arg()],
-        ("string", "contains" | "starts_with" | "ends_with") => vec![str_arg(), str_arg()],
+        (
+            "string",
+            "len" | "byte_len" | "chars" | "lines" | "parse_int" | "parse_float" | "trim" | "lower"
+            | "upper",
+        ) => vec![str_arg()],
+        ("string", "contains" | "starts_with" | "ends_with" | "split" | "index_of") => {
+            vec![str_arg(), str_arg()]
+        }
         ("string", "replace") => vec![str_arg(), str_arg(), str_arg()],
         ("string", "slice") => vec![str_arg(), int_arg(), int_arg()],
         ("array", "len" | "is_empty" | "first" | "last") => vec![array_arg()],
+        ("array", "join") => vec![
+            ArgRule::Is(TypePattern::ArrayOf(Box::new(TypePattern::String))),
+            str_arg(),
+        ],
         ("array", "try_get") => vec![array_arg(), int_arg()],
         ("array", "push") => vec![array_arg(), ArgRule::MatchesArrayElement { array_arg: 0 }],
         ("array", "concat") => vec![array_arg(), ArgRule::MatchesArrayArg { array_arg: 0 }],
@@ -287,6 +339,8 @@ pub(crate) fn dotted_signature(module: &str, function: &str) -> Option<Signature
         ("kuvalue", "take") => vec![ArgRule::Is(TypePattern::KuValue), str_arg()],
         ("json", "parse" | "try_parse" | "decode") => vec![str_arg()],
         ("json", "stringify" | "encode") => vec![ArgRule::Is(TypePattern::Any)],
+        ("cli", "args") => vec![],
+        ("cli", "env") => vec![str_arg()],
         ("config", "env") => vec![],
         ("config", "env_file") => vec![str_arg()],
         ("config", "yaml") => vec![str_arg()],
@@ -373,21 +427,37 @@ pub(crate) fn dotted_signature(module: &str, function: &str) -> Option<Signature
         _ => return None,
     };
     let returns = match (module, function) {
+        ("math", "is_finite" | "is_nan") => TypePattern::Bool,
+        ("math", _) => TypePattern::Float,
+        (
+            "fs",
+            "mkdir" | "write_new" | "write_pair" | "remove_file" | "remove_empty_dir" | "copy_new"
+            | "move_new",
+        ) => TypePattern::ResultOf(Box::new(TypePattern::Null)),
+        ("fs", "cwd" | "temp_dir" | "temp_file") | ("cli", "env") => {
+            TypePattern::ResultOf(Box::new(TypePattern::String))
+        }
         ("fs", "read") => TypePattern::ResultOf(Box::new(TypePattern::String)),
         ("fs", "try_read") => TypePattern::ResultOf(Box::new(TypePattern::String)),
         ("fs", "write") => TypePattern::ResultOf(Box::new(TypePattern::Null)),
         ("fs", "try_write") => TypePattern::ResultOf(Box::new(TypePattern::Null)),
-        ("fs", "exists") => TypePattern::Bool,
-        ("fs", "read_dir") => TypePattern::ResultOf(Box::new(TypePattern::ArrayOf(Box::new(
-            TypePattern::String,
-        )))),
+        ("fs", "size" | "modified_unix") => TypePattern::ResultOf(Box::new(TypePattern::Int)),
+        ("fs", "exists" | "is_file" | "is_dir") => TypePattern::Bool,
+        ("fs", "read_dir") | ("cli", "args") => TypePattern::ResultOf(Box::new(
+            TypePattern::ArrayOf(Box::new(TypePattern::String)),
+        )),
         ("lexer", "scan") => TypePattern::ArrayOf(Box::new(TypePattern::String)),
         ("parser", "parse") => TypePattern::String,
         ("zstd" | "gzip" | "deflate", "compress" | "decompress") => {
             TypePattern::ResultOf(Box::new(TypePattern::Native(BYTES)))
         }
-        ("string", "len" | "byte_len") => TypePattern::Int,
-        ("string", "chars") => TypePattern::ArrayOf(Box::new(TypePattern::String)),
+        ("string", "len" | "byte_len" | "index_of") => TypePattern::Int,
+        ("string", "parse_float") => TypePattern::ResultOf(Box::new(TypePattern::Float)),
+        ("string", "parse_int") => TypePattern::ResultOf(Box::new(TypePattern::Int)),
+        ("array", "join") => TypePattern::String,
+        ("string", "chars" | "split" | "lines") => {
+            TypePattern::ArrayOf(Box::new(TypePattern::String))
+        }
         ("string", "contains" | "starts_with" | "ends_with") => TypePattern::Bool,
         ("string", "slice") => TypePattern::ResultOf(Box::new(TypePattern::String)),
         ("string", "trim" | "lower" | "upper" | "replace") => TypePattern::String,
@@ -645,8 +715,14 @@ pub(crate) fn net_client_method_signature(function: &str) -> Option<Signature> {
 
 fn dotted_failure_mode(module: &str, function: &str) -> FailureMode {
     match (module, function) {
-        ("fs", "read" | "try_read" | "write" | "try_write" | "read_dir")
-        | ("string", "slice")
+        ("fs", "size" | "modified_unix" | "cwd" | "mkdir" | "write_new" | "write_pair")
+        | (
+            "fs",
+            "temp_dir" | "temp_file" | "remove_file" | "remove_empty_dir" | "copy_new" | "move_new",
+        )
+        | ("fs", "read" | "try_read" | "write" | "try_write" | "read_dir")
+        | ("cli", "args" | "env")
+        | ("string", "slice" | "parse_int" | "parse_float")
         | ("array", "try_get")
         | ("kuvalue", "as_int" | "as_str" | "take")
         | ("json", "parse" | "try_parse" | "decode" | "stringify" | "encode")
@@ -689,6 +765,8 @@ pub(crate) fn module_requires_import(module: &str) -> bool {
     matches!(
         module,
         "fs" | "http"
+            | "math"
+            | "cli"
             | "config"
             | "task"
             | "pg"
@@ -706,6 +784,8 @@ pub(crate) fn is_std_module(module: &str) -> bool {
     matches!(
         module,
         "fs" | "lexer"
+            | "math"
+            | "cli"
             | "parser"
             | "string"
             | "array"

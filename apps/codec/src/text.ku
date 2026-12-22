@@ -1,0 +1,149 @@
+// UTF-8 text only. Ownership of the input moves once. Native push reuses
+// the growing buffer, and bytes.to_str validates the entire result.
+import bytes from "std.bytes"
+
+fn finish(output: [int]): str! {
+    if (output.len() > 65536) fail "decoded text exceeds 65536 bytes"
+    data = bytes.from_array(output)?
+    return data.to_str()
+}
+
+fn Base64Encode(text: str): str! {
+    if (text.byte_len() > 65536) fail "text exceeds 65536 bytes"
+    data = bytes.from_str(text)?
+    alphabet = bytes.from_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")?
+    output: [int] = []
+    pos = 0
+    while (pos < data.len()) {
+        left = data.len() - pos
+        a = data.get(pos)?
+        b = 0
+        c = 0
+        if (left > 1) b = data.get(pos + 1)?
+        if (left > 2) c = data.get(pos + 2)?
+        first = alphabet.get(a / 4)?
+        second = alphabet.get(a % 4 * 16 + b / 16)?
+        third = 61
+        fourth = 61
+        if (left > 1) third = alphabet.get(b % 16 * 4 + c / 64)?
+        if (left > 2) fourth = alphabet.get(c % 64)?
+        output = output.push(first)
+        output = output.push(second)
+        output = output.push(third)
+        output = output.push(fourth)
+        pos += 3
+    }
+    result = bytes.from_array(output)?
+    return result.to_str()
+}
+
+fn sextet(ch: int): int! {
+    if (ch >= 65 && ch <= 90) return ok(ch - 65)
+    if (ch >= 97 && ch <= 122) return ok(ch - 71)
+    if (ch >= 48 && ch <= 57) return ok(ch + 4)
+    if (ch == 43) return ok(62)
+    if (ch == 47) return ok(63)
+    fail "invalid Base64 digit"
+}
+
+fn Base64Decode(text: str): str! {
+    n = text.byte_len()
+    if (n > 87384 || n % 4 != 0) fail "invalid Base64 length"
+    data = bytes.from_str(text)?
+    output: [int] = []
+    pos = 0
+    while (pos < n) {
+        a = sextet(data.get(pos)?)?
+        b = sextet(data.get(pos + 1)?)?
+        third = data.get(pos + 2)?
+        fourth = data.get(pos + 3)?
+        pos += 4
+        output = output.push(a * 4 + b / 16)
+        // '=' may only end the final quartet. Unused low bits must be zero.
+        if (third == 61) {
+            if (pos != n || fourth != 61 || b % 16 != 0) fail "invalid Base64 padding"
+        } else {
+            c = sextet(third)?
+            output = output.push(b % 16 * 16 + c / 4)
+            if (fourth == 61) {
+                if (pos != n || c % 4 != 0) fail "invalid Base64 padding"
+            } else {
+                d = sextet(fourth)?
+                output = output.push(c % 4 * 64 + d)
+            }
+        }
+    }
+    return finish(output)
+}
+
+fn hex_digit(value: int): int {
+    if (value < 10) return value + 48
+    return value + 55
+}
+
+fn nibble(ch: int): int! {
+    if (ch >= 48 && ch <= 57) return ok(ch - 48)
+    if (ch >= 65 && ch <= 70) return ok(ch - 55)
+    if (ch >= 97 && ch <= 102) return ok(ch - 87)
+    fail "invalid hex digit"
+}
+
+fn unreserved(ch: int): bool {
+    if (ch >= 65 && ch <= 90 || ch >= 97 && ch <= 122 || ch >= 48 && ch <= 57) return true
+    return ch == 45 || ch == 46 || ch == 95 || ch == 126
+}
+
+fn encode_hex(text: str, percent: bool): str! {
+    if (text.byte_len() > 65536) fail "text exceeds 65536 bytes"
+    data = bytes.from_str(text)?
+    output: [int] = []
+    for pos in data.len() {
+        b = data.get(pos)?
+        if (percent && unreserved(b)) {
+            output = output.push(b)
+        } else {
+            if (percent) output = output.push(37)
+            // Materialize the digits before push, allowing native in-place growth.
+            high = hex_digit(b / 16)
+            low = hex_digit(b % 16)
+            output = output.push(high)
+            output = output.push(low)
+        }
+    }
+    result = bytes.from_array(output)?
+    return result.to_str()
+}
+
+fn decode_hex(text: str, percent: bool): str! {
+    n = text.byte_len()
+    if (percent && n > 196608) fail "percent input too long"
+    if (!percent && (n > 131072 || n % 2 != 0)) fail "invalid hex length"
+    data = bytes.from_str(text)?
+    output: [int] = []
+    pos = 0
+    while (pos < n) {
+        ch = data.get(pos)?
+        pos += 1
+        if (percent && ch != 37) {
+            // This is URL percent decoding, not form decoding. '+' stays '+'.
+            output = output.push(ch)
+        } else {
+            if (percent) {
+                if (pos + 1 >= n) fail "incomplete percent escape"
+                ch = data.get(pos)?
+                pos += 1
+            }
+            high = nibble(ch)?
+            low = nibble(data.get(pos)?)?
+            pos += 1
+            output = output.push(high * 16 + low)
+        }
+        if (output.len() > 65536) fail "decoded text exceeds 65536 bytes"
+    }
+    return finish(output)
+}
+
+fn HexEncode(text: str): str! { return encode_hex(text, false) }
+fn HexDecode(text: str): str! { return decode_hex(text, false) }
+fn PercentEncode(text: str): str! { return encode_hex(text, true) }
+fn PercentDecode(text: str): str! { return decode_hex(text, true) }

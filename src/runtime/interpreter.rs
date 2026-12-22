@@ -60,6 +60,7 @@ mod cancellation;
 mod http_flight;
 mod http_io;
 mod netpoll;
+mod projected_return;
 
 #[cfg(test)]
 use std::thread;
@@ -510,7 +511,11 @@ impl Interpreter {
         if let Value::Result { ok: false, value } = result {
             return Err(KuError::runtime(
                 format!("unhandled recoverable error: {value}"),
-                entry_span(),
+                // An unhandled Result escapes at main. Its value has no source
+                // provenance; don't point at an unrelated import on line one.
+                self.functions
+                    .get("main")
+                    .map_or_else(entry_span, |main| main.span),
             ));
         }
         Ok(())
@@ -637,7 +642,12 @@ impl Interpreter {
                 } else {
                     value
                 };
-                env.define_parameter(param.name.clone(), value, false, param.span)?;
+                if matches!(&param.ty, Some(crate::ast::TypeName::Custom(ty)) if ty == "HttpRequest")
+                {
+                    env.define_http_request(param.name.clone(), value, param.span)?;
+                } else {
+                    env.define_parameter(param.name.clone(), value, false, param.span)?;
+                }
             }
 
             let result = self.exec_block_with_fallthrough(
@@ -758,7 +768,7 @@ impl Interpreter {
             })?;
             return Ok(Flow::returned(Value::Task(task)));
         }
-        self.call_function_value_direct_flow(call, false)
+        self.call_function_value_direct_flow(call, false, false)
     }
 
     fn call_function_value_direct(
@@ -767,7 +777,7 @@ impl Interpreter {
         declared_async: bool,
     ) -> KuResult<Value> {
         let span = call.span;
-        self.call_function_value_direct_flow(call, declared_async)?
+        self.call_function_value_direct_flow(call, declared_async, false)?
             .into_call_value(span, "function value")
     }
 
@@ -775,6 +785,7 @@ impl Interpreter {
         &mut self,
         call: FunctionValueCall<'_>,
         declared_async: bool,
+        http_entry: bool,
     ) -> KuResult<Flow> {
         if call.depth >= MAX_CALL_DEPTH || self.call_depth >= MAX_CALL_DEPTH {
             #[cfg(feature = "browser")]
@@ -851,7 +862,11 @@ impl Interpreter {
                 } else {
                     value
                 };
-                env.define_parameter(param.clone(), value, false, span)?;
+                if http_entry {
+                    env.define_http_request(param.clone(), value, span)?;
+                } else {
+                    env.define_parameter(param.clone(), value, false, span)?;
+                }
             }
 
             let result = self.exec_block_with_fallthrough(
@@ -1154,7 +1169,15 @@ impl Interpreter {
                 let body = function.body.clone();
                 let capture_names = function_capture_names(function)?;
                 env.check_capture(&capture_names, function.span)?;
-                let captures = env.capture(&capture_names);
+                let mut captures = env.capture(&capture_names);
+                if !function.is_async {
+                    projected_return::remember(
+                        &mut captures,
+                        function.return_type.as_ref(),
+                        &body,
+                        function.span,
+                    )?;
+                }
                 env.define_owned(
                     function.name.clone(),
                     Value::Function {
@@ -1225,8 +1248,11 @@ impl Interpreter {
                 }
                 Err(KuError::runtime(format!("panic: {value}"), *span))
             }
-            Stmt::Return { value, span } => {
-                let value = match value {
+            Stmt::Return {
+                value: source,
+                span,
+            } => {
+                let value = match source {
                     Some(value) => self.eval(value, env, depth)?,
                     None => Value::Null,
                 };
@@ -1234,6 +1260,7 @@ impl Interpreter {
                     return Ok(Flow::fail(value));
                 }
                 value.require_owned_root(*span)?;
+                projected_return::check(source.as_ref(), &value, env)?;
                 Ok(Flow::returned(value))
             }
             Stmt::Print { value, span } => {
@@ -1338,7 +1365,7 @@ impl Interpreter {
                 if self.pending_fail.is_some() {
                     return Ok(Value::Null);
                 }
-                return field_value(&target, name, expr.span);
+                return read_projected_field(env, expr, &target, name);
             }
             ExprKind::Index { target, index } => {
                 self.tick(expr.span)?;
@@ -1350,7 +1377,13 @@ impl Interpreter {
                 if self.pending_fail.is_some() {
                     return Ok(Value::Null);
                 }
-                return eval_index_value(&target, index, expr.span, false);
+                return eval_index_value(
+                    &target,
+                    index,
+                    expr.span,
+                    false,
+                    is_request_projection(env, expr)?,
+                );
             }
             _ => {}
         }
@@ -1510,6 +1543,7 @@ impl Interpreter {
                                             full_name,
                                             std::slice::from_ref(value),
                                             span,
+                                            &self.base_dir,
                                         )
                                     });
                                 }
@@ -1570,7 +1604,18 @@ impl Interpreter {
                     }
                     full_name
                 } else {
-                    let string_transform = matches!(name.as_str(), "trim" | "lower" | "upper");
+                    let string_transform = matches!(
+                        name.as_str(),
+                        "trim"
+                            | "lower"
+                            | "upper"
+                            | "index_of"
+                            | "split"
+                            | "lines"
+                            | "parse_int"
+                            | "parse_float"
+                            | "join"
+                    );
                     if !matches!(
                         name.as_str(),
                         "len" | "byte_len" | "is_empty" | "contains" | "starts_with" | "ends_with"
@@ -1621,7 +1666,7 @@ impl Interpreter {
                 return Ok(Some(Value::Null));
             }
         }
-        eval_readonly_builtin(name, &values, span)
+        eval_readonly_builtin(name, &values, span, &self.base_dir)
     }
 
     fn eval_callable_arguments(
@@ -2359,14 +2404,20 @@ impl Interpreter {
                 self.caller_owners.truncate(previous_observers);
                 result
             }
-            ExprKind::Function { params, body, .. } => {
+            ExprKind::Function {
+                params,
+                return_type,
+                body,
+            } => {
                 let names = closure_capture_names(params, body)?;
                 env.check_capture(&names, expr.span)?;
+                let mut captures = env.capture(&names);
+                projected_return::remember(&mut captures, return_type.as_ref(), body, expr.span)?;
                 Ok(Value::Function {
                     params: params.iter().map(|param| param.name.clone()).collect(),
                     param_modes: params.iter().map(|param| param.mode).collect(),
                     body: body.clone(),
-                    captures: env.capture(&names),
+                    captures,
                     self_name: None,
                     is_async: false,
                 })
@@ -2429,7 +2480,7 @@ impl Interpreter {
                 if self.pending_fail.is_some() {
                     return Ok(Value::Null);
                 }
-                field_value(&target, name, expr.span)
+                read_projected_field(env, expr, &target, name)
             }
             ExprKind::OptionalField { target, name } => {
                 let target = self.eval(target, env, depth)?;
@@ -2611,7 +2662,7 @@ impl Interpreter {
                     return Ok(Value::Null);
                 }
                 return env.with_value(name, target.span, |target| {
-                    eval_index_value(target, index, expr.span, optional_object)
+                    eval_index_value(target, index, expr.span, optional_object, false)
                 });
             }
         }
@@ -2623,7 +2674,13 @@ impl Interpreter {
         if self.pending_fail.is_some() {
             return Ok(Value::Null);
         }
-        eval_index_value(&target, index, expr.span, optional_object)
+        eval_index_value(
+            &target,
+            index,
+            expr.span,
+            optional_object,
+            !optional_object && is_request_projection(env, expr)?,
+        )
     }
 
     fn try_self_array_push(
@@ -2818,80 +2875,94 @@ impl Interpreter {
         match target {
             AssignTarget::Variable(name) => env.assign_owned(name, value, span),
             AssignTarget::Index { .. } | AssignTarget::Field { .. } => {
-                let root = assignment_target_root(target).ok_or_else(|| {
-                    KuError::runtime("assignment target must start with a variable", span)
-                })?;
-                let mut root_value = env.get(&root, span)?;
-                if matches!(root_value, Value::Borrowed(_)) {
-                    return Err(KuError::runtime(
-                        "cannot modify through borrowed parameter",
-                        span,
-                    ));
-                }
-                self.assign_into_target(&mut root_value, target, value, env, depth, span)?;
-                if self.pending_fail.is_some() {
-                    return Ok(());
-                }
-                env.assign_owned(&root, root_value, span)
+                self.update_projection(target, None, value, env, depth, span)
             }
         }
     }
 
-    fn assign_into_target(
+    fn update_projection(
         &mut self,
-        root_value: &mut Value,
         target: &AssignTarget,
-        value: Value,
+        op: Option<BinaryOp>,
+        right: Value,
         env: &mut Env,
         depth: usize,
         span: Span,
     ) -> KuResult<()> {
-        match target {
-            AssignTarget::Variable(_) => {
-                *root_value = value;
-                Ok(())
-            }
-            AssignTarget::Index { target, index } => {
-                let container = self.assign_expr_value_mut(root_value, target, env, depth)?;
-                let index = self.eval(index, env, depth)?;
-                if self.pending_fail.is_some() {
-                    return Ok(());
+        let (base, last) = match target {
+            AssignTarget::Field { target, name } => (target, PathStep::Field(name, span)),
+            AssignTarget::Index { target, index } => (target, PathStep::Index(index, span)),
+            AssignTarget::Variable(_) => unreachable!(),
+        };
+        let mut chain = Vec::new();
+        let mut node = base;
+        let root = loop {
+            match &node.kind {
+                ExprKind::Variable(name) => break name,
+                ExprKind::Index { target, index } => {
+                    chain.push(PathStep::Index(index.as_ref(), node.span));
+                    node = target;
                 }
-                assign_index_value(container, index, value, span)
-            }
-            AssignTarget::Field { target, name } => {
-                let container = self.assign_expr_value_mut(root_value, target, env, depth)?;
-                assign_field_value(container, name, value, span)
-            }
-        }
-    }
-
-    fn assign_expr_value_mut<'a>(
-        &mut self,
-        current: &'a mut Value,
-        expr: &Expr,
-        env: &mut Env,
-        depth: usize,
-    ) -> KuResult<&'a mut Value> {
-        match &expr.kind {
-            ExprKind::Variable(_) => Ok(current),
-            ExprKind::Index { target, index } => {
-                let target = self.assign_expr_value_mut(current, target, env, depth)?;
-                let index = self.eval(index, env, depth)?;
-                if self.pending_fail.is_some() {
-                    return Ok(target);
+                ExprKind::Field { target, name } => {
+                    chain.push(PathStep::Field(name, node.span));
+                    node = target;
                 }
-                index_value_mut(target, index, expr.span)
+                _ => {
+                    return Err(KuError::runtime(
+                        "assignment target must start with a variable",
+                        node.span,
+                    ))
+                }
             }
-            ExprKind::Field { target, name } => {
-                let target = self.assign_expr_value_mut(current, target, env, depth)?;
-                field_value_mut(target, name, expr.span)
+        };
+        // Preserve left-to-right errors. An index callback can mutate the same
+        // binding, so do not retain a snapshot or guard across eval.
+        let mut path = Vec::with_capacity(chain.len());
+        let mut steps = chain
+            .into_iter()
+            .rev()
+            .chain(std::iter::once(last))
+            .peekable();
+        let last = loop {
+            let step = steps.next().expect("projection has a final step");
+            let resolved = match step {
+                PathStep::Field(name, pos) => PathStep::Field(name, pos),
+                PathStep::Index(expr, pos) => {
+                    env.project_mut(root, span, |value| walk_path(value, &path).map(|_| ()))?;
+                    let key = self.eval(expr, env, depth)?;
+                    if self.pending_fail.is_some() {
+                        return Ok(());
+                    }
+                    PathStep::Index(key, pos)
+                }
+            };
+            if steps.peek().is_none() {
+                break resolved;
             }
-            _ => Err(KuError::runtime(
-                "assignment target must start with a variable",
-                expr.span,
-            )),
-        }
+            path.push(resolved);
+        };
+        env.project_mut(root, span, |value| {
+            let container = walk_path(value, &path)?;
+            match last {
+                PathStep::Index(index, _) => {
+                    let new = if let Some(op) = op {
+                        let left = eval_index_value(container, index.clone(), span, false, false)?;
+                        eval_binary(op, left, right, span)?
+                    } else {
+                        right
+                    };
+                    assign_index_value(container, index, new, span)
+                }
+                PathStep::Field(name, _) => {
+                    let new = if let Some(op) = op {
+                        eval_binary(op, field_value(container, name, span)?, right, span)?
+                    } else {
+                        right
+                    };
+                    assign_field_value(container, name, new, span)
+                }
+            }
+        })
     }
 
     fn compound_assign_target(
@@ -2917,57 +2988,7 @@ impl Interpreter {
                 env.assign_owned(name, value, span)
             }
             AssignTarget::Index { .. } | AssignTarget::Field { .. } => {
-                let root = assignment_target_root(target).ok_or_else(|| {
-                    KuError::runtime("assignment target must start with a variable", span)
-                })?;
-                let mut root_value = env.get(&root, span)?;
-                self.compound_assign_into_target(
-                    &mut root_value,
-                    target,
-                    (op, right),
-                    env,
-                    depth,
-                    span,
-                )?;
-                if self.pending_fail.is_some() {
-                    return Ok(());
-                }
-                env.assign_owned(&root, root_value, span)
-            }
-        }
-    }
-
-    fn compound_assign_into_target(
-        &mut self,
-        root_value: &mut Value,
-        target: &AssignTarget,
-        operation: (BinaryOp, Value),
-        env: &mut Env,
-        depth: usize,
-        span: Span,
-    ) -> KuResult<()> {
-        let (op, right) = operation;
-        match target {
-            AssignTarget::Variable(_) => {
-                let left = root_value.clone();
-                *root_value = eval_binary(op, left, right, span)?;
-                Ok(())
-            }
-            AssignTarget::Index { target, index } => {
-                let container = self.assign_expr_value_mut(root_value, target, env, depth)?;
-                let index = self.eval(index, env, depth)?;
-                if self.pending_fail.is_some() {
-                    return Ok(());
-                }
-                let left = eval_index_value(container, index.clone(), span, false)?;
-                let value = eval_binary(op, left, right, span)?;
-                assign_index_value(container, index, value, span)
-            }
-            AssignTarget::Field { target, name } => {
-                let container = self.assign_expr_value_mut(root_value, target, env, depth)?;
-                let left = field_value(container, name, span)?;
-                let value = eval_binary(op, left, right, span)?;
-                assign_field_value(container, name, value, span)
+                self.update_projection(target, Some(op), right, env, depth, span)
             }
         }
     }
@@ -3375,13 +3396,10 @@ impl Interpreter {
             depth: 0,
         };
         let result = self.poll_termination(span).and_then(|()| {
-            if is_async {
-                // The enclosing listener already admitted this request as
-                // a Task. Run that Task's owned body without spawning it again.
-                self.call_function_value_direct(call, true)
-            } else {
-                self.call_function_value(call)
-            }
+            // A listener has admitted exactly one handler. Mark its request
+            // parameter without starting another Task or exporting map tags.
+            self.call_function_value_direct_flow(call, is_async, true)?
+                .into_call_value(span, "function value")
         });
         let timed_out = self.execution_deadline.as_mut().is_some_and(|state| {
             state.poll(Instant::now());
@@ -3884,6 +3902,61 @@ mod finally_tests {
             assert!(interpreter.termination.is_none());
             assert!(interpreter.pending_fail.is_none());
             assert_eq!(interpreter.call_depth, 0);
+        }
+    }
+
+    #[test]
+    fn request_map_defaults_do_not_relax_ordinary_objects() {
+        let span = Span::default();
+        let req = || {
+            http_request_value(
+                ParsedHttpRequest {
+                    keep_alive: false,
+                    method: "GET".into(),
+                    path: "/".into(),
+                    query: HashMap::from([("x".into(), "中".into())]),
+                    headers: HashMap::new(),
+                    body: String::new(),
+                },
+                HashMap::new(),
+            )
+        };
+        let route = |is_async| Value::Function {
+            params: vec!["req".into()],
+            param_modes: vec![ParamMode::Owned],
+            body: body(
+                r#"key = "not_here"
+                return req.query.x + req.query.y + req.params.id + req.headers.h + req.query[key] + req.headers["z"] + req.params["id"]"#,
+            ),
+            captures: Env::new(),
+            self_name: None,
+            is_async,
+        };
+        for is_async in [false, true] {
+            let value = Interpreter::new()
+                .call_http_handler(
+                    route(is_async),
+                    req(),
+                    span,
+                    http_deadline(Duration::from_secs(5)),
+                )
+                .unwrap();
+            assert_eq!(value, Value::String("中".into()));
+        }
+        for (source, message) in [
+            ("return req.query.y", "object has no field"),
+            (r#"return req.query["y"]"#, "object has no key"),
+        ] {
+            let mut env = Env::new();
+            env.define_parameter("req".into(), req(), false, span)
+                .unwrap();
+            let result = Interpreter::new().exec_block_with_fallthrough(
+                &body(source),
+                &mut env,
+                0,
+                Flow::Continue,
+            );
+            assert!(matches!(result, Err(e) if e.message.contains(message)));
         }
     }
 
@@ -5152,17 +5225,22 @@ fn assignment_root(expr: &Expr) -> Option<String> {
     }
 }
 
-fn assignment_target_root(target: &AssignTarget) -> Option<String> {
-    match target {
-        AssignTarget::Variable(name) => Some(name.clone()),
-        AssignTarget::Index { target, .. } | AssignTarget::Field { target, .. } => {
-            assignment_expr_root(target)
-        }
-    }
+enum PathStep<'a, I> {
+    Field(&'a str, Span),
+    Index(I, Span),
 }
 
-fn assignment_expr_root(expr: &Expr) -> Option<String> {
-    assignment_expr_root_name(expr).map(str::to_owned)
+fn walk_path<'a>(
+    mut value: &'a mut Value,
+    path: &[PathStep<'_, Value>],
+) -> KuResult<&'a mut Value> {
+    for step in path {
+        value = match step {
+            PathStep::Index(key, span) => index_value_mut(value, key, *span)?,
+            PathStep::Field(name, span) => field_value_mut(value, name, *span)?,
+        };
+    }
+    Ok(value)
 }
 
 fn assignment_expr_root_name(expr: &Expr) -> Option<&str> {
@@ -5224,11 +5302,22 @@ fn readonly_length(value: &Value, name: &str) -> Option<Value> {
 
 fn readonly_dotted_name(module: &str, method: &str) -> Option<&'static str> {
     Some(match (module, method) {
+        ("fs", "size") => "fs.size",
+        ("fs", "modified_unix") => "fs.modified_unix",
+        ("fs", "is_file") => "fs.is_file",
+        ("fs", "is_dir") => "fs.is_dir",
+        ("fs", "exists") => "fs.exists",
         ("string", "len") => "string.len",
         ("string", "byte_len") => "string.byte_len",
         ("string", "contains") => "string.contains",
         ("string", "starts_with") => "string.starts_with",
         ("string", "ends_with") => "string.ends_with",
+        ("string", "split") => "string.split",
+        ("string", "lines") => "string.lines",
+        ("string", "parse_float") => "string.parse_float",
+        ("string", "parse_int") => "string.parse_int",
+        ("string", "index_of") => "string.index_of",
+        ("array", "join") => "array.join",
         ("string", "trim") => "string.trim",
         ("string", "lower") => "string.lower",
         ("string", "upper") => "string.upper",
@@ -5263,7 +5352,25 @@ fn readonly_string_predicate(
     }))
 }
 
-fn eval_readonly_builtin(name: &str, values: &[Value], span: Span) -> KuResult<Option<Value>> {
+fn eval_readonly_builtin(
+    name: &str,
+    values: &[Value],
+    span: Span,
+    base_dir: &std::path::Path,
+) -> KuResult<Option<Value>> {
+    if matches!(name, "array.join" | "string.split" | "string.index_of") {
+        expect_runtime_arg_count(name, values.len(), 2, span)?;
+        return values[0].with_read(span, |first| {
+            values[1].with_read(span, |second| {
+                if name == "array.join" {
+                    stdlib::array::join(first, second, span).map(Some)
+                } else {
+                    stdlib::string::search_or_split(&name["string.".len()..], first, second, span)
+                        .map(Some)
+                }
+            })
+        });
+    }
     let count = if matches!(
         name,
         "string.contains" | "string.starts_with" | "string.ends_with"
@@ -5274,6 +5381,13 @@ fn eval_readonly_builtin(name: &str, values: &[Value], span: Span) -> KuResult<O
     };
     expect_runtime_arg_count(name, values.len(), count, span)?;
     values[0].with_read(span, |first| {
+        if let Some(method) = name.strip_prefix("fs.") {
+            #[cfg(feature = "browser")]
+            if crate::browser::active() {
+                return Err(crate::browser::unsupported("fs", span));
+            }
+            return stdlib::fs::eval(method, std::slice::from_ref(first), span, base_dir);
+        }
         if let Some(method) = name.strip_prefix("string.") {
             if count == 2 {
                 return values[1].with_read(span, |second| {
@@ -5369,6 +5483,7 @@ fn eval_index_value(
     index: Value,
     span: Span,
     optional_object: bool,
+    request_map: bool,
 ) -> KuResult<Value> {
     if let Value::Borrowed(view) = target {
         return view.with_read(span, |target| {
@@ -5394,7 +5509,7 @@ fn eval_index_value(
             // Missing keys, bounds errors and string character reads preserve
             // the original structured errors without cloning a valid element.
             index.with_read(span, |index| {
-                eval_index_value(target, index.clone(), span, optional_object)
+                eval_index_value(target, index.clone(), span, optional_object, request_map)
             })
         });
     }
@@ -5496,6 +5611,7 @@ fn eval_index_value(
                     "missing_key",
                     format!("missing object key: {key}"),
                 )),
+                None if request_map => Ok(Value::String(String::new())),
                 None => Err(KuError::runtime(format!("object has no key '{key}'"), span)),
             }
         }
@@ -5545,7 +5661,11 @@ fn assign_index_value(target: &mut Value, index: Value, value: Value, span: Span
     Ok(())
 }
 
-fn index_value_mut(target: &mut Value, index: Value, span: Span) -> KuResult<&mut Value> {
+fn index_value_mut<'a>(
+    target: &'a mut Value,
+    index: &Value,
+    span: Span,
+) -> KuResult<&'a mut Value> {
     match target {
         Value::Array(values) => {
             let Value::Int(index) = index else {
@@ -5557,10 +5677,10 @@ fn index_value_mut(target: &mut Value, index: Value, span: Span) -> KuResult<&mu
                     span,
                 ));
             };
-            if index < 0 || index as usize >= values.len() {
+            if *index < 0 || *index as usize >= values.len() {
                 return Err(KuError::runtime("array index out of bounds", span));
             }
-            Ok(&mut values[index as usize])
+            Ok(&mut values[*index as usize])
         }
         Value::Object(fields) => {
             let Value::String(key) = index else {
@@ -5573,7 +5693,7 @@ fn index_value_mut(target: &mut Value, index: Value, span: Span) -> KuResult<&mu
                 ));
             };
             fields
-                .get_mut(&key)
+                .get_mut(key)
                 .ok_or_else(|| KuError::runtime(format!("object has no key '{key}'"), span))
         }
         other => Err(KuError::runtime(
@@ -5629,6 +5749,38 @@ fn assign_field_value(target: &mut Value, name: &str, value: Value, span: Span) 
             span,
         )),
     }
+}
+
+// The HTTP contract covers dot and bracket reads of the three request
+// maps. Strict object indexing, object[key]?, get_or and writes keep their
+// existing semantics, including for user objects with the same field names.
+fn is_request_projection(env: &Env, expr: &Expr) -> KuResult<bool> {
+    let map = match &expr.kind {
+        ExprKind::Index { target, .. } | ExprKind::Field { target, .. } => target,
+        _ => return Ok(false),
+    };
+    if let ExprKind::Field { target, name } = &map.kind {
+        if matches!(name.as_str(), "params" | "query" | "headers") {
+            if let ExprKind::Variable(binding) = &target.kind {
+                return env.is_http_request(binding, expr.span);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn read_projected_field(env: &Env, expr: &Expr, target: &Value, name: &str) -> KuResult<Value> {
+    field_value(target, name, expr.span).or_else(|error| {
+        if is_request_projection(env, expr)?
+            && target.with_read(expr.span, |value| {
+                Ok(matches!(value, Value::Object(fields) if !fields.contains_key(name)))
+            })?
+        {
+            Ok(Value::String(String::new()))
+        } else {
+            Err(error)
+        }
+    })
 }
 
 fn field_value(target: &Value, name: &str, span: Span) -> KuResult<Value> {
@@ -8504,9 +8656,20 @@ mod collection_tests {
 
     #[test]
     fn readonly_runtime_routes_match_the_borrow_metadata() {
-        for module in ["string", "array", "json"] {
+        for module in ["string", "array", "json", "fs"] {
             for method in [
                 "len",
+                "join",
+                "split",
+                "index_of",
+                "lines",
+                "parse_int",
+                "parse_float",
+                "size",
+                "modified_unix",
+                "is_file",
+                "is_dir",
+                "exists",
                 "byte_len",
                 "is_empty",
                 "contains",

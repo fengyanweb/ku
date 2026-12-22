@@ -1,0 +1,23 @@
+import { cli } from "std"
+import { Parse, Preview, Apply } from "organize"
+
+fn main(): null! {
+    args = cli.args()?
+    if (args.len() == 0 || args[0] == "--help") {
+        println("file-organizer scan SOURCE [--type jpg,png,-]")
+        println("file-organizer copy SOURCE EXISTING_DEST [--type EXT,...] [--prefix TEXT] [--apply]")
+        println("file-organizer rename SOURCE --prefix TEXT [--type EXT,...] [--apply]")
+        println("Default preview only. Recurse into real directories. '-' matches files with no extension.")
+        return ok(null)
+    }
+    opt = Parse(args)?
+    plan = Preview(opt)?
+    for i in plan.files.len() println(json.encode(plan.files[i])?)
+    for j in plan.byType.len() println(json.encode(plan.byType[j])?)
+    println(json.encode({action: opt.action.clone(), scanned: plan.scanned, matched: plan.files.len(), bytes: plan.bytes, conflicts: plan.conflicts, preview: !opt.apply})?)
+    if (opt.apply) {
+        Apply(plan, opt.action == "copy")?
+        println(json.encode({completed: plan.files.len()})?)
+    }
+    return ok(null)
+}

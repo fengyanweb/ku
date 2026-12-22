@@ -1,0 +1,6 @@
+// MINSTD with explicit state. For repeatable test data, never for secrets.
+// 48271 * (2^31 - 2) fits a Ku int without overflow.
+fn NextSeed(seed: int): int! {
+    if (seed < 1 || seed >= 2147483647) fail "seed must be within 1..2147483646"
+    return ok((seed * 48271) % 2147483647)
+}

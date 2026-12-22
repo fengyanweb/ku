@@ -1,0 +1,122 @@
+// No detached tasks. A named child must be immediately awaited and its
+// checked result consumed. Preserve nested argument evaluation order.
+import { Op } from "./numeric.ku"
+import { Fits, Lookup, TypeAt } from "./products_types.ku"
+import { ClientState, ClientType, ClientResult, ClientBind, ClientMember, ClientNote, ClientPlace } from "./http_async_types.ku"
+import { ClientExpr } from "./http_async_expr.ku"
+
+fn awaitChild(seed:ClientState,&ops:[Op],at:int,depth:int):ClientState! {
+    s=seed
+    if (ops[at].args.len()!=1) fail "task http expected one child"
+    call=ops[at].args[0]
+    if (ops[call].kind!="Call" || ops[call].args.len()==0) fail "task http expected child call"
+    callee=ops[call].args[0]
+    child=Lookup(ops,ops[callee].text)
+    if (ops[callee].kind!="Variable" || child<0 || child>=s.task || ops[child].kind!="AsyncFunction" ||
+        ops[child].text=="main") fail "task http expected earlier async child"
+    result=ClientResult(ops,child)?
+    if (ops[call].args.len()!=ops[child].args.len()) fail "task http child arity"
+    for k in ops[call].args.len()-1 {
+        p=ops[child].args[k]
+        arg=ops[call].args[k+1]
+        expected=ClientType(ops,ops[p].args[0],child)?
+        if (ops[arg].kind=="TryUnwrap") {
+            if (s.handler>=0) fail "task http nested catch suspension"
+            s=ClientChecked(s,ops,arg,depth+1)?
+        } else s=ClientExpr(s,ops,arg,true,0)?
+        if (!Fits(expected,s.ty)) fail "task http child argument type"
+        s=ClientNote(s,arg,p,"argument",expected)?
+    }
+    s=ClientNote(s,call,child,"task.call","Task<"+result.clone()+"!>")?
+    s=ClientNote(s,at,call,"await",result.clone()+"!")?
+    s.ty=result
+    return ok(s)
+}
+
+fn checkedBuiltin(seed:ClientState,&ops:[Op],call:int):ClientState! {
+    s=seed
+    if (ops[call].kind!="Call" || ops[call].args.len()!=2) fail "task http checked call arity"
+    method=ops[call].args[0]
+    if (ops[method].kind!="Field" || ops[method].args.len()!=1) fail "task http missing await"
+    ns=ops[method].args[0]
+    if (ops[ns].kind!="Variable") fail "task http expected namespace"
+    arg=ops[call].args[1]
+    if (ops[ns].text=="http" && ops[method].text=="request") {
+        // Ku's HttpRequestObject borrows the bound KuValue until ready.
+        if (ops[arg].kind!="Variable") fail "task http expected bound config"
+        s=ClientPlace(s,ops,arg,false)?
+        if (s.ty!="#config") fail "task http expected config"
+        s=ClientNote(s,call,arg,"http.request.object","HttpResponse!")?
+        s.ty="HttpResponse"
+    } else if (ops[ns].text=="time" && ops[method].text=="sleep") {
+        s=ClientExpr(s,ops,arg,false,0)?
+        if (s.ty!="int") fail "task http sleep duration"
+        s=ClientNote(s,call,arg,"time.sleep","null!")?
+        s.ty="null"
+    } else fail "task http unknown checked builtin"
+    return ok(s)
+}
+
+fn ClientChecked(seed:ClientState,&ops:[Op],i:int,depth:int):ClientState! {
+    s=seed
+    if (depth>=16 || ops[i].kind!="TryUnwrap" || ops[i].args.len()!=1 ||
+        ops[s.scope].kind=="FunctionExpr") fail "task http expected checked suspension"
+    inner=ops[i].args[0]
+    if (ops[inner].kind=="Await") s=awaitChild(s,ops,inner,depth)?
+    else s=checkedBuiltin(s,ops,inner)?
+    ty=s.ty.clone()
+    return ClientNote(s,i,inner,"propagate",ty)
+}
+
+fn ClientUnpack(seed:ClientState,&ops:[Op],i:int):ClientState! {
+    s=seed
+    args=ops[i].args.clone()
+    if (args.len()<3) fail "task http expected rest destructuring"
+    rhs=args[args.len()-1]
+    if (ops[rhs].kind!="Variable") fail "task http expected owned record"
+    s=ClientPlace(s,ops,rhs,true)?
+    ty=s.ty.clone()
+    decl=Lookup(ops,ty)
+    if (decl<0 || ops[decl].kind!="Struct") fail "task http expected record"
+    keys:[str]=[]
+    for k in args.len()-2 {
+        item=args[k]
+        if (ops[item].kind!="ObjectDestructureBinding" || ops[item].args.len()!=1)
+            fail "task http invalid destructuring"
+        id=ops[item].args[0]
+        if (ops[id].kind!="ObjectDestructureLocal") fail "task http invalid field binding"
+        name=ops[item].text.clone()
+        for older in keys.clone() {
+            if (name==older) fail "task http repeated destructuring key"
+        }
+        field=ClientMember(ops,ty,name)?
+        keys=keys.push(name)
+        s=ClientBind(s,ops,id,item,field,[])?
+    }
+    rest=args[args.len()-2]
+    if (ops[rest].kind!="ObjectDestructureRest") fail "task http missing rest"
+    return ClientBind(s,ops,rest,rhs,ty,keys)
+}
+
+// Only the synchronous, nullary, read-only predicate form. Its captures
+// remain protected until this task exits, including across time.sleep.
+fn ClientClosure(seed:ClientState,&ops:[Op],i:int):ClientState! {
+    s=seed
+    if (ops[i].args.len()!=2) fail "task http expected closure declaration"
+    typeId=ops[i].args[0]
+    expr=ops[i].args[1]
+    if (ops[typeId].kind!="TypeFunction" || ops[typeId].args.len()!=1 ||
+        ops[ops[typeId].args[0]].kind!="TypeName" || TypeAt(ops,typeId,"","")?!="fn():bool")
+        fail "task http expected boolean predicate"
+    if (ops[expr].kind!="FunctionExpr" || ops[expr].args.len()!=0 || ops[expr].body.len()!=1 ||
+        ops[expr].other.len()!=0) fail "task http expected simple closure"
+    ret=ops[expr].body[0]
+    if (ops[ret].kind!="Return" || ops[ret].args.len()!=1) fail "task http closure return"
+    s.scope=expr
+    s=ClientExpr(s,ops,ops[ret].args[0],false,0)?
+    if (s.ty!="bool") fail "task http closure result type"
+    s=ClientNote(s,ret,ops[ret].args[0],"return.sync","bool")?
+    s.scope=s.task
+    s=ClientNote(s,expr,ret,"closure","fn():bool")?
+    return ClientBind(s,ops,i,expr,"fn():bool",[])
+}

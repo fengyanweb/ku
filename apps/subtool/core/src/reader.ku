@@ -1,0 +1,147 @@
+import { Clock } from "./clock.ku"
+
+struct Cue {
+    start: int
+    stop: int
+    body: str
+    identifier: str
+    settings: str
+    hasSpacer: bool
+}
+
+struct Document {
+    cues: [Cue]
+    vtt: bool
+}
+
+struct Timing {
+    start: int
+    stop: int
+    settings: str
+}
+
+fn linesOf(text: str): [str]! {
+    if (text.byte_len() > 1000000) fail "input exceeds 1000000 UTF-8 bytes"
+    value = json.parse("\"\\u0000\"")?
+    nul = value.as_str()?
+    if (text.contains(nul)) fail "NUL is not valid subtitle text"
+    crlf = text.replace("\r\n", "\n")
+    chars = crlf.replace("\r", "\n").chars()
+    lines: [str] = []
+    line = ""
+    for i in chars.len() {
+        if (chars[i] == "\n") {
+            if (lines.len() >= 65536) fail "input exceeds 65536 lines"
+            lines = lines.push(line)
+            line = ""
+        } else if (i != 0 || chars[i] != "﻿") {
+            line += chars[i].clone()
+        }
+    }
+    if (line != "") {
+        if (lines.len() >= 65536) fail "input exceeds 65536 lines"
+        lines = lines.push(line)
+    }
+    return ok(lines)
+}
+
+fn timing(text: str, vtt: bool, line: int): Timing! {
+    prefix = "line " + str(line) + ": "
+    if (text.byte_len() > 1024) fail prefix + "cue timing too long"
+    chars = text.chars()
+    fields: [str] = []
+    part = ""
+    settings = ""
+    for i in chars.len() {
+        ch = chars[i].clone()
+        if (fields.len() == 3) {
+            settings += ch
+        } else if (ch == " " || ch == "\t") {
+            if (part != "") {
+                fields = fields.push(part)
+                part = ""
+            }
+        } else {
+            part += ch
+        }
+    }
+    if (part != "") fields = fields.push(part)
+    if (fields.len() != 3 || fields[1] != "-->") fail prefix + "expected start --> end"
+    if (settings.contains("-->")) fail prefix + "invalid cue settings"
+    if (!vtt && settings != "") fail prefix + "SRT positioning metadata is unsupported"
+    start = Clock(fields[0].clone(), vtt, line)?
+    stop = Clock(fields[2].clone(), vtt, line)?
+    if (stop <= start) fail prefix + "end must be later than start"
+    return ok(Timing { start: start, stop: stop, settings: settings })
+}
+
+fn Read(text: str): Document! {
+    endsLine = text.ends_with("\n") || text.ends_with("\r")
+    lines = linesOf(text)?
+    n = lines.len()
+    if (n == 0) fail "line 1: missing subtitle data"
+    vtt = lines[0].starts_with("WEBVTT")
+    pos = 0
+    if (vtt) {
+        if (n == 1 && !endsLine) fail "line 1: truncated WebVTT header"
+        if (lines[0].trim() != "WEBVTT") fail "line 1: WebVTT header metadata is unsupported"
+        if (n > 1 && lines[1].trim() != "") fail "line 2: expected a blank line after WEBVTT"
+        pos = 1
+    }
+    cues: [Cue] = []
+    while (pos < n) {
+        if (lines[pos].trim() == "") {
+            pos += 1
+            continue
+        }
+        identifier = ""
+        line = pos + 1
+        if (vtt) {
+            if (!lines[pos].contains("-->")) {
+                identifier = lines[pos].clone()
+                if (identifier == "NOTE" || identifier.starts_with("NOTE ") || identifier.starts_with("NOTE\t") || identifier == "STYLE" || identifier == "REGION") {
+                    fail "line " + str(line) + ": WebVTT NOTE, STYLE or REGION metadata is unsupported"
+                }
+                pos += 1
+            }
+        } else {
+            digits = lines[pos].trim().chars()
+            for j in digits.len() {
+                if (!"0123456789".contains(digits[j])) fail "line " + str(line) + ": expected SRT sequence number"
+            }
+            pos += 1
+        }
+        if (pos >= n) fail "line " + str(line) + ": missing cue timing"
+        stamp = timing(lines[pos].trim(), vtt, pos + 1)?
+        pos += 1
+        body = ""
+        // Only an empty WebVTT line separates cues. A whitespace-only
+        // text line has to survive extraction and same-format operations.
+        hasSpacer = false
+        visible = false
+        while (pos < n && lines[pos] != "") {
+            if (lines[pos].trim() == "") {
+                if (!vtt) break
+                hasSpacer = true
+            } else {
+                visible = true
+            }
+            if (lines[pos].contains("-->")) fail "line " + str(pos + 1) + ": unexpected arrow; missing blank line?"
+            if (body != "") body += "\n"
+            body += lines[pos].clone()
+            pos += 1
+        }
+        if (!visible) fail "line " + str(pos) + ": missing cue text"
+        cue = Cue {
+            start: stamp.start,
+            stop: stamp.stop,
+            body: body,
+            identifier: identifier,
+            settings: stamp.settings.clone(),
+            hasSpacer: hasSpacer
+        }
+        cues = cues.push(cue)
+    }
+    if (!vtt && cues.len() == 0) fail "line 1: missing subtitle data"
+    return ok(Document { cues: cues, vtt: vtt })
+}

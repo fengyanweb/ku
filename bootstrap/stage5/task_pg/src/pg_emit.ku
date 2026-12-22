@@ -1,0 +1,115 @@
+// These functions lower individual checked effects only. The enclosing Task
+// still owns scheduling, pending/cleanup state, capture and error dispatch.
+import { Op } from "./numeric.ku"
+import { PgServiceFacts, PgFact } from "./pg_service.ku"
+import { PgParents } from "./pg_tree.ku"
+import { PgParameter } from "./pg_arguments.ku"
+import { PgBytes, PgStatic, PgOperandFor, PgClientCode, PgReadCode } from "./pg_operands.ku"
+
+fn pgPut(&kind:str,expression:str,task:bool):str! {
+    if (kind=="move" || kind=="literal") {
+        if (task) return ok("    dst->data[dst->len++] = "+expression+";\n")
+        return ok("    cells[i++] = "+expression+";\n")
+    }
+    if (!task) {
+        if (kind=="clone") return ok("    cells[i++] = ku_string_clone("+expression+");\n")
+        if (kind=="convert") return ok("    cells[i++] = ku_string_from_int("+expression+");\n")
+        fail "pg unsound sync transfer"
+    }
+    body=""
+    if (kind=="clone") {
+        body="    status=ku_task_host_clone_string(host,"+expression+",&dst->data[dst->len]);\n"
+    } else if (kind=="convert") {
+        body="    { char text[21]; int n=snprintf(text,sizeof(text),\"%lld\",(long long)"+expression+");\n"
+            +"      if (n<0 || (size_t)n>=sizeof(text)) { status=KU_TASK_DRIVER_INVALID_ARGUMENT; }\n"
+            +"      else status=ku_task_host_concat_string(host,(KuString){(uint8_t*)text,(size_t)n,0,KU_STRING_STATIC},"
+            +"(KuString){0},&dst->data[dst->len]); }\n"
+    } else fail "pg unsound task transfer"
+    return ok(body+"    if (status!=KU_TASK_DRIVER_OK) {\n"
+        +"        ku_array_drop_str(dst);\n"
+        +"        uint32_t unwind=host->reconcile_charge(host->allocation_context);\n"
+        +"        return unwind==KU_TASK_DRIVER_OK ? status : unwind;\n"
+        +"    }\n    ++dst->len;\n")
+}
+
+// Allocate into an empty, live frame slot before the first metered clone.
+// At each reconciliation its capacity and initialized prefix are visible.
+// The caller drops this slot only after completion or quiescent cancellation.
+fn pgPrepare(&ops:[Op],&up:[int],call:int,task:bool):str! {
+    array=ops[call].args[2]
+    count=ops[array].args.len()
+    if (count>96) fail "pg parameter helper arity limit"
+    args=""
+    body=""
+    if (task) args="KuTaskAdapterHostV1 *host, KuArray_str *dst"
+    for n in ops[array].args.clone() {
+        kind=PgParameter(ops,up,n)?
+        item=PgOperandFor(ops,n,kind)?
+        if (item.argument!="") {
+            if (args!="") args+=", "
+            args+=item.argument
+        }
+        body+=item.declarations+pgPut(kind,item.expression,task)?
+        if (body.byte_len()>2097152) fail "pg generated source limit"
+    }
+    name="ku_stage_pg_prepare_"+str(call)
+    size=str(count)+"u"
+    if (task) {
+        return ok("static inline uint32_t "+name+"("+args+") {\n"
+            +"    if (!dst || dst->data || dst->len || dst->capacity) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n"
+            +"    void *storage=NULL;\n"
+            +"    uint32_t status=ku_task_host_allocate_array(host,"+size.clone()+",sizeof(KuString),&storage);\n"
+            +"    if (status!=KU_TASK_DRIVER_OK) return status;\n"
+            +"    *dst=(KuArray_str){0,storage,"+size+"};\n"+body+"    return KU_TASK_DRIVER_OK;\n}\n")
+    }
+    if (args=="") args="void"
+    code="static inline KuArray_str "+name+"("+args+") {\n"
+    if (count==0) return ok(code+"    return (KuArray_str){0};\n}\n")
+    return ok(code+"    KuString cells["+size.clone()+"]; size_t i=0;\n"+body
+        +"    return ku_array_make_str("+size+",cells);\n}\n")
+}
+
+fn pgQueryCode(&ops:[Op],&up:[int],&site:PgFact):str! {
+    call=site.node
+    sql=ops[call].args[1]
+    name="ku_stage_pg_query_"+str(call)
+    literal=PgBytes(sql,ops[sql].text)?
+    code=pgPrepare(ops,up,call,site.suspended)?
+    if (site.suspended) {
+        code+="static inline uint32_t "+name
+            +"(KuTaskAdapterHostV1 *host, KuTaskPgCapture client, KuArray_str args, KuResult_pg_result *out) {\n"
+            +literal+"    return ku_task_host_pg_query(host,client,"+PgStatic(sql)+",args,out);\n}\n"
+    } else {
+        code+="static inline KuResult_pg_result "+name+"(KuPgClient *client, KuArray_str args) {\n"
+            +literal+"    return ku_pg_client_query(client,"+PgStatic(sql)+",args);\n}\n"
+    }
+    condition="*slot!=NULL"
+    replace=""
+    if (site.action=="query.replace") {
+        condition="*slot==NULL || *slot==incoming->value"
+        replace="    ku_drop_pg_result(slot);\n"
+    }
+    // An error still belongs to the caller's checked shell and its catch edge.
+    // A newly ready owner cannot be delivered twice or alias the old result.
+    return ok(code+"static inline bool ku_stage_pg_take_"+str(call)+"(KuPgResult **slot, KuResult_pg_result *incoming) {\n"
+        +"    if (!slot || !incoming || !incoming->ok || !incoming->value || slot==&incoming->value || "
+        +condition+") return false;\n"+replace
+        +"    *slot=ku_result_take_pg_result(incoming); return true;\n}\n")
+}
+
+fn PgServiceCode(&ops:[Op]):str! {
+    facts=PgServiceFacts(ops)?
+    up=PgParents(ops)?
+    code=""
+    for i in facts.len() {
+        if (facts[i].action=="client") code+=PgClientCode(ops,facts[i].node,facts[i].source)?
+        else if (facts[i].action=="query" || facts[i].action=="query.replace") {
+            code+=pgQueryCode(ops,up,facts[i])?
+        } else if (!facts[i].action.starts_with("param.")) {
+            task=ops[facts[i].procedure].kind=="AsyncFunction"
+            code+=PgReadCode(ops,facts[i].node,facts[i].action,task)?
+        }
+        if (code.byte_len()>2097152) fail "pg generated source limit"
+    }
+    return ok(code)
+}

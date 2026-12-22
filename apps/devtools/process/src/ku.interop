@@ -1,0 +1,3 @@
+kind = "rust"
+manifest = "rust/Cargo.toml"
+native = "bindings.interop"

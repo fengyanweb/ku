@@ -1,0 +1,168 @@
+--- a/bootstrap/semantics/guarded_struct_c.ku
++++ b/bootstrap/semantics/guarded_struct_c.ku
+@@ -397,6 +397,7 @@
+     text += payload_cleanup.clone()
+     if (appends) { text += "    int append_status = KU_STRUCT_ARRAY_OK;\n" }
+     allocation = calls_append || body.uses_clone || body.uses_int_snapshot || body.element_clones.len() > 0
++        || body.drops.contains("ku_ob_drop(&")
+     if (allocation) { text += "    bool out_of_memory = false;\n" }
+     if (array_checks) { text += "    bool invalid_array = false;\n" }
+     if (calls_append) { text += "    const char *captured_array_failure = NULL;\n" }
+@@ -425,10 +426,7 @@
+     }
+     if (appends) {
+         text += "    if (append_status != KU_STRUCT_ARRAY_OK) {\n"
+-            + "        const char *message = \"invalid struct array ownership\\n\";\n"
+-            + "        if (append_status == KU_STRUCT_ARRAY_CAPACITY) message = \"array allocation is too large\\n\";\n"
+-            + "        if (append_status == KU_STRUCT_ARRAY_OOM) message = \"array allocation failed\\n\";\n"
+-            + "        fputs(message, stderr); exit(EXIT_FAILURE);\n    }\n"
++            + "        const char *message = \"invalid struct array ownership\\n\";\n        if (append_status == KU_STRUCT_ARRAY_CAPACITY) message = \"array allocation is too large\\n\";\n        if (append_status == KU_STRUCT_ARRAY_OOM) message = \"array allocation failed\\n\";\n        fputs(message, stderr); exit(EXIT_FAILURE);\n    }\n"
+     }
+     if (body.uses_str_view) { text += "    if (invalid_str) { fputs(\"invalid str view\\n\", stderr); exit(EXIT_FAILURE); }\n" }
+     if (body.uses_struct_view) { text += "    if (invalid_struct_view) { fputs(\"invalid struct view\\n\", stderr); exit(EXIT_FAILURE); }\n" }
+--- a/bootstrap/semantics/link_plan_c.ku
++++ b/bootstrap/semantics/link_plan_c.ku
+@@ -367,7 +367,7 @@
+ }
+
+ fn LinkedNullOwner(&binding: TypeNameBinding): bool {
+-    return binding.declaration_kind == "Struct" || binding.declaration_kind == "CaughtError" || binding.declaration_kind == "NullableRecordViewReader"
++    return binding.declaration_kind == "LocalIntMap" || binding.declaration_kind == "Struct" || binding.declaration_kind == "CaughtError" || binding.declaration_kind == "NullableRecordViewReader"
+         || binding.declaration_kind == "UnitEnum"
+         || binding.declaration_kind == "Builtin" && (binding.name == "str" || binding.name == "bytes")
+         || LinkedNullOwnedArray(binding) || LinkedScalarArrayOwner(binding)
+@@ -502,12 +502,14 @@
+
+ fn HasLinkedIntCountGuard(&body: LinkedNullState): bool {
+     // Only count lowering declares this generated local.
+-    if (body.declarations.contains("bool invalid_int_count = false;")) { return true }
+-    return false
++    return body.declarations.contains("bool invalid_int_count = false;")
+ }
+
+ fn LinkedCPrelude(&body: LinkedNullState, guards: str): str {
+     text = ProjectionHeaders(true, body.drops.contains("ku_projection_string_drop") || body.owning_strings) + guards
++    if (body.drops.contains("ku_ob_drop(&")) {
++        text += "#define KU_OB_LINKED 1\n#include \"objects.h\"\n#undef KU_OB_LINKED\n"
++    }
+     if (HasLinkedArrayCarrier(body.carriers) || body.element_clones.len() > 0 || body.uses_str_array || body.uses_str_view || body.uses_struct_view || body.uses_print || HasLinkedIntCountGuard(body)) {
+         text += "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+     }
+--- a/bootstrap/semantics/linked_member_ownership.ku
++++ b/bootstrap/semantics/linked_member_ownership.ku
+@@ -12,6 +12,7 @@
+ import { LinkedNullBinding, LinkedNullExpression, LinkedNullFunction, LinkedNullIntArrayOwner, LinkedNullOwnedArray, LinkedNullOwner, LinkedNullReadableArray, LinkedReadonlyExpression, LinkedRecordFields, LinkedNullSlot, LinkedNullState, LinkedNullValue, LinkedSlotOwnershipMatches } from "./link_plan_c.ku"
+
+ fn LinkedNullDropC(&layouts: [StructLayout], &owning_layouts: [StructLayout], &ty: TypeNameBinding, &name: str): str {
++    if (ty.declaration_kind == "LocalIntMap") { return "    ku_ob_drop(&" + name.clone() + ");\n" }
+     if (ty.declaration_kind == "OwnedStringArray") { return "    ku_managed_source_drop(&" + name.clone() + ");\n" }
+     if (ty.declaration_kind == "NullableRecordViewReader") { return "    ku_projection_string_drop(&" + name.clone() + ".capture);\n" }
+     if (ty.declaration_kind == "CaughtError") {
+@@ -52,8 +53,7 @@
+         && value.ty.declaration_kind == "OwnedStringArray" && value.slot > 0 && !value.borrowed) {
+         return ok("&(" + value.text.clone() + ")")
+     }
+-    if (MatchesLinkedIntArrayOwner(parameter, value.ty)) { return ok("&(" + value.text.clone() + ")") }
+-    if (MatchesLinkedStructArrayOwner(parameter, value.ty)) {
++    if (MatchesLinkedIntArrayOwner(parameter, value.ty) || MatchesLinkedStructArrayOwner(parameter, value.ty)) {
+         return ok("&(" + value.text.clone() + ")")
+     }
+     RejectLayout("linked_argument_type", "expected a matching stable source for the View argument", value.ty.span.clone())?
+--- a/bootstrap/semantics/linked_null_c.ku
++++ b/bootstrap/semantics/linked_null_c.ku
+@@ -1,18 +1,19 @@
++import { ArrayOwnerAt, BindDictionaryLocal, DictionaryPredicate, SetDictionaryTarget } from "./project_manifest.ku"
+ import { LinkedSlotPrefix } from "./scalar_project_c.ku"
+ import { FinishLinkedOwnedReader, LinkedRetainedViewPlan, PlanLinkedRetainedView, ReadLinkedOwnedReader } from "./linked_nullable_reader_c.ku"
+ import { LinkedCharacterSource } from "./struct_string_calls.ku"
+ import { LowerLinkedLocalAlias, RegisterLinkedLocalRead } from "./linked_array_fields_c.ku"
+ import { ReadLinkedProtectedTail, RequireLinkedMutableBinding } from "./call_contracts.ku"
+ import { CheckLinkedLocalFunctionName, BeginLinkedFinally } from "./linked_parameters_c.ku"
+-import { OpenLinkedForLoop, OpenLinkedConditionalWhile, CloseLinkedForLoop, LinkedCountdownIndex, LinkedCountedInitial, ReadLinkedLocalThunk, FinishLinkedLocalThunk, LowerLinkedCopyRebind, LowerLinkedPredicate, LowerLinkedCharacterLocal } from "./linked_char_iter_c.ku"
++import { OpenLinkedForLoop, OpenLinkedConditionalWhile, CloseLinkedForLoop, LinkedCountdownIndex, LinkedCountedInitial, ReadLinkedLocalThunk, FinishLinkedLocalThunk, LowerLinkedCopyRebind, LowerLinkedCharacterLocal } from "./linked_char_iter_c.ku"
+ import { BindLinkedCatch, CheckLinkedCountedBoundWrites, DropLinkedNullScope, MergeLinkedConditionalMembers, MergeLinkedGuardOwners } from "./linked_member_ownership.ku"
+-import { FinishCountedBody, EndCursorJump, StoreLinkedFinallyReturn, LowerLinkedTargetSet, LowerLinkedOwnedDestructure,
++import { FinishCountedBody, EndCursorJump, StoreLinkedFinallyReturn, LowerLinkedOwnedDestructure,
+          LowerLinkedReturn, LowerLinkedStringAppend } from "./linked_function_c.ku"
+ import { Node } from "../stage2/ast.ku"
+ import { DeclarationSpan } from "./names.ku"
+ import { TypeNameBinding } from "./type_names.ku"
+ import { RejectLayout } from "./struct_layouts.ku"
+-import { LinkedNullBinding, LinkedNullIntArrayOwner, LinkedNullOwnedArray, LinkedNullRegion, LinkedNullSlot, LinkedNullState, PreserveLinkedOwners, RestoreLinkedNullSlots } from "./link_plan_c.ku"
++import { LinkedNullBinding, LinkedNullRegion, LinkedNullSlot, LinkedNullState, RestoreLinkedNullSlots } from "./link_plan_c.ku"
+ import { CheckLinkedFinallyMoves, LinkedNullChild, LinkedNullHasResultValue, LinkedNullNode, LinkedNullProject } from "./linked_null_types_c.ku"
+ import { LinkedChildKindIs } from "./link_plan_json_c.ku"
+ import { LowerLinkedNullRead } from "./linked_null_read_c.ku"
+@@ -31,7 +32,7 @@
+         RejectLayout("unsupported_linked_guard", "expected valid then and else boundaries", DeclarationSpan(statement))?
+     }
+     guard_id = LinkedNullChild(project, 1, statement, 0)
+-    guard = LowerLinkedPredicate(project, state, guard_id)?
++    guard = DictionaryPredicate(project, state, guard_id, 0)?
+     if (guard.value.ty.declaration_kind != "Builtin" || guard.value.ty.name != "bool") {
+         RejectLayout("linked_guard_type", "expected a readonly bool condition", DeclarationSpan(statement))?
+     }
+@@ -279,9 +280,8 @@
+                     function = LinkedNullNode(project, 1, function_id)
+                     body = LowerLinkedRegion(project, function, prepared.state, body_start, reader_result, 1)?
+                     next = FinishLinkedOwnedReader(project, next, body, statement, result, capture, function_id)?
+-                } else if (slot == 0) { next = LowerLinkedLocal(project, next, statement, id, false)? }
+-                else if (LinkedNullIntArrayOwner(next.slots[slot - 1].value.ty) || LinkedNullOwnedArray(next.slots[slot - 1].value.ty)
+-                    || next.slots[slot - 1].value.ty.declaration_kind == "OwnedStringArray") {
++                } else if (slot == 0) { next = BindDictionaryLocal(project, next, statement, id, depth)? }
++                else if (ArrayOwnerAt(next, slot)) {
+                     next = LowerLinkedArrayAppend(project, next, statement, slot)?
+                 } else if (next.slots[slot - 1].value.ty.declaration_kind == "Builtin"
+                     && (next.slots[slot - 1].value.ty.name == "int" || next.slots[slot - 1].value.ty.name == "bool")) {
+@@ -299,7 +299,7 @@
+                 }
+                 next = LowerLinkedStringAppend(project, next, statement, id)?
+             } else if (statement.kind == "AssignTarget" && statement.edge_count == 2) {
+-                next = LowerLinkedTargetSet(project, next, statement, id, depth)?
++                next = SetDictionaryTarget(project, next, statement, id, depth)?
+             } else if (statement.kind == "ObjectDestructureAssign") {
+                 next = LowerLinkedOwnedDestructure(project, next, statement)?
+             } else if (statement.kind == "VarDecl" && statement.edge_count == 2) {
+@@ -326,7 +326,7 @@
+                     next = FinishLinkedLocalThunk(next, thunk, body, statement, id)?
+                 } else { next = RegisterLinkedLocalRead(project, next, statement, id)? }
+             } else if (break_scope.boundary != 0 && !break_scope.conditional && IsLinkedDirectBreak(project, statement)) {
+-                guard = LowerLinkedPredicate(project, next, LinkedNullChild(project, 1, statement, 0))?
++                guard = DictionaryPredicate(project, next, LinkedNullChild(project, 1, statement, 0), 0)?
+                 next = LowerLinkedDirectBreak(guard, statement, break_scope)?
+             } else if (statement.kind == "If" && statement.edge_count > 1) {
+                 branch = addGuardedRegion(project, next, statement, break_scope, result, depth)?
+--- a/bootstrap/semantics/linked_null_types_c.ku
++++ b/bootstrap/semantics/linked_null_types_c.ku
+@@ -148,10 +148,6 @@
+     return BoundArrayCPrefix(binding)
+ }
+
+-fn LinkedNullArrayType(&binding: TypeNameBinding): str {
+-    return BoundArrayCType(binding)
+-}
+-
+ fn LinkedStringResult(&binding: TypeNameBinding): bool {
+     return binding.declaration_kind == "Builtin" && binding.name == "str"
+ }
+@@ -175,6 +171,7 @@
+     nominal_prefix = LinkedNominalReaderPrefix(binding.declaration_kind)
+     if (nominal_prefix != "") { return ok(nominal_prefix + CTypeName(binding.module_index, binding.declaration_node)) }
+     if (binding.declaration_kind == "OwnedStringArray") { return ok("KuGuardStringArray") }
++    if (binding.declaration_kind == "LocalIntMap") { return ok("KuObMap") }
+     if (binding.declaration_kind == "UnitEnum") { return ok(UnitEnumTypeName(binding)) }
+     if (binding.declaration_kind == "NullableInt") { return ok("KuBootstrapOptionalInt") }
+     if (binding.declaration_kind == "CaughtError") { return ok("KuBootstrapError") }
+@@ -188,9 +185,9 @@
+         return ok("const " + CTypeName(binding.module_index, binding.declaration_node) + "*")
+     }
+     if (binding.declaration_kind == "StructArray") {
+-        return ok("const " + LinkedNullArrayType(binding) + "*")
+-    }
+-    if (LinkedNullOwnedArray(binding) || LinkedNullIntArrayOwner(binding)) { return ok(LinkedNullArrayType(binding)) }
++        return ok("const " + BoundArrayCType(binding) + "*")
++    }
++    if (LinkedNullOwnedArray(binding) || LinkedNullIntArrayOwner(binding)) { return ok(BoundArrayCType(binding)) }
+     if (binding.declaration_kind == "Builtin") {
+         if (LinkedBufferResult(binding)) { return ok("KuProjectionString") }
+         if (binding.name == "int") { return ok("int64_t") }

@@ -20,7 +20,14 @@ fn run_on_cli_worker(args: Vec<String>) -> std::thread::Result<Result<(), ku::er
 }
 
 fn main() {
-    let result = match run_on_cli_worker(std::env::args().collect()) {
+    let Ok(args) = std::env::args_os()
+        .map(|arg| arg.into_string())
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("ku: command line is not valid UTF-8");
+        std::process::exit(1);
+    };
+    let result = match run_on_cli_worker(args) {
         Ok(result) => result,
         Err(payload) => std::panic::resume_unwind(payload),
     };

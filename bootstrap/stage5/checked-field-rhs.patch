@@ -1,0 +1,84 @@
+--- a/bootstrap/semantics/linked_char_iter_c.ku
++++ b/bootstrap/semantics/linked_char_iter_c.ku
+@@ -167,7 +167,7 @@
+         fallible = LinkedCheckedOperand(project, node)
+         lhs = LinkedNullNode(project, 1, left_id)
+         called = lhs.kind == "Call"
+-        first = fallible && (lhs.kind == "Variable" || called)
++        first = fallible && (lhs.kind == "Variable" || called || lhs.kind == "Field")
+         typed = first || lhs.kind == "TryUnwrap"
+         // Equality with a string literal gives a known string context.
+         // A call can produce a new owner, so compare before dropping it.
+@@ -185,7 +185,7 @@
+             // other right operands on the readonly path.
+             right = LowerLinkedNullValue(project, state, left_id, 0)?
+             // Capture a length or scalar read before a later call can move its source.
+-            if (first && called) right = HoldLinkedCopyOperand(right, left_id)?
++            if (first && lhs.kind != "Variable") right = HoldLinkedCopyOperand(right, left_id)?
+             left = right.value
+             rhs = LinkedNullChild(project, 1, node, 1)
+             if (first && left.slot > 0 && LinkedStringResult(left.ty)) {
+@@ -261,7 +261,7 @@
+     before = state.slots.len()
+     iterable = LinkedNullChild(project, 1, statement, 0)
+     source = LinkedCharacterSource(project, state, iterable, true)
+-    if (source == 0) { return OpenLinkedNumericFor(project, state, statement, iterable, id, depth) }
++    if (source == 0) return OpenLinkedNumericFor(project, state, statement, iterable, id, depth)
+     if (LinkedNullBinding(state.slots, statement.text) != 0) {
+         RejectLayout("linked_binding_shadowed", "character iteration requires a fresh local binding", at.clone())?
+     }
+@@ -356,7 +356,7 @@
+                         &loop: Node, start: int, index: int): Node! {
+     initial = LinkedNullNode(project, 1, LinkedNullChild(project, 1, region, index - 1))
+     guard = LinkedIncreasingGuard(project, loop)
+-    if (guard.kind != "Binary" || (guard.text != "<" && guard.text != "<=") || guard.edge_count != 2) { return ok(initial) }
++    if (guard.kind != "Binary" || (guard.text != "<" && guard.text != "<=") || guard.edge_count != 2) return ok(initial)
+     bound = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, 1))
+     if (LinkedLiveIntBinding(state, bound) == 0 && bound.kind != "Call") { return ok(initial) }
+     cursor = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, 0))
+@@ -388,11 +388,7 @@
+     rhs = LinkedNullNode(project, 1, id)
+     // A checked RHS branches to its existing Error continuation before
+     // returning a value; only the successful path may write the binding.
+-    if (rhs.kind == "TryUnwrap") {
+-        return StoreLinkedCopyAssignment(destination, live, LowerLinkedNullValue(project, state, id, 0)?, assignment)
+-    }
+-    if (destination.ty.name == "bool") {
+-        return StoreLinkedCopyAssignment(destination, live, LowerLinkedPredicate(project, state, id)?, assignment)
+-    }
++    if (rhs.kind == "TryUnwrap") return StoreLinkedCopyAssignment(destination, live, LowerLinkedNullValue(project, state, id, 0)?, assignment)
++    if (destination.ty.name == "bool") return StoreLinkedCopyAssignment(destination, live, LowerLinkedPredicate(project, state, id)?, assignment)
+     return StoreLinkedCopyAssignment(destination, live, LowerLinkedNullRead(project, state, id, 0)?, assignment)
+ }
+--- a/bootstrap/semantics/project_manifest.ku
++++ b/bootstrap/semantics/project_manifest.ku
+@@ -205,7 +205,7 @@
+     }
+     root = LinkedNullNode(project, 1, LinkedNullChild(project, 1, target, 0))
+     slot = dictionarySlot(state, root)
+-    if (slot == 0) { return LowerLinkedTargetSet(project, state, statement, id, depth) }
++    if (slot == 0) return LowerLinkedTargetSet(project, state, statement, id, depth)
+     RequireLinkedMutableName(root.text, DeclarationSpan(root))?
+     owner = state.slots[slot - 1].value.clone()
+     // Check that an uncaptured, intact owner is available. No move follows.
+@@ -241,9 +241,9 @@
+     lookup = id
+     if (checked) {
+         unwrap = LinkedNullNode(project, 1, id)
+-        if (unwrap.kind != "TryUnwrap" || unwrap.edge_count != 1) { return 0 }
++        if (unwrap.kind != "TryUnwrap" || unwrap.edge_count != 1) return 0
+         cast = LinkedNullNode(project, 1, LinkedNullChild(project, 1, unwrap, 0))
+-        if (cast.kind != "Call" || cast.edge_count != 1) { return 0 }
++        if (cast.kind != "Call" || cast.edge_count != 1) return 0
+         method = LinkedNullNode(project, 1, LinkedNullChild(project, 1, cast, 0))
+         if (method.kind != "Field" || method.text != "as_int" || method.edge_count != 1) { return 0 }
+         lookup = LinkedNullChild(project, 1, method, 0)
+@@ -348,7 +348,7 @@
+     if (found == 0) {
+         if (depth == 0) { return LowerLinkedPredicate(project, state, id) }
+         if (!checked && left.kind != "Null" && !LinkedChildKindIs(project, node, 1, "Null")
+-            && !((left.kind == "Variable" || left.kind == "Call") && LinkedCheckedOperand(project, node))
++            && !((left.kind == "Variable" || left.kind == "Call" || left.kind == "Field") && LinkedCheckedOperand(project, node))
+             && !(left.kind == "Call" && LinkedChildKindIs(project, node, 1, "String"))) {
+             return LowerLinkedNullRead(project, state, id, depth)
+         }

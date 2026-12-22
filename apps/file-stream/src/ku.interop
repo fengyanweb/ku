@@ -1,0 +1,8 @@
+kind = "native"
+language = "c"
+module = "read"
+header = "fileblock.h"
+source.1 = "fileblock.c"
+export.ReadBlock = "ku_fileblock_read"
+borrow.ReadBlock = "cstr"
+return.ReadBlock = "owned_cstr:ku_fileblock_release"

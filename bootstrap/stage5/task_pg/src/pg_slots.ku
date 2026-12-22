@@ -1,0 +1,118 @@
+// The first assignment owns the slot. Nested writes that refer to it must
+// agree on its type. References are always resolved in the original tree.
+import { Op } from "./numeric.ku"
+import { PgDefinition, PgOuter, PgFunction, UnderPgRegion } from "./pg_tree.ku"
+import { PgScalar } from "./pg_arguments.ku"
+import { PgFact } from "./pg_service.ku"
+import { PgBytes, PgStatic } from "./pg_operands.ku"
+
+fn BlockRoot(&ops:[Op],&up:[int],node:int):int! {
+    i=node
+    if (ops[i].kind=="Variable") i=PgDefinition(ops,up,node)
+    for step in ops.len() {
+        if (i<0 || ops[i].kind!="Assign" || ops[i].args.len()!=1 ||
+            PgFunction(ops,up,node)!=PgFunction(ops,up,i)) fail "block unbound local"
+        next=PgDefinition(ops,up,i)
+        if (next<0) return ok(i)
+        i=next
+    }
+    fail "block invalid definitions"
+}
+
+fn BlockType(&ops:[Op],&up:[int],node:int):str! {
+    root=BlockRoot(ops,up,node)?
+    src=ops[root].args[0]
+    if (ops[src].kind=="Field") {
+        // PgScalar checks that an external projection comes from the same
+        // checked child task, not a free variable with the same spelling.
+        if (ops[node].kind!="Variable" || PgDefinition(ops,up,node)!=root) fail "block immutable projection"
+        return PgScalar(ops,up,node)
+    }
+    return PgScalar(ops,up,src)
+}
+
+fn BlockName(&ops:[Op],&up:[int],node:int):str! {
+    root=BlockRoot(ops,up,node)?
+    return ok("s->v"+str(root))
+}
+
+fn BlockSite(&facts:[PgFact],node:int):int {
+    for k in facts.len() {
+        if (facts[k].node==node) return k
+    }
+    return -1
+}
+
+struct BlockValue {
+    pre:str
+    text:str
+    kind:str
+}
+
+fn BlockOperand(&ops:[Op],&up:[int],&facts:[PgFact],node:int):BlockValue! {
+    op=ops[node].kind.clone()
+    if (op=="Variable") {
+        name=BlockName(ops,up,node)?
+        ty=BlockType(ops,up,node)?
+        return ok(BlockValue{pre:"",text:name,kind:ty})
+    }
+    if (op=="Call") {
+        k=BlockSite(facts,node)
+        if (k<0 || facts[k].result_type!="int" || ops[node].args.len()!=1)
+            fail "block non-scalar call"
+        name="n"+str(node)
+        pre="int64_t "+name.clone()+"=0;\n"
+        pre+="rc=ku_stage_pg_load_"+str(node)+"(&s->rows,h,&"+name.clone()+",&s->error,&edge);\n"
+        pre+="if (rc) return rc;\nif (edge!=-2) return KU_TASK_CONTROL_INVALID_STATE;\n"
+        return ok(BlockValue{pre:pre,text:name,kind:"int"})
+    }
+    if (ops[node].args.len()!=0) fail "block non-leaf"
+    if (op=="Int" && ops[node].value>=0)
+        return ok(BlockValue{pre:"",text:"INT64_C("+str(ops[node].value)+")",kind:"int"})
+    if (op=="Bool" && (ops[node].text=="true" || ops[node].text=="false"))
+        return ok(BlockValue{pre:"",text:ops[node].text.clone(),kind:"bool"})
+    if (op=="String") {
+        pre=PgBytes(node,ops[node].text)?
+        return ok(BlockValue{pre:pre,text:PgStatic(node),kind:"str"})
+    }
+    fail "block unsupported operand"
+}
+
+fn blockCompare(&ops:[Op],&up:[int],&facts:[PgFact],node:int):BlockValue! {
+    if (ops[node].kind!="Binary") {
+        v=BlockOperand(ops,up,facts,node)?
+        if (v.kind!="bool") fail "block non-bool guard"
+        return ok(v)
+    }
+    if (ops[node].args.len()!=2 || ops[node].body.len()!=0 || ops[node].other.len()!=0)
+        fail "block malformed comparison"
+    a=BlockOperand(ops,up,facts,ops[node].args[0])?
+    b=BlockOperand(ops,up,facts,ops[node].args[1])?
+    if (a.kind!=b.kind) fail "block comparison operands differ"
+    op=ops[node].text.clone()
+    if (op!="==" && op!="!=") {
+        if (a.kind!="int" || (op!="<" && op!="<=" && op!=">" && op!=">=")) fail "block invalid comparison"
+    }
+    expr=""
+    if (a.kind=="str") {
+        if (op=="!=") expr="!"
+        expr+="ku_string_equal("+a.text+","+b.text+")"
+    } else expr="("+a.text+op+b.text+")"
+    return ok(BlockValue{pre:a.pre+b.pre,text:expr,kind:"bool"})
+}
+
+// Keep the right operand in its own lexical block. Checked row reads
+// on the right must not be evaluated on the short-circuit edge.
+fn BlockCondition(&ops:[Op],&up:[int],&facts:[PgFact],node:int):str! {
+    if (ops[node].kind!="Binary" || (ops[node].text!="&&" && ops[node].text!="||")) {
+        single=blockCompare(ops,up,facts,node)?
+        return ok(single.pre+"bool guard="+single.text+";\n")
+    }
+    if (ops[node].args.len()!=1 || ops[node].body.len()!=1 || ops[node].other.len()!=0)
+        fail "block malformed short circuit"
+    first=blockCompare(ops,up,facts,ops[node].args[0])?
+    second=blockCompare(ops,up,facts,ops[node].body[0])?
+    test="guard"
+    if (ops[node].text=="||") test="!guard"
+    return ok(first.pre+"bool guard="+first.text+";\nif ("+test+") {\n"+second.pre+"guard="+second.text+";\n}\n")
+}

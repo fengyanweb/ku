@@ -1,0 +1,11 @@
+fn EnvText(&name: str): str! {
+    return __ku_interop_str("self", "EnvText", name)
+}
+
+fn RunText(&program: str, &arguments: str, timeout_ms: int): str! {
+    return __ku_interop_str("self", "RunText", program, arguments, timeout_ms)
+}
+
+fn RunInputText(&program: str, &arguments: str, &stdin: str, timeout_ms: int): str! {
+    return __ku_interop_str("self", "RunInputText", program, arguments, stdin, timeout_ms)
+}

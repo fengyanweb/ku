@@ -1,0 +1,370 @@
+// Specialize local dynamic-key objects when every stored payload is an
+// integer or text. Static objects never enter this path. No dynamic code is emitted
+// for an unselected module. Reads stay tagged as KuValue until unwrapped.
+import {fs} from "std"
+import {Parent} from "./common.ku"
+import {Run} from "./host.ku"
+import {Unit, Declaration, ParseUnit} from "./plan.ku"
+import {Op, Immutable} from "./numeric.ku"
+import {MapLocal, MapTree, FindLocal, FieldSpec} from "./objects_ir.ku"
+import {MapExpr, MapValue, FieldType} from "./objects_expr.ku"
+import {MapStore as store, MapPrint as printExpr, ConsumeValues as consumeValues, MapBinding as bindingSource} from "./objects_binding.ku"
+
+struct ObjectTraceRow {
+    node:int
+    ty:str
+}
+
+struct Body {
+    declarations:str
+    code:str
+    cleanup:str
+    metadata:str
+    uses_args:bool
+    stopped:bool
+}
+
+fn typeOf(&value:MapValue):str! {
+    if (value.ty=="new_args") return ok("args")
+    if (value.ty=="copy_str") return ok("str")
+    if (value.ty=="empty" || value.ty=="copy_map" || value.ty=="new_map") return ok("object")
+    if (value.ty=="element") fail "cannot move an owned value out of an array by indexing"
+    return ok(value.ty.clone())
+}
+
+fn cType(&ty:str):str! {
+    if (ty=="mixed") return ok("KuObPayload")
+    if (ty=="int" || ty=="value") return ok("int64_t")
+    if (ty=="bool") return ok("bool")
+    if (ty=="object") return ok("KuObMap")
+    if (ty=="str" || ty=="text") return ok("KuProjectionString")
+    if (ty=="args") return ok("KuGuardStringArray")
+    fail "invalid object local type"
+}
+
+fn destroy(&ty:str,&name:str):str {
+    if (ty=="mixed") return "ku_ob_drop_payload(&"+name.clone()+");\n"
+    if (ty=="object") return "ku_ob_drop(&"+name.clone()+");\n"
+    if (ty=="str" || ty=="text") return "ku_ob_drop_text(&"+name.clone()+");\n"
+    if (ty=="args") return "ku_ob_drop_args(&"+name.clone()+");\n"
+    return ""
+}
+
+fn assign(&value:MapValue,&ty:str,&to:str):str! {
+    rhs=value.expr.clone()
+    release=destroy(ty,to)
+    oom="result=ku_ob_error(\"out of memory\");goto leave;"
+    if (value.ty=="empty") return ok(release)
+    if (value.ty=="new_args") {
+        return ok("{KuBootstrapResultStringArray a=KuBootstrapCliArgs();\n"
+        +"if(!a.ok){result.ok=false;result.error=a.error;goto leave;}\n"+release+to.clone()+"=a.value;}\n")
+    }
+    if (value.ty=="mixed" && value.local<0) {
+        return ok("{KuObPayload saved={0};if(!ku_ob_clone_payload("+rhs+",&saved)){"+oom+"}\n"
+        +release+to.clone()+"=saved;}\n")
+    }
+    if (value.ty=="copy_str" || (value.ty=="text" && value.local<0)) {
+        return ok("{KuProjectionString text={0};if(!ku_ob_copy("+rhs+",&text)){"+oom+"}\n"
+        +release+to.clone()+"=text;}\n")
+    }
+    if (value.ty=="copy_map") {
+        return ok("if(!ku_ob_clone(&"+rhs+",&"+to.clone()+")){"+oom+"}\n")
+    }
+    if (rhs==to) return ok("")
+    code=release+to.clone()+"="+rhs.clone()+";\n"
+    if (value.ty=="new_map" || (value.local>=0 && (ty=="object" || ty=="str" || ty=="text" || ty=="mixed" || ty=="args"))) {
+        code+=rhs+"=("+cType(ty)?+"){0};\n"
+    }
+    return ok(code)
+}
+
+fn checkReturn(&ops:[Op],&node:Op,&vars:[MapLocal],checked:bool):null! {
+    if (!checked && (node.args.len()==0 || (node.args.len()==1 && ops[node.args[0]].kind=="Null"))) return ok(null)
+    if (checked && node.args.len()==1) {
+        call=ops[node.args[0]].clone()
+        if (call.kind=="Call" && call.args.len()==2 && ops[call.args[0]].kind=="Variable" &&
+        ops[call.args[0]].text=="ok" && ops[call.args[1]].kind=="Null" && FindLocal(vars,"ok")<0) return ok(null)
+    }
+    fail "expected null entry result"
+}
+
+// Validate the old slot before writing or moving any of the new values.
+fn checkedPlace(&ops:[Op],&node:Op,&vars:[MapLocal],depth:int,&ty:str,&fields:[FieldSpec]):int! {
+    prior=FindLocal(vars,node.text)
+    if (node.kind=="VarDecl") {
+        if (prior>=0 && vars[prior].depth==depth) fail "duplicate local declaration"
+        prior=-1
+        annotation=ops[node.args[0]].clone()
+        if (annotation.kind!="TypeName" || annotation.text!=ty ||
+        (ty!="int" && ty!="str" && ty!="bool")) fail "object binding type mismatch"
+    }
+    if (prior>=0) {
+        if (vars[prior].readonly || Immutable(node)) fail "immutable local"
+        if (vars[prior].ty!=ty) fail "object reassignment changes local type"
+        if (vars[prior].depth!=depth && (ty=="str" || ty=="text" || ty=="mixed" || ty=="args" || ty=="object" || ty=="value")) {
+            fail "conditional outer owner reassignment requires a merge"
+        }
+        if (ty=="object") {
+            // Literal fields are unique. Compare by name, allowing
+            // a different initializer order on the right side.
+            if (vars[prior].fields.len()!=fields.len()) fail "object reassignment changes fields"
+            for field in fields.clone() {
+                if (FieldType(vars[prior],field.name)?!=field.ty) fail "object reassignment changes field type"
+            }
+        }
+    }
+    return ok(prior)
+}
+
+fn block(&ops:[Op],&statements:[int],initial:[MapLocal],checked:bool,&storage:str,depth:int):Body! {
+    if (depth>40) fail "object block nesting limit"
+    vars=initial
+    head=""
+    code=""
+    tail=""
+    types=""
+    uses=false
+    stopped=false
+    for i in statements.clone() {
+        if (stopped) fail "statement after terminal object block"
+        node=ops[i].clone()
+        key="v"+str(i)
+        if (node.kind=="Assign" || node.kind=="VarDecl") {
+            n=node.args.len()
+            if (n==0 || (node.kind=="Assign" && n!=1) || (node.kind=="VarDecl" && n!=2)) fail "invalid local binding"
+            if (node.text.starts_with("__ku_")) fail "reserved object binding"
+            source=bindingSource(ops,node.args[n-1],vars,depth,checked,storage)?
+            vars=source.vars
+            rhs=source.value
+            if (rhs.ty=="new_map") {
+                // Any check or insertion may jump to leave with a partial
+                // map. A successful assignment clears this temporary.
+                head+="KuObMap "+rhs.expr.clone()+"={0};\n"
+                tail+=destroy("object",rhs.expr)
+            }
+            ty=typeOf(rhs)?
+            if (rhs.ty=="new_args") uses=true
+            prior=checkedPlace(ops,node,vars,depth,ty,source.fields)?
+            if (prior>=0) {
+                vars[prior].moved=false
+                key=vars[prior].place.clone()
+            } else {
+                head+=cType(ty)?+" "+key.clone()+"={0};(void)"+key.clone()+";\n"
+                tail+=destroy(ty,key)
+                slot=MapLocal{name:node.text.clone(),ty:ty.clone(),place:key.clone(),depth:depth,moved:false,readonly:false,fields:source.fields}
+                vars=vars.push(slot)
+            }
+            if (rhs.local>=0 && rhs.local!=prior && (ty=="str" || ty=="text" || ty=="mixed" || ty=="args" || ty=="object" || ty=="value")) {
+                if (vars[rhs.local].depth!=depth || vars[rhs.local].readonly) fail "cannot move an outer owner in a region"
+                vars[rhs.local].moved=true
+            }
+            code+=rhs.prep.clone()+assign(rhs,ty,key)?
+            types+=json.encode(ObjectTraceRow{node:i+1,ty:ty})?+","
+        } else if (node.kind=="AssignTarget") {
+            code+=store(ops,node,vars,checked,storage)?
+            vars=consumeValues(ops,node.args[1],vars,depth,true,false)?
+            vars=consumeValues(ops,node.args[0],vars,depth,false,false)?
+        } else if (node.kind=="ExprStmt" || node.kind=="Print") {
+            code+=printExpr(ops,node,vars,checked,storage)?
+            vars=consumeValues(ops,node.args[0],vars,depth,false,false)?
+        } else if (node.kind=="If" || node.kind=="For") {
+            if (node.args.len()!=1) fail "invalid object control operand"
+            test=MapExpr(ops,node.args[0],vars,checked,storage,0)?
+            vars=consumeValues(ops,node.args[0],vars,depth,false,false)?
+            code+=test.prep.clone()
+            inner=vars.clone()
+            if (node.kind=="For") {
+                if (node.text.starts_with("__ku_")) fail "reserved iteration variable"
+                index="loop"+str(i)
+                binder="int"
+                if (test.ty=="args") {
+                    binder="element"
+                    code+="for(size_t "+index.clone()+"=0;"+index.clone()+"<"+test.expr.clone()+".len;++"+index.clone()+"){\n"
+                    code+="KuProjectionString "+key.clone()+"="+test.expr.clone()+".data["+index+"];\n"
+                } else if (test.ty=="int") {
+                    code+="{int64_t limit="+test.expr.clone()+";for(int64_t "+key.clone()+"=0;"
+                    code+=key.clone()+"<limit;++"+key.clone()+"){\n"
+                } else fail "expected loop count or argument array"
+                code+="(void)"+key.clone()+";\n"
+                item=MapLocal{name:node.text.clone(),ty:binder,place:key,depth:depth+1,moved:false,readonly:true,fields:[]}
+                inner=inner.push(item)
+            } else {
+                if (test.ty!="bool") fail "expected boolean object guard"
+                code+="if("+test.expr.clone()+"!=false){\n"
+            }
+            body=block(ops,node.body,inner,checked,storage,depth+1)?
+            code+=body.code.clone()+"}\n"
+            head+=body.declarations.clone()
+            tail+=body.cleanup.clone()
+            types+=body.metadata.clone()
+            uses=uses || body.uses_args
+            if (node.kind=="For" && test.ty=="int") code+="}\n"
+            if (node.kind=="If" && node.other.len()!=0) {
+                alt=block(ops,node.other,vars.clone(),checked,storage,depth+1)?
+                code+="else{\n"+alt.code.clone()+"}\n"
+                head+=alt.declarations.clone()
+                tail+=alt.cleanup.clone()
+                types+=alt.metadata.clone()
+                uses=uses || alt.uses_args
+                stopped=body.stopped && alt.stopped
+            }
+        } else if (node.kind=="Return") {
+            checkReturn(ops,node,vars,checked)?
+            code+="goto leave;\n"
+            stopped=true
+        } else if (node.kind=="Fail" && node.args.len()==1 && checked) {
+            msg=MapExpr(ops,node.args[0],vars,checked,storage,0)?
+            if (msg.ty!="str" && msg.ty!="element" && msg.ty!="copy_str") fail "expected string error"
+            // An indexed string is borrowed, unlike a named loop binding.
+            // The error edge terminates here, so moves from outer scopes are
+            // legal, but a value cannot be consumed twice in this expression.
+            if (msg.ty=="element" && ops[node.args[0]].kind=="Index") fail "cannot move an owned value out of an array by indexing"
+            vars=consumeValues(ops,node.args[0],vars,depth,true,true)?
+            code+=msg.prep.clone()+"result.ok=false;if(!ku_ob_copy("+msg.expr.clone()+",&result.error.message))"
+            code+="result=ku_ob_error(\"out of memory\");\ngoto leave;\n"
+            stopped=true
+        } else fail "unsupported object statement "+node.kind
+        if (head.byte_len()+code.byte_len()+tail.byte_len()>900000) fail "object entry too large"
+    }
+    return ok(Body{declarations:head,code:code,cleanup:tail,metadata:types,uses_args:uses,stopped:stopped})
+}
+
+fn resultEntry(&ops:[Op],&entry:Op):bool! {
+    if (entry.args.len()==0) return ok(false)
+    if (entry.args.len()!=1) fail "object entry takes no arguments"
+    out=ops[entry.args[0]].clone()
+    if (out.kind=="TypeName" && out.text=="null") return ok(false)
+    if (out.kind=="TypeResult" && out.args.len()==1) {
+        name=ops[out.args[0]].clone()
+        if (name.kind=="TypeName" && name.text=="null") return ok(true)
+    }
+    fail "expected a null or null! entry"
+}
+
+fn cliDependency():str {
+    return "{\"source_path\":\"std/cli.ku\",\"node\":8,\"source_name\":\"args\",\"symbol\":\"KuBootstrapCliArgs\","
+    +"\"signature\":{\"parameters\":[],\"result\":{\"kind\":\"BuiltinArray\",\"source_name\":\"str\","
+    +"\"source_path\":null,\"node\":0,\"c_type\":\"KuBootstrapResultStringArray\",\"passing\":\"value\"},\"returns_result\":true}}"
+}
+
+struct Chosen {
+    storage:str
+    body:Body
+}
+
+fn choose(&ops:[Op],entry:int,checked:bool):Chosen! {
+    seed:[MapLocal]=[]
+    try {
+        integer=block(ops,ops[entry].body,seed,checked,"int",0)?
+        return ok(Chosen{storage:"int",body:integer})
+    } catch (issue) {
+        if (issue.message!="text object specialization needed") fail issue.message
+    }
+    vars:[MapLocal]=[]
+    try {
+        strings=block(ops,ops[entry].body,vars,checked,"text",0)?
+        return ok(Chosen{storage:"text",body:strings})
+    } catch (issue) {
+        if (issue.message!="object payload type mismatch" &&
+        issue.message!="object fallback type differs from payload") fail issue.message
+    }
+    fresh:[MapLocal]=[]
+    mixed=block(ops,ops[entry].body,fresh,checked,"mixed",0)?
+    return ok(Chosen{storage:"mixed",body:mixed})
+}
+
+fn CheckedMapUnits(&ops:[Op],&path:str,&runtime:str,&work:str):[Unit]! {
+    top=ops[ops.len()-1].clone()
+    entry=-1
+    imported=false
+    for i in top.args {
+        stmt=ops[i].clone()
+        if (stmt.kind=="Function" && stmt.text=="main" && entry<0) {
+            entry=i
+            continue
+        }
+        if (stmt.kind=="Import" && !imported) {
+            if (stmt.text=="std.cli" && stmt.args.len()==0) {
+                imported=true
+                continue
+            }
+            if (stmt.text=="std" && stmt.args.len()==1) {
+                target=ops[stmt.args[0]].clone()
+                if (target.kind=="ImportName" && target.text=="cli" && target.args.len()==0) {
+                    imported=true
+                    continue
+                }
+            }
+        }
+        fail "dynamic objects require a single validated entry and optional cli import"
+    }
+    if (entry<0) fail "missing object entry"
+    checked=resultEntry(ops,ops[entry])?
+    chosen=choose(ops,entry,checked)?
+    output=chosen.body
+    if (output.uses_args!=imported) fail "missing or unused cli import"
+    if (checked && !output.stopped) fail "expected null! return"
+    carrier="uint8_t"
+    if (checked) carrier="KuBootstrapResultNull"
+    deps=""
+    code=""
+    if (imported) {
+        code="#define KU_OB_ARGS 1\n"
+        deps=cliDependency()
+    }
+    mode="integer-object"
+    if (chosen.storage=="mixed") {
+        mode="mixed-object"
+        code+="#define KU_OB_MIXED 1\n"
+    } else if (chosen.storage=="text") {
+        mode="text-object"
+        code+="#define KU_OB_TEXT 1\n"
+    }
+    code+="#include \"objects.h\"\n"+carrier.clone()+" ku_object_entry(void){\n"
+    code+="KuBootstrapResultNull result={.ok=true};\n"
+    code+=output.declarations.clone()+output.code.clone()
+    if (!output.stopped) code+="goto leave;\n"
+    code+="leave:\n"
+    code+=output.cleanup.clone()
+    if (checked) {
+        code+="return result;\n}\n"
+    } else {
+        code+="if(!result.ok){if(result.error.message.len)fwrite(result.error.message.ptr,1,result.error.message.len,stderr);\n"
+        code+="fputc('\\n',stderr);ku_ob_drop_text(&result.error.message);exit(1);}\nreturn 0;\n}\n"
+    }
+    plan="{\"schema\":\"ku-bootstrap-link-plan-v1\",\"mode\":\""+mode+"\",\"export\":{\"source_path\":"
+    +json.encode(path.clone())?+",\"node\":"+str(entry+1)+",\"source_name\":\"main\",\"symbol\":\"ku_object_entry\","
+    +"\"signature\":{\"parameters\":[],\"result\":{\"kind\":\"Builtin\",\"source_name\":\"null\","
+    +"\"source_path\":null,\"node\":0,\"c_type\":\""+carrier+"\",\"passing\":\"value\"},"
+    +"\"returns_result\":"+str(checked)+"}},\"dependencies\":["+deps+"]}"
+    unit=ParseUnit(plan,code)?
+    unit.headers=[runtime.clone()+"/objects.h",runtime.clone()+"/checked_int.h"]
+    metadata="["+output.metadata.clone()+json.encode(ObjectTraceRow{node:entry+1,ty:"entry"})?+"]"
+    fs.write_new(work.clone()+"/objects-ir",metadata)?
+    if (!imported) return ok([unit])
+    decl=unit.needs[0].clone()
+    needs:[Declaration]=[]
+    builtin=Unit{decl:decl,needs:needs,code:fs.read(runtime.clone()+"/cli_args.c")?,builtin:true,
+        headers:[runtime.clone()+"/c_cli_args.c",runtime.clone()+"/cli_utf8.h"],plan:""}
+    return ok([unit,builtin])
+}
+
+fn ObjectsModule(&bin:str,&core:str,&source:str,&path:str,&work:str):[Unit]! {
+    empty:[Unit]=[]
+    text=fs.read(source.clone()+"/"+path.clone())?
+    if (!text.contains("[") && !text.contains("get_or")) return ok(empty)
+    scratch=work.clone()+"/objects"
+    fs.mkdir(scratch.clone())?
+    fs.write_new(scratch.clone()+"/mode","declared")?
+    fs.write_new(scratch.clone()+"/module.ku",text)?
+    file=work.clone()+"/objects-flow"
+    Run([bin.clone()+"/ku-flow"],scratch,file,60)?
+    ops=MapTree(file)?
+    if (ops.len()==0) return ok(empty)
+    // The runtime dictionary emitter owns a single entry frame. A local
+    // helper needs the aggregate pass's parameter, move and scope checks.
+    for member in ops[ops.len()-1].args.clone() {
+        if (ops[member].kind=="Function" && ops[member].text!="main") return ok(empty)
+    }
+    return CheckedMapUnits(ops,path,Parent(core)?+"/runtime",work)
+}

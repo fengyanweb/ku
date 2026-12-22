@@ -1,0 +1,161 @@
+--- a/bootstrap/semantics/struct_projection_c.ku
++++ b/bootstrap/semantics/struct_projection_c.ku
+@@ -297,14 +297,6 @@
+         + "(&input);\n    KuBootstrapResult_KuProjectionString out = {0};\n    out.ok = read.ok;\n    if (read.ok) out.value = ku_linked_from_fs_string(read.value);\n    else out.error = (KuBootstrapError){ku_linked_from_fs_string(read.error.domain), ku_linked_from_fs_string(read.error.code), ku_linked_from_fs_string(read.error.message)};\n    return out;\n}\n"
+ }
+
+-fn ProjectionBuiltinResultName(id: int): str {
+-    if (id == 16 || id == 17 || id == 19) { return "bool" }
+-    if (id == 3) { return "bytes" }
+-    if (id == 4) { return "int" }
+-    if (id >= 10 && id <= 13) { return "null" }
+-    return "str"
+-}
+-
+ fn ProjectionBuiltinLinkId(&name: str, checked: bool): int {
+     if (!checked) {
+         if (name == "trim") { return 5 }
+@@ -326,6 +318,8 @@
+     if (name == "read_dir") { return 14 }
+     if (name == "temp_dir") { return 21 }
+     if (name == "temp_file") { return 22 }
++    if (name == "remove_file") { return 23 }
++    if (name == "remove_empty_dir") { return 24 }
+     return 0
+ }
+
+--- a/bootstrap/semantics/type_names.ku
++++ b/bootstrap/semantics/type_names.ku
+@@ -389,69 +389,50 @@
+     return parameters
+ }
+
++fn ProjectionBuiltinResultName(id: int): str {
++    if (id == 16 || id == 17 || id == 19) { return "bool" }
++    if (id == 3) { return "bytes" }
++    if (id == 4) { return "int" }
++    if (id >= 10 && id <= 13 || id == 23 || id == 24) { return "null" }
++    return "str"
++}
++
+ fn ProjectionBuiltinLinkFor(id: int): ProjectionBuiltinLink {
+     if (id == 18 || id == 20) {
+         encoder = "ku_linked_dep_json_encode"
+         if (id == 20) { encoder = "ku_linked_dep_json_encode_str" }
+         return ProjectionBuiltinLink { name: "encode", namespace: "json", path: "std/json.ku", symbol: encoder }
+     }
++    // Select both literals together. No runtime string construction.
+     fs_name = ""
+     fs_symbol = ""
+-    if (id == 16) {
+-        fs_name = "is_file"
+-        fs_symbol = "ku_linked_dep_fs_is_file"
+-    }
+-    if (id == 17) {
+-        fs_name = "is_dir"
+-        fs_symbol = "ku_linked_dep_fs_is_dir"
+-    }
+-    if (id == 19) {
+-        fs_name = "exists"
+-        fs_symbol = "ku_linked_dep_fs_exists"
+-    }
+-    if (id == 21) {
+-        fs_name = "temp_dir"
+-        fs_symbol = "ku_linked_dep_fs_temp_dir"
+-    }
+-    if (id == 22) {
+-        fs_name = "temp_file"
+-        fs_symbol = "ku_linked_dep_fs_temp_file"
+-    }
++    if (id == 1) { fs_name = "read" fs_symbol = "ku_linked_dep_fs_read" }
++    if (id == 9) { fs_name = "cwd" fs_symbol = "ku_linked_dep_fs_cwd" }
++    if (id == 10) { fs_name = "write" fs_symbol = "ku_linked_dep_fs_write" }
++    if (id == 11) { fs_name = "mkdir" fs_symbol = "ku_linked_dep_fs_mkdir" }
++    if (id == 12) { fs_name = "write_new" fs_symbol = "ku_linked_dep_fs_write_new" }
++    if (id == 13) { fs_name = "write_pair" fs_symbol = "ku_linked_dep_fs_write_pair" }
++    if (id == 14) { fs_name = "read_dir" fs_symbol = "ku_linked_dep_fs_read_dir" }
++    if (id == 16) { fs_name = "is_file" fs_symbol = "ku_linked_dep_fs_is_file" }
++    if (id == 17) { fs_name = "is_dir" fs_symbol = "ku_linked_dep_fs_is_dir" }
++    if (id == 19) { fs_name = "exists" fs_symbol = "ku_linked_dep_fs_exists" }
++    if (id == 21) { fs_name = "temp_dir" fs_symbol = "ku_linked_dep_fs_temp_dir" }
++    if (id == 22) { fs_name = "temp_file" fs_symbol = "ku_linked_dep_fs_temp_file" }
++    if (id == 23) { fs_name = "remove_file" fs_symbol = "ku_linked_dep_fs_remove_file" }
++    if (id == 24) { fs_name = "remove_empty_dir" fs_symbol = "ku_linked_dep_fs_remove_empty_dir" }
+     if (fs_name != "") {
+         return ProjectionBuiltinLink { name: fs_name, namespace: "fs", path: "std/fs.ku", symbol: fs_symbol }
+     }
+     if (id == 15) {
+         return ProjectionBuiltinLink { name: "lower", namespace: "string", path: "std/string.ku", symbol: "ku_linked_dep_string_lower" }
+     }
+-    if (id == 14) {
+-        return ProjectionBuiltinLink { name: "read_dir", namespace: "fs", path: "std/fs.ku", symbol: "ku_linked_dep_fs_read_dir" }
+-    }
+-    if (id == 12) {
+-        return ProjectionBuiltinLink { name: "write_new", namespace: "fs", path: "std/fs.ku", symbol: "ku_linked_dep_fs_write_new" }
+-    }
+-    if (id == 13) {
+-        return ProjectionBuiltinLink { name: "write_pair", namespace: "fs", path: "std/fs.ku", symbol: "ku_linked_dep_fs_write_pair" }
+-    }
+-    if (id == 10) {
+-        return ProjectionBuiltinLink { name: "write", namespace: "fs", path: "std/fs.ku", symbol: "ku_linked_dep_fs_write" }
+-    }
+-    if (id == 11) {
+-        return ProjectionBuiltinLink { name: "mkdir", namespace: "fs", path: "std/fs.ku", symbol: "ku_linked_dep_fs_mkdir" }
+-    }
+-    if (id == 9) {
+-        return ProjectionBuiltinLink { name: "cwd", namespace: "fs", path: "std/fs.ku", symbol: "ku_linked_dep_fs_cwd" }
+-    }
+     if (id == 8) {
+         return ProjectionBuiltinLink { name: "args", namespace: "cli", path: "std/cli.ku", symbol: "ku_linked_dep_cli_args" }
+     }
+-    if (id == 6) {
+-        return ProjectionBuiltinLink { name: "input", namespace: "", path: "std/input.ku", symbol: "ku_linked_dep_prompt" }
+-    }
+-    if (id == 7) {
+-        return ProjectionBuiltinLink { name: "input", namespace: "", path: "std/input.ku", symbol: "ku_linked_dep_line" }
+-    }
+-    if (id == 1) {
+-        return ProjectionBuiltinLink { name: "read", namespace: "fs", path: "std/fs.ku", symbol: "ku_linked_dep_fs_read" }
++    if (id == 6 || id == 7) {
++        reader = "ku_linked_dep_prompt"
++        if (id == 7) { reader = "ku_linked_dep_line" }
++        return ProjectionBuiltinLink { name: "input", namespace: "", path: "std/input.ku", symbol: reader }
+     }
+     if (id == 2) {
+         return ProjectionBuiltinLink { name: "slice", namespace: "string", path: "std/string.ku", symbol: "ku_linked_dep_string_slice" }
+--- a/bootstrap/semantics/linked_null_types_c.ku
++++ b/bootstrap/semantics/linked_null_types_c.ku
+@@ -5,9 +5,9 @@
+ import { DeclarationSpan } from "./names.ku"
+ import { ProjectNamespaceModule, ResolveProjectNamespaceFunction, SuppliedModule } from "./imports.ku"
+ import { ProjectBindings } from "./project_bindings.ku"
+-import { IsLinkedNullableIntType, LinkedCopyResult, LinkedNominalReaderPrefix, LinkedNullableReaderParameter, RequireUnitEnum, ResolveTypeName, ProjectionBuiltinInputs, ProjectionBuiltinLinkFor, RetagTypeNameBinding, SameBoundTypeIdentity, TypeNameBinding, UnitEnumTypeName } from "./type_names.ku"
++import { IsLinkedNullableIntType, LinkedCopyResult, LinkedNominalReaderPrefix, LinkedNullableReaderParameter, RequireUnitEnum, ResolveTypeName, ProjectionBuiltinInputs, ProjectionBuiltinLinkFor, ProjectionBuiltinResultName, RetagTypeNameBinding, SameBoundTypeIdentity, TypeNameBinding, UnitEnumTypeName } from "./type_names.ku"
+ import { ExplicitType, RejectLayout, StructLayout } from "./struct_layouts.ku"
+-import { CTypeName, ResolveProjectionDirectFunction, RequireProjectionBuiltin, ProjectionBuiltinLinkId, ProjectionBuiltinResultName, LinkedBufferResult, LinkedIntArrayCallbackNominal, LinkedIntAppendCallbackNominals } from "./struct_projection_c.ku"
++import { CTypeName, ResolveProjectionDirectFunction, RequireProjectionBuiltin, ProjectionBuiltinLinkId, LinkedBufferResult, LinkedIntArrayCallbackNominal, LinkedIntAppendCallbackNominals } from "./struct_projection_c.ku"
+ import { OwningStructDropReference } from "./nested_struct_c.ku"
+ import { BoundLinkPlanType, BoundLinkPlanTypeWithKind, BuiltinLinkPlanType, IntArrayLinkPlanType, LinkedNullExpression, LinkedNullFunction, LinkedNullOwnedArray, LinkedNullIntArrayOwner, LinkedNullSlot, LinkedNullState, LinkedReadonlyExpression, LinkPlanType, LinkedViewPointee, NullLinkPlanResult, PreserveLinkedOwners, ReadLinkedNullBinding, RememberLinkedCall, StrArrayViewLinkPlanType } from "./link_plan_c.ku"
+
+--- a/bootstrap/semantics/scalar_result_null.ku
++++ b/bootstrap/semantics/scalar_result_null.ku
+@@ -391,7 +391,7 @@
+     // Keep the formal checker's ban on forwarding a borrowed owner to
+     // operations outside the no-escape list. An explicit clone owns its result.
+     id = callee.node
+-    if (callee.unit == 0 && ((id >= 2 && id <= 4) || id == 16 || id == 17 || id == 19 || id == 21 || id == 22)) {
++    if (callee.unit == 0 && ((id >= 2 && id <= 4) || id == 16 || id == 17 || id == 19 || id >= 21 && id <= 24)) {
+         input = LinkedNullChild(project, 1, call, 1)
+         root = ProjectionPlaceRoot(project.supplied[0].named.parsed.arena.nodes,
+                                    project.supplied[0].named.parsed.arena.edges, input)
+--- a/bootstrap/semantics/struct_layouts.ku
++++ b/bootstrap/semantics/struct_layouts.ku
+@@ -50,7 +50,7 @@
+ }
+
+ fn RejectLinkedBuiltinBorrow(id: int, at: Span): null! {
+-    if (id == 16 || id == 17 || id == 19 || id == 21 || id == 22) {
++    if (id == 16 || id == 17 || id == 19 || id >= 21 && id <= 24) {
+         return RejectLayout("linked_fs_borrow", "filesystem query requires an owned path; clone the View explicitly", at)
+     }
+     if (id == 2) {

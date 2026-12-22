@@ -1,0 +1,6 @@
+name = "devtools"
+version = "0.1.0"
+root = "src"
+main = "main.ku"
+dep.localprocess = "0.1.0"
+dep.localprocess.source = "path:process"

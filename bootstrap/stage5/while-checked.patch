@@ -1,0 +1,82 @@
+--- a/bootstrap/semantics/linked_char_iter_c.ku
++++ b/bootstrap/semantics/linked_char_iter_c.ku
+@@ -1,5 +1,5 @@
+ import { RejectLocalCapture } from "./call_contracts.ku"
+ import { CloneLinkedIntArray, LinkedCharacterSource, LinkedOwnedStringPredicate, MaterializeLinkedCharacters } from "./struct_string_calls.ku"
+-import { CheckLinkedStartRange, LinkedWhileCondition, OpenLinkedNumericFor } from "./linked_statement_c.ku"
++import { CheckLinkedStartRange, OpenLinkedNumericFor } from "./linked_statement_c.ku"
+ import { Node } from "../stage2/ast.ku"
+ import { DeclarationSpan } from "./names.ku"
+@@ -19,5 +19,5 @@
+ import { LinkedChildKindIs, RestoreLinkedThunkFrame } from "./link_plan_json_c.ku"
+ import { EmitLinkedOptionalIntTest, HasLinkedContextualArgument, StartLinkedThunkFrame } from "./scalar_result_null.ku"
+-import { LinkedForLoop, OpenLinkedBooleanWhile, OpenLinkedOwnedForLoop, ReadLinkedLocalCaptures, StoreLinkedCopyAssignment } from "./linked_owner_assignment_c.ku"
++import { LinkedForLoop, OpenLinkedOwnedForLoop, ReadLinkedLocalCaptures, StoreLinkedCopyAssignment } from "./linked_owner_assignment_c.ku"
+
+ struct LinkedLocalThunk {
+@@ -307,19 +307,4 @@
+ }
+
+-fn OpenLinkedConditionalWhile(&project: LinkedNullProject, state: LinkedNullState, &statement: Node,
+-                              condition: LinkedWhileCondition, depth: int): LinkedForLoop! {
+-    if (condition.conjunction == 0) { return OpenLinkedBooleanWhile(state, statement, condition.local, depth) }
+-    opened = OpenLinkedBooleanWhile(state, statement, "true", depth)?
+-    // Emit the checked, short-circuit reads inside the loop, before each
+-    // entry into the body, so they observe the just-updated cursor.
+-    tested = LowerLinkedNullRead(project, opened.state, condition.conjunction, 0)?
+-    if (tested.value.ty.declaration_kind != "Builtin" || tested.value.ty.name != "bool") {
+-        RejectLayout("linked_while_condition", "while requires a readonly bool condition", tested.value.ty.span.clone())?
+-    }
+-    tested.state.code += "    if (!(" + tested.value.text + ")) break;\n"
+-    body = tested.state
+-    return ok(LinkedForLoop { state: body, outer: opened.outer, before: opened.before, direct_break: false })
+-}
+-
+ fn CloseLinkedForLoop(loop: LinkedNullRegion, &outer: [LinkedNullSlot], before: int, &statement: Node): LinkedNullState! {
+     terminal = loop.terminal
+--- a/bootstrap/semantics/project_manifest.ku
++++ b/bootstrap/semantics/project_manifest.ku
+@@ -1,2 +1,3 @@
++import { LinkedWhileCondition } from "./linked_statement_c.ku"
+ import { EmitLinkedLogicalBranch } from "./guarded_string_parts.ku"
+ import { Node } from "../stage2/ast.ku"
+@@ -10,5 +11,5 @@
+ import { AddLinkedNullSlot } from "./linked_parameters_c.ku"
+ import { LowerLinkedPredicate } from "./linked_char_iter_c.ku"
+-import { LowerLinkedLocal } from "./linked_owner_assignment_c.ku"
++import { LinkedForLoop, LowerLinkedLocal, OpenLinkedBooleanWhile } from "./linked_owner_assignment_c.ku"
+ import { LowerLinkedTargetSet } from "./linked_function_c.ku"
+ import { LowerLinkedNullRead } from "./linked_null_read_c.ku"
+@@ -353,2 +354,18 @@
+         || state.slots[slot - 1].value.ty.declaration_kind == "OwnedStringArray"
+ }
++
++fn OpenLinkedConditionalWhile(&project: LinkedNullProject, state: LinkedNullState, &statement: Node,
++                              condition: LinkedWhileCondition, depth: int): LinkedForLoop! {
++    if (condition.conjunction == 0) { return OpenLinkedBooleanWhile(state, statement, condition.local, depth) }
++    opened = OpenLinkedBooleanWhile(state, statement, "true", depth)?
++    // Emit the checked, short-circuit reads inside the loop, before each
++    // entry into the body, so they observe the just-updated cursor.
++    tested = DictionaryPredicate(project, opened.state, condition.conjunction, 0)?
++    PreserveLinkedOwners(opened.outer, tested.state.slots, statement)?
++    if (tested.value.ty.declaration_kind != "Builtin" || tested.value.ty.name != "bool") {
++        RejectLayout("linked_while_condition", "while requires a readonly bool condition", tested.value.ty.span.clone())?
++    }
++    tested.state.code += "    if (!(" + tested.value.text + ")) break;\n"
++    body = tested.state
++    return ok(LinkedForLoop { state: body, outer: opened.outer, before: opened.before, direct_break: false })
++}
+--- a/bootstrap/semantics/linked_null_c.ku
++++ b/bootstrap/semantics/linked_null_c.ku
+@@ -1,3 +1,3 @@
+-import { ArrayOwnerAt, RequireCursor, BindDictionaryLocal, DictionaryPredicate, SetDictionaryTarget } from "./project_manifest.ku"
++import { OpenLinkedConditionalWhile, ArrayOwnerAt, RequireCursor, BindDictionaryLocal, DictionaryPredicate, SetDictionaryTarget } from "./project_manifest.ku"
+ import { LinkedSlotPrefix } from "./scalar_project_c.ku"
+ import { FinishLinkedOwnedReader, LinkedRetainedViewPlan, PlanLinkedRetainedView, ReadLinkedOwnedReader } from "./linked_nullable_reader_c.ku"
+@@ -6,5 +6,5 @@
+ import { ReadLinkedProtectedTail, RequireLinkedMutableBinding } from "./call_contracts.ku"
+ import { CheckLinkedLocalFunctionName, BeginLinkedFinally } from "./linked_parameters_c.ku"
+-import { OpenLinkedForLoop, OpenLinkedConditionalWhile, CloseLinkedForLoop, LinkedCountdownIndex, LinkedCountedInitial, ReadLinkedLocalThunk, FinishLinkedLocalThunk, LowerLinkedCopyRebind, LowerLinkedCharacterLocal } from "./linked_char_iter_c.ku"
++import { OpenLinkedForLoop, CloseLinkedForLoop, LinkedCountdownIndex, LinkedCountedInitial, ReadLinkedLocalThunk, FinishLinkedLocalThunk, LowerLinkedCopyRebind, LowerLinkedCharacterLocal } from "./linked_char_iter_c.ku"
+ import { BindLinkedCatch, CheckLinkedCountedBoundWrites, DropLinkedNullScope, MergeLinkedConditionalMembers, MergeLinkedGuardOwners } from "./linked_member_ownership.ku"
+ import { FinishCountedBody, EndCursorJump, StoreLinkedFinallyReturn, LowerLinkedOwnedDestructure,

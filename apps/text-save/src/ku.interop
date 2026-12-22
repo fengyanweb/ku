@@ -1,0 +1,7 @@
+kind = "native"
+language = "c"
+module = "save"
+header = "save.h"
+source.1 = "save.c"
+export.Store = "ku_store_text"
+borrow.Store = "cstr"

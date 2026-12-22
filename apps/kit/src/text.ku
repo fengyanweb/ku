@@ -1,0 +1,31 @@
+fn SplitChar(text: str, separator: str): [str]! {
+    if (separator.len() != 1) fail "separator must be one Unicode scalar"
+    if (text.byte_len() > 1000000) fail "text exceeds 1000000 bytes"
+    chars = text.chars()
+    pieces: [str] = []
+    part = ""
+    for i in chars.len() {
+        if (chars[i] == separator) {
+            if (pieces.len() >= 65535) fail "too many fields"
+            pieces = pieces.push(part)
+            part = ""
+        } else {
+            part += chars[i].clone()
+        }
+    }
+    pieces = pieces.push(part)
+    return ok(pieces)
+}
+
+fn Join(&fields: [str], sep: str): str! {
+    result = ""
+    for i in fields.len() {
+        if (i != 0) {
+            if (sep.byte_len() > 1000000 - result.byte_len()) fail "joined text too long"
+            result += sep.clone()
+        }
+        if (fields[i].byte_len() > 1000000 - result.byte_len()) fail "joined text too long"
+        result += fields[i].clone()
+    }
+    return ok(result)
+}

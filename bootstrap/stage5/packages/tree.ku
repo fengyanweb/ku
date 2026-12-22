@@ -1,0 +1,154 @@
+import { TreeHash, TreeStage } from "./tree_stream.ku"
+import { fs, string } from "std"
+import { AppendText, AppendField, Digest } from "./digest.ku"
+
+struct TreeEntries {
+    paths: [str]
+    visited: int
+}
+
+// Ignore these names only outside the importable source tree. Inside that
+// tree the official package digest excludes them, so accepting the directory
+// could let an import select an unauthenticated source. Reject before reading.
+fn ignored(name: str): bool {
+    lower = name.lower()
+    return lower == ".git" || lower == ".hg" || lower == ".svn" || lower == ".ku" || lower == "target" || lower == "node_modules" || lower == "ku.lock" || lower == ".env" || lower.starts_with(".env.")
+}
+
+// The standard library returns directory entries in path order. Visit each
+// directory immediately, matching collect_source_hash (not a global sort).
+fn collect(&root: str, directory: str, depth: int, input: TreeEntries): TreeEntries! {
+    if (depth > 16) fail "local package directory nesting exceeds 16"
+    start = directory.len()+1
+    entries = fs.read_dir(directory)?
+    count = input.visited + entries.len()
+    if (count > 512) fail "local package has too many entries"
+    paths = input.paths
+    for entry in entries {
+        relative = string.slice(entry.clone(), root.len()+1, entry.len())?
+        if (depth == 0 && relative != "ku.mod" && relative != "src"
+        && relative != "LICENSE" && relative != "LICENSE.md" && relative != "LICENSE.txt"
+        && relative != "NOTICE" && relative != "NOTICE.md" && relative != "NOTICE.txt"
+        && relative != "COPYING") continue
+        if (depth > 0) {
+            child = string.slice(entry.clone(),start,entry.len())?
+            excluded = ignored(child)
+            if (excluded) fail "excluded package file inside source tree"
+        }
+        if (relative.byte_len() > 512 || relative.contains("\\") || relative.contains("\n") || relative.contains("\r")) fail "invalid package file name"
+        if (fs.is_dir(entry.clone())) {
+            nested = collect(root, entry, depth+1, TreeEntries {paths:paths, visited:count})?
+            count = nested.visited
+            paths = nested.paths
+        } else {
+            if (!fs.is_file(entry)) fail "package contains a link or non-regular file"
+            if (paths.len() >= 256) fail "local package exceeds 256 files"
+            paths = paths.push(relative)
+        }
+    }
+    return ok(TreeEntries {paths:paths, visited:count})
+}
+
+// Recognize the local provider header on the same bytes that are hashed.
+// Descriptor references are inert data. Never follow them or prepare a bridge.
+fn provider(&text: str): bool {
+    for kind in ["native","python","rust","go","javascript"] {
+        header = "kind = \""+kind+"\""
+        if (text == header || text.starts_with(header.clone()+"\n") || text.starts_with(header.clone()+"\r\n")) return true
+    }
+    return false
+}
+
+// Local, UTF-8 source packages only. Reject instead of silently skipping a
+// file the subset cannot read or authenticate.
+struct PackageContents {
+    digest: str
+    paths: [str]
+    contents: [str]
+}
+
+// A reached foreign package is re-read against its locked digest. Return
+// exactly the bytes hashed here, never reopen those files for publication.
+fn PackageSnapshot(root: str, interop: bool, retain: bool): PackageContents! {
+    empty: [str] = []
+    listing = collect(root, root.clone(), 0, TreeEntries {paths:empty, visited:0})?
+    data: [int] = []
+    data = AppendText(data, "ku-package-tree-v1")?
+    data = data.push(0)
+    descriptor = false
+    manifest = false
+    saved: [str] = []
+    keys: [str] = []
+    for path in listing.paths {
+        content = fs.read(root.clone()+"/"+path.clone())?
+        if (data.len()+path.byte_len()+content.byte_len()+16 > 1000000) fail "local package digest exceeds 1000000 bytes"
+        if (path == "ku.mod") manifest = true
+        if (interop && path == "src/ku.interop") {
+            if (!provider(content)) fail "unsupported local interop provider"
+            descriptor = true
+        }
+        if (retain && path.starts_with("src/")) {
+            keys = keys.push(string.slice(path.clone(),4,path.len())?)
+            saved = saved.push(content.clone())
+        }
+        data = AppendField(data, path)?
+        data = AppendField(data, content)?
+    }
+    if (interop && (!manifest || !descriptor)) fail "expected authenticated ku.mod and src/ku.interop"
+    return ok(PackageContents {digest:Digest(data),paths:keys,contents:saved})
+}
+
+fn PackageDigest(root: str, interop: bool): str! {
+    // Only a package with its own interop descriptor can include native
+    // sources larger than the language's individual text-read budget.
+    if (interop) {
+        empty: [str] = []
+        listing = collect(root, root.clone(), 0, TreeEntries {paths:empty, visited:0})?
+        packed = ""
+        for path in listing.paths {
+            packed += path + "\n"
+        }
+        record = TreeHash(root, packed)?
+        header = string.slice(record.clone(),64,record.len())?
+        if (!provider(header)) fail "unsupported local interop provider"
+        hex = string.slice(record,0,64)?
+        return ok("sha256-"+hex)
+    }
+    snapshot = PackageSnapshot(root,interop,false)?
+    return ok(snapshot.digest)
+}
+
+// Only invoked for a reached, locked C package in a private scanner stage.
+fn DropLockedTree(&path: str, depth: int): null! {
+    if (depth > 16) fail "unexpected package copy depth"
+    for entry in fs.read_dir(path.clone())? {
+        if (fs.is_dir(entry.clone())) DropLockedTree(entry,depth+1)?
+        else if (fs.is_file(entry.clone())) fs.remove_file(entry)?
+        else fail "unexpected entry in private package copy"
+    }
+    return fs.remove_empty_dir(path.clone())
+}
+
+fn LockedTree(&root: str, &dest: str, &digest: str): [str]! {
+    empty: [str] = []
+    listing = collect(root,root.clone(),0,TreeEntries{paths:empty,visited:0})?
+    packed = ""
+    names: [str] = []
+    for path in listing.paths {
+        packed += path.clone()+"\n"
+        if (path.starts_with("src/")) names = names.push(string.slice(path.clone(),4,path.len())?)
+    }
+    state = TreeStage(root,packed,dest)?
+    if (state < 0) fail "cannot reserve private C package"
+    target = dest.clone()+"/.ku-interop-pkg"
+    try {
+        if (state != 0) fail "could not stage C package within the locked tree limits"
+        // Recompute the original digest on the private copy. Neither files
+        // nor descriptor paths are subsequently reopened from the caller.
+        if (PackageDigest(target.clone(),true)? != digest) fail "C package changed during discovery"
+    } catch (issue) {
+        DropLockedTree(target,0)?
+        fail issue.message
+    }
+    return ok(names)
+}

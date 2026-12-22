@@ -1,0 +1,483 @@
+diff --git a/bootstrap/semantics/linked_owner_assignment_c.ku b/bootstrap/semantics/linked_owner_assignment_c.ku
+--- a/bootstrap/semantics/linked_owner_assignment_c.ku
++++ b/bootstrap/semantics/linked_owner_assignment_c.ku
+@@ -1,7 +1,7 @@
+ import { RangeStride } from "./scalar_int_c.ku"
+ import { CheckLinkedLocalInitializer, LinkedLocalCaptures, ReadLinkedParameterCaptures, RetainLinkedField } from "./linked_nullable_reader_c.ku"
+ import { RejectLocalCapture, RequireLinkedMutableBinding } from "./call_contracts.ku"
+-import { ContainsIndex, ContainsType } from "./struct_projection_c.ku"
++import { ContainsIndex } from "./struct_projection_c.ku"
+ import { TypeNameBinding } from "./type_names.ku"
+ import { Node } from "../stage2/ast.ku"
+ import { DeclarationSpan } from "./names.ku"
+@@ -11,8 +11,8 @@
+ import { AppendLinkedArrayElement, LowerLinkedArrayBinding } from "./linked_array_fields_c.ku"
+ import { LinkedCountBound, LinkedIncreasingGuard, LinkedLiveIntBinding, LinkedMemberUnavailable, LinkedNullDropC, MoveLinkedNullSlot, RecordLinkedMemberMove, RequireLinkedMove } from "./linked_member_ownership.ku"
+ import { LinkedLocalAppend, LinkedNullBinding, LinkedNullExpression, LinkedNullFunction, LinkedNullIntArrayOwner, LinkedNullOwnedArray, LinkedNullRegion, LinkedNullSlot, LinkedNullState, LinkedNullValue } from "./link_plan_c.ku"
+-import { LinkedCheckedResultCType, LinkedIntResult, LinkedNullArrayElement, LinkedNullCType, LinkedNullChild, LinkedNullNode, LinkedNullProject, LinkedNullType, LinkedStringResult, ReadLinkedOwnedArray, SameLinkedType } from "./linked_null_types_c.ku"
+-import { AddLinkedNullSlot, ReadLinkedNullParametersFrom } from "./linked_parameters_c.ku"
++import { LinkedCheckedResultCType, LinkedIntResult, LinkedNullArrayElement, LinkedNullCType, LinkedNullChild, LinkedNullNode, LinkedNullProject, LinkedStringResult, ReadLinkedOwnedArray, SameLinkedType } from "./linked_null_types_c.ku"
++import { AddLinkedNullSlot, LinkedFieldAppendPlace, ReadLinkedNullParametersFrom } from "./linked_parameters_c.ku"
+ import { FinishLinkedFunctionC } from "./guarded_struct_c.ku"
+ import { ReadOwnedArrayPushArgument } from "./struct_array_c.ku"
+ import { CloneLinkedStringArray } from "./struct_string_calls.ku"
+@@ -108,7 +108,9 @@
+         RejectLayout("linked_record_for_scope", "owned array iteration needs a fresh local binding within the control bound", at.clone())?
+     }
+     before = state.slots.len()
+-    input = LowerLinkedNullValue(project, state, source, 0)?
++    // Only a tracked field can provide its owned header. Iteration still
++    // snapshots the array and leaves the original field accessible.
++    input = LinkedFieldAppendPlace(LowerLinkedNullValue(project, state, source, 0)?)
+     owner = input.value.clone()
+     strings = owner.ty.declaration_kind == "OwnedStringArray"
+     if ((!LinkedNullOwnedArray(owner.ty) && !strings) || owner.borrowed || owner.slot == 0 ||
+@@ -321,7 +323,10 @@
+     }
+     initializer = statement.edge_count - 1
+     source = LinkedNullChild(project, 1, statement, initializer)
+-    value = LowerLinkedNullValue(project, state, source, 0)?
++    // Reading a [str] field gives its validated address. Only a tracked
++    // owner can supply the header here. MoveLinkedNullSlot still checks
++    // the move and clears the original field before the parent is dropped.
++    value = LinkedFieldAppendPlace(LowerLinkedNullValue(project, state, source, 0)?)
+     if (retained) { value = RetainLinkedField(project, value, source)? }
+     ty = value.value.ty.clone()
+     CheckLinkedLocalInitializer(project, statement, ty)?
+diff --git a/bootstrap/semantics/names.ku b/bootstrap/semantics/names.ku
+--- a/bootstrap/semantics/names.ku
++++ b/bootstrap/semantics/names.ku
+@@ -1,4 +1,4 @@
+-import { Node, ParseOutput, ValidateParseOutput } from "../stage2/ast.ku"
++import { FirstSubtreeNode, Node, ParseOutput, ValidateParseOutput } from "../stage2/ast.ku"
+ import { DiagnosticCanonical, MakeDiagnostic } from "../stage2/diagnostic.ku"
+ import { Span, SpanCanonical } from "../stage2/span.ku"
+
+@@ -158,26 +158,47 @@
+             if (writesParameter(nodes, edges, statement, name)) {
+                 RejectName("immutable_parameter", "cannot assign to immutable parameter '" + name.clone() + "'", DeclarationSpan(statement))?
+             }
+-            nested = 0
+-            if (IsNamedFunction(statement.kind)) { nested = edges[cursor] }
+-            else if (statement.kind == "VarDecl" || statement.kind == "Assign") {
+-                if (end > first && nodes[edges[end - 1] - 1].kind == "FunctionExpr") { nested = edges[end - 1] }
+-            }
+-            if (nested != 0) {
+-                function = nodes[nested - 1].clone()
+-                args = function.first_edge
+-                body_stop = args + function.edge_count
+-                body_start = ParameterEnd(nodes, edges, args, body_stop)
+-                captures = function.text != name
+-                while (args < body_start && captures) {
+-                    captures = nodes[edges[args] - 1].text != name
+-                    args = args + 1
+-                }
+-                if (captures) { checkParameterBlock(nodes, edges, body_start, body_stop, name, true, false)? }
+-            }
+-            if ((statement.kind == "VarDecl" || IsNamedFunction(statement.kind)) && statement.text == name) {
+-                return ok(null)
+-            }
++        }
++        // Descend into the nearest callback bodies in this expression. Branch
++        // bodies were visited with their own bindings above. A for binder does
++        // not mask the source expression, only the body.
++        probe = edges[cursor]
++        if (statement.kind == "If" || statement.kind == "While" || statement.kind == "For") {
++            probe = edges[first]
++        }
++        if (statement.kind == "Try") { probe = 0 }
++        low = 1
++        if (probe > 0) { low = FirstSubtreeNode(nodes, edges, probe) }
++        closures: [int] = []
++        span = probe - low + 1
++        inside = 0
++        while (inside < span) {
++            if (probe >= low) {
++                if (IsNamedFunction(nodes[probe - 1].kind) || nodes[probe - 1].kind == "FunctionExpr") {
++                    closures = closures.push(probe)
++                    probe = FirstSubtreeNode(nodes, edges, probe)
++                }
++                probe = probe - 1
++            }
++            inside = inside + 1
++        }
++        remaining = closures.len()
++        while (remaining > 0) {
++            nested = closures[remaining - 1]
++            function = nodes[nested - 1].clone()
++            args = function.first_edge
++            body_stop = args + function.edge_count
++            body_start = ParameterEnd(nodes, edges, args, body_stop)
++            captures = function.text != name
++            while (args < body_start && captures) {
++                captures = nodes[edges[args] - 1].text != name
++                args = args + 1
++            }
++            if (captures) { checkParameterBlock(nodes, edges, body_start, body_stop, name, true, false)? }
++            remaining = remaining - 1
++        }
++        if ((statement.kind == "VarDecl" || IsNamedFunction(statement.kind)) && statement.text == name) {
++            return ok(null)
+         }
+         if (stop_at_exit && cursor + 1 < stop && parameterBlockExit(nodes, edges, cursor, cursor + 1, false)) {
+             return ok(null)
+diff --git a/bootstrap/semantics/scalar_int_calls.ku b/bootstrap/semantics/scalar_int_calls.ku
+--- a/bootstrap/semantics/scalar_int_calls.ku
++++ b/bootstrap/semantics/scalar_int_calls.ku
+@@ -340,7 +340,40 @@
+     return true
+ }
+
++// A reverse scan may lower the cursor before using it. Keep this update
++// in the body, so reads and checked failures see the decremented value.
++// A loop containing only the decrement stays on its existing counted path.
++fn decrementsFirst(&arena: Arena, &loop: Node, &guard: Node): bool {
++    if (loop.edge_count < 3) { return false }
++    cursor = boundChild(arena.nodes, arena.edges, guard, 0)
++    zero = boundChild(arena.nodes, arena.edges, guard, 1)
++    if (cursor.kind != "Variable" || cursor.edge_count != 0 || zero.kind != "Int" ||
++        zero.edge_count != 0 || zero.int_value != 0) { return false }
++    step = boundChild(arena.nodes, arena.edges, loop, 1)
++    if (step.text != cursor.text || !narrowingArm(arena.nodes, arena.edges, step, "", cursor.text, "")) { return false }
++    change = boundChild(arena.nodes, arena.edges, step, 0)
++    one = boundChild(arena.nodes, arena.edges, change, 1)
++    if (one.int_value != 1 || one.edge_count != 0) { return false }
++    // Child ids are one-based. Start just after the first statement and
++    // include the final node, including writes in all nested branches.
++    start = arena.edges[loop.first_edge + 1]
++    end = arena.edges[loop.first_edge + loop.edge_count - 1]
++    pos = start
++    while (pos < end) {
++        n = arena.nodes[pos].clone()
++        if (n.kind == "CompoundAssign") {
++            dest = boundChild(arena.nodes, arena.edges, n, 0)
++            if (boundVariable(dest, cursor.text)) { return false }
++        }
++        if (n.text == cursor.text && (n.kind == "Assign" || n.kind == "VarDecl"
++            || n.kind == "ObjectDestructureLocal" || n.kind == "For")) { return false }
++        pos = pos + 1
++    }
++    return true
++}
++
+ fn CompoundRange(&arena: Arena, &loop: Node, &guard: Node, indirect: int): bool {
++    if (boundBinary(guard, ">")) { return indirect == 0 && decrementsFirst(arena, loop, guard) }
+     if (boundBinary(guard, "&&")) { return true }
+     // Mutable captures can write the induction variables indirectly.
+     if (indirect != 0 || !boundBinary(guard, "||")) { return false }
+diff --git a/bootstrap/stage3/functions.ku b/bootstrap/stage3/functions.ku
+--- a/bootstrap/stage3/functions.ku
++++ b/bootstrap/stage3/functions.ku
+@@ -1,10 +1,11 @@
+ import { Token } from "../stage1/token.ku"
+ import { Span, SpanFromToken, SpanMerge } from "../stage2/span.ku"
+-import { Node, Arena, ParseOutput, ValidateParseOutput } from "../stage2/ast.ku"
+-import { AppendStage3Node, RejectAt, RejectAtPoint, SpanFromNode, WindowToken } from "./support.ku"
++import { Node, Arena, EmptyArena, ParseOutput, ValidateParseOutput } from "../stage2/ast.ku"
++import { AppendStage3Node, RejectAt, RejectAtPoint, SpanFromNode, ReadStage3ProgramSpan, WindowToken } from "./support.ku"
+ import { ReadFunctionHeader } from "./function_header.ku"
+ import { DeclarationRead } from "./structs.ku"
+ import { ReadFunctionBodySpan } from "./statements.ku"
++import { ReadExpressionEnd } from "./body_support.ku"
+
+ // Find the exclusive end of one module-level function, including its
+ // nested blocks. An unfinished declaration stops at the scanner EOF.
+@@ -183,3 +184,259 @@
+     output = ValidateParseOutput(ParseOutput { arena: function_arena, root: function })?
+     return ok(DeclarationRead { output: output, consumed: last_index - first, work: body_work, start: function_start })
+ }
++
++// Shared token windows for function literals. The declaration reader and the
++// linked reader reconstruct the original expression before lowering any types.
++struct Literal {
++    start: int
++    end: int
++    arrow: int
++}
++
++fn literalStart(&tokens: [Token], start: int): bool {
++    prev = tokens[start - 1].kind.clone()
++    if (tokens[start].kind == "Fn" && tokens[start + 1].kind == "LParen") {
++        return prev == "Return" || prev == "LBracket" || prev == "LParen" || prev == "Comma"
++    }
++    return tokens[start].kind == "LParen" && (prev == "Return" || prev == "Equal")
++}
++
++fn findLiteral(&tokens: [Token], start: int): Literal! {
++    absent = Literal { start: start, end: 0, arrow: 0 }
++    arrow = tokens[start].kind == "LParen"
++    first = start
++    if (!arrow) { first = first + 1 }
++    depth = 0
++    last = tokens.len() - 1
++    i = first
++    while (i < last) {
++        k = tokens[i].kind.clone()
++        if (k == "LParen" || k == "LBracket") { depth = depth + 1 }
++        if (k == "RParen" || k == "RBracket") { depth = depth - 1 }
++        if (depth < 0 || k == "RBrace" || k == "Equal" || k == "Semicolon") { return ok(absent) }
++        if (depth == 0) {
++            if (arrow) {
++                if (tokens[i + 1].kind != "Arrow") { return ok(absent) }
++                body = i + 2
++                if (body >= last) { return ok(absent) }
++                if (tokens[body].kind == "LBrace") {
++                    close = ModuleFunctionEnd(tokens, body, tokens[last])?
++                    if (tokens[close - 1].kind != "RBrace") { return ok(absent) }
++                    return ok(Literal { start: start, end: close, arrow: i + 1 })
++                }
++                end = ReadExpressionEnd(tokens, body, last, "value")?
++                if (end <= body) { return ok(absent) }
++                return ok(Literal { start: start, end: end, arrow: i + 1 })
++            }
++            if (k == "Comma") { return ok(absent) }
++            if (k == "LBrace") {
++                close = ModuleFunctionEnd(tokens, i, tokens[last])?
++                if (tokens[close - 1].kind != "RBrace") { return ok(absent) }
++                return ok(Literal { start: start, end: close, arrow: 0 })
++            }
++        }
++        i = i + 1
++    }
++    return ok(absent)
++}
++
++fn ReadInlineFunctions(&tokens: [Token], arguments_only: bool): [Literal]! {
++    items: [Literal] = []
++    last = tokens.len() - 1
++    i = 0
++    // The comma in [a, fn(){}] is not a call separator. Track delimiter
++    // roles only up to a possible linked literal, once per source token.
++    frames: [int] = []
++    parents: [int] = []
++    depth = 0
++    scanned = 0
++    while (i < last) {
++        candidate = i > 0 && (!arguments_only || (tokens[i].kind == "Fn" &&
++            (tokens[i - 1].kind == "LParen" || tokens[i - 1].kind == "Comma"))) && literalStart(tokens, i)
++        if (candidate && arguments_only) {
++            stop = i
++            j = scanned
++            while (j < stop) {
++                kind = tokens[j].kind.clone()
++                if (kind == "LParen" || kind == "LBracket" || kind == "LBrace") {
++                    call = 0
++                    if (kind == "LParen" && j > 0) {
++                        head = tokens[j - 1].kind.clone()
++                        if ((head == "Ident" && (j < 2 || tokens[j - 2].kind != "Fn"))
++                            || head == "RParen" || head == "RBracket") { call = 1 }
++                    }
++                    parents = parents.push(depth)
++                    frames = frames.push(call)
++                    depth = frames.len()
++                } else if (kind == "RParen" || kind == "RBracket" || kind == "RBrace") {
++                    if (depth > 0) { depth = parents[depth - 1] }
++                }
++                j = j + 1
++            }
++            scanned = j
++            candidate = depth > 0 && frames[depth - 1] == 1
++        }
++        if (candidate) {
++            item = findLiteral(tokens, i)?
++            if (item.end != 0) {
++                if (items.len() >= 32) { fail "inline function limit exceeded" }
++                items = items.push(item)
++            }
++        }
++        i = i + 1
++    }
++    return ok(items)
++}
++
++// A marker is a non-spellable scanner identity carrying the full span of
++// the literal. A separate function window preserves every original body token.
++fn marker(&first: Token, &last: Token, &kind: str): Token {
++    t = first.clone()
++    t.kind = kind.clone()
++    t.lexeme = "#inline"
++    t.end_offset = last.end_offset
++    t.end_column = last.end_column
++    t.end_line = last.end_line
++    return t
++}
++
++fn fold(&tokens: [Token], &items: [Literal], out: [Token], lo: int, hi: int, next: int): [Token]! {
++    result = out
++    i = lo
++    j = next
++    pending = i < hi
++    while (pending) {
++        if (result.len() >= 4095) { fail "inline token budget exceeded" }
++        while (j < items.len() && items[j].start < i) { j = j + 1 }
++        if (j < items.len() && items[j].start == i) {
++            if (items[j].end > hi) { fail "invalid inline function boundary" }
++            name = marker(tokens[i], tokens[items[j].end - 1], "Ident")
++            result = result.push(name)
++            i = items[j].end
++        } else {
++            token = tokens[i].clone()
++            result = result.push(token)
++            i = i + 1
++        }
++        pending = i < hi
++    }
++    return ok(result)
++}
++
++fn InlineWindows(&tokens: [Token], &items: [Literal]): [Token]! {
++    last = tokens.len() - 1
++    empty: [Token] = []
++    stream = fold(tokens, items, empty, 0, last, 0)?
++    j = 0
++    while (j < items.len()) {
++        first = items[j].start
++        end = items[j].end
++        arrow = items[j].arrow
++        head = marker(tokens[first], tokens[first], "Fn")
++        stream = stream.push(head)
++        name = marker(tokens[first], tokens[first], "Ident")
++        stream = stream.push(name)
++        if (arrow == 0) {
++            stream = fold(tokens, items, stream, first + 1, end, j + 1)?
++        } else {
++            stream = fold(tokens, items, stream, first, arrow, j + 1)?
++            body = arrow + 1
++            if (tokens[body].kind == "LBrace") {
++                stream = fold(tokens, items, stream, body, end, j + 1)?
++            } else {
++                open = marker(tokens[arrow], tokens[arrow], "LBrace")
++                stream = stream.push(open)
++                implicit = marker(tokens[body], tokens[body], "Return")
++                stream = stream.push(implicit)
++                stream = fold(tokens, items, stream, body, end, j + 1)?
++                close = marker(tokens[end - 1], tokens[end - 1], "RBrace")
++                stream = stream.push(close)
++            }
++        }
++        j = j + 1
++    }
++    if (stream.len() >= 4096) { fail "inline token budget exceeded" }
++    eof = tokens[last].clone()
++    stream = stream.push(eof)
++    return ok(stream)
++}
++
++// The frozen reader validates every function independently. Reinsert each
++// anonymous subtree where its single marker appeared, then validate the whole
++// relocated post-order tree before emitting any IR.
++fn RestoreInline(parsed: ParseOutput, count: int): ParseOutput! {
++    origin = parsed.arena
++    nodes = origin.nodes
++    edges = origin.edges
++    root = nodes[nodes.len() - 1].clone()
++    real = root.edge_count - count
++    if (real < 1) { fail "missing enclosing declaration" }
++    base = root.first_edge + real - 1
++    stop = edges[base]
++    back: [int] = []
++    limits: [int] = []
++    ids: [int] = []
++    for n in nodes.len() { ids = ids.push(0) }
++    result = EmptyArena()
++    cursor = 0
++    opened = 0
++    level = 0
++    steps = 0
++    active = cursor < stop
++    while (active) {
++        steps = steps + 1
++        if (steps >= nodes.len()) { fail "inline tree budget exceeded" }
++        node = nodes[cursor].clone()
++        if (node.kind == "Variable" && node.text == "#inline") {
++            if (opened >= count) { fail "invalid inline reference" }
++            back = back.push(cursor)
++            limits = limits.push(stop)
++            back[level] = cursor
++            limits[level] = stop
++            level = level + 1
++            cursor = edges[base + opened]
++            opened = opened + 1
++            stop = edges[base + opened]
++            if (node.offset != nodes[stop - 1].offset || node.end_offset != nodes[stop - 1].end_offset) {
++                fail "inline expression span mismatch"
++            }
++        } else {
++            if (level > 0 && cursor == stop - 1) {
++                if (node.kind != "Function" || node.text != "#inline") { fail "invalid inline body" }
++                node.kind = "FunctionExpr"
++                node.text = ""
++                level = level - 1
++                cursor = back[level]
++                stop = limits[level]
++            }
++            children: [int] = []
++            count_children = node.edge_count
++            j = 0
++            while (j < count_children) {
++                child = ids[edges[node.first_edge + j] - 1]
++                children = children.push(child)
++                j = j + 1
++            }
++            at = Token { kind: "", lexeme: "", int_value: 0, line: node.line, column: node.column,
++                offset: node.offset, end_line: node.end_line, end_column: node.end_column, end_offset: node.end_offset }
++            { arena: result, root: id } = AppendStage3Node(node.kind.clone(), node.text.clone(), node.int_value,
++                SpanFromNode(node), children, at, result)?
++            ids[cursor] = id
++            cursor = cursor + 1
++        }
++        active = cursor < stop
++    }
++    if (level != 0 || opened != count) { fail "unconsumed inline body" }
++    top: [int] = []
++    item = 0
++    while (item < real) {
++        root_id = ids[edges[root.first_edge + item] - 1]
++        top = top.push(root_id)
++        item = item + 1
++    }
++    span = ReadStage3ProgramSpan(result.nodes, top)
++    point = Token { kind: "", lexeme: "", int_value: 0, line: span.line, column: span.column,
++        offset: span.offset, end_line: span.end_line, end_column: span.end_column, end_offset: span.end_offset }
++    { arena, root: program } = AppendStage3Node("Program", "", 0, span, top, point, result)?
++    return ValidateParseOutput(ParseOutput { arena: arena, root: program })
++}
+diff --git a/bootstrap/stage3/parser.ku b/bootstrap/stage3/parser.ku
+--- a/bootstrap/stage3/parser.ku
++++ b/bootstrap/stage3/parser.ku
+@@ -8,7 +8,7 @@
+ import { ReadModuleImport } from "./imports.ku"
+ import { DeclarationRead, ReadModule } from "./structs.ku"
+ import { ReadBracedDeclaration } from "./enums.ku"
+-import { ModuleFunctionEnd, ReadFunction, ReadCompilerFunction } from "./functions.ku"
++import { ModuleFunctionEnd, ReadFunction, ReadCompilerFunction, ReadInlineFunctions, InlineWindows, RestoreInline } from "./functions.ku"
+
+ // Stage 3 is intentionally a strict, useful subset of the production Rust
+ // parser. It accepts top-level module/struct/enum declarations and named
+@@ -64,7 +64,14 @@
+ // Compiler input uses the scanner's file ceiling and charges each actual
+ // expression window. Keep the original script entry's legacy ceilings.
+ fn ParseModule(source: str): ParseOutput! {
+-    return LowerClosedObjects(SpecializeScalarModule(ParseBoundedModule(source, true)?)?)
++    size = source.len()
++    tokens = Scan(source)?
++    callbacks = ReadInlineFunctions(tokens, true)?
++    count = callbacks.len()
++    if (count != 0) { tokens = InlineWindows(tokens, callbacks)? }
++    parsed = ParseScannedTokens(tokens, size, true)?
++    if (count != 0) { parsed = RestoreInline(parsed, count)? }
++    return LowerClosedObjects(SpecializeScalarModule(parsed)?)
+ }
+
+ fn CopyFunctionWindow(&tokens: [Token], first: int, end: int): [Token] {
+@@ -110,6 +117,10 @@
+ fn ParseBoundedModule(source: str, compiler_input: bool): ParseOutput! {
+     source_length = source.len()
+     tokens = Scan(source)?
++    return ParseScannedTokens(tokens, source_length, compiler_input)
++}
++
++fn ParseScannedTokens(tokens: [Token], source_length: int, compiler_input: bool): ParseOutput! {
+     if (tokens.len() == 0) {
+         RejectAtPoint("invalid_token_stream", "token stream must contain exactly one final EOF")?
+     }

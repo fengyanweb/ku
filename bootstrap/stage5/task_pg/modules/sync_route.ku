@@ -1,0 +1,72 @@
+// A route retains one immutable shared cell for its whole registration.
+// No per-request client clones, global handler tables or new threads.
+import { Op } from "./numeric.ku"
+import { PgBytes, PgStatic } from "./pg_operands.ku"
+import { PgDefinition } from "./pg_tree.ku"
+import { SyncAtom, SyncReturn, SyncNamespace, SyncMethod, SyncProtected, SyncHtml, SyncUnwrap } from "./sync_shape.ku"
+
+fn syncDepth():str {
+    return "if (++__ku_call_depth>KU_MAX_CALL_DEPTH) { fprintf(stderr,\"maximum call depth exceeded: %d\\n\",KU_MAX_CALL_DEPTH); exit(1); }\n"
+}
+
+fn SyncFileBody(&ops:[Op],&up:[int],arg:int):str! {
+    SyncNamespace(ops,"fs")?
+    helper=SyncHtml(ops,up,arg)?
+    fallback=SyncProtected(ops,helper)?
+    seed=ops[helper].body[0]
+    initial=ops[seed].args[0]
+    ret=SyncReturn(ops,helper)?
+    if (PgDefinition(ops,up,seed)>=0 || !SyncAtom(ops[ret],"Variable",0) || ops[ret].text!=ops[seed].text)
+        fail "pg sync file returns another binding"
+    block=ops[ops[helper].body[1]].body[0]
+    if (ops[block].body.len()!=1) fail "pg sync unexpected file operation"
+    read=SyncUnwrap(ops,ops[block].body[0],ops[seed].text)?
+    method=SyncMethod(ops,read,"fs")?
+    if (method!="read" || ops[read].args.len()!=2) fail "pg sync expected file read"
+    path=ops[read].args[1]
+    if (!SyncAtom(ops[path],"String",0)) fail "pg sync expected file path"
+    out=syncDepth()
+    out+=PgBytes(initial,ops[initial].text)?
+    out+=PgBytes(fallback,ops[fallback].text)?
+    out+=PgBytes(path,ops[path].text)?
+    out+="KuString body="+PgStatic(initial)+";\nKuResult_str input=ku_fs_read("+PgStatic(path)+");\n"
+    out+="ku_string_drop(&body);\nif(input.ok) body=ku_result_take_str(&input);\nelse body="+PgStatic(fallback)+";\n"
+    out+="ku_result_drop_str(&input);\n--__ku_call_depth;\n"
+    return ok(out)
+}
+
+fn SyncCapture():str {
+    return "typedef struct { KuEnvHeader h; KuCell_pg_client *cell; } KuStagePgSyncEnv;\nstatic void ku_stage_pg_sync_hold(void *p) {\n    KuStagePgSyncEnv *e=p; ku_refcount_retain(&e->h.rc,\"closure environment\");\n}\nstatic void ku_stage_pg_sync_drop(void *p) {\n    KuStagePgSyncEnv *e=p;\n    if(ku_refcount_release(&e->h.rc,\"closure environment\")) { ku_cell_pg_client_release(e->cell); free(e); }\n}\n"
+}
+
+fn SyncRouteCode(&ops:[Op],site:int,&verb:str,&kind:str,statements:str):str! {
+    route=ops[site].args[0]
+    path=ops[route].args[1]
+    cap=kind=="text"
+    suffix=str(site)
+    fnName="ku_stage_pg_invoke_"+suffix.clone()
+    code="static KuStruct___ku_http_response "+fnName.clone()+"(void *raw) {\n"
+    code+=syncDepth()
+    code+="KuStruct___ku_http_response response={0};\nint expired=__ku_handler_timeout_poll();\nif (expired) __ku_handler_timeout_enter();\nelse {\n"
+    if (cap) code+="KuPgClient *client=((KuStagePgSyncEnv*)raw)->cell->value;\n"
+    else code+="(void)raw;\n"
+    code+=statements
+    if (kind!="json") {
+        mime="text/plain; charset=utf-8"
+        if (kind=="html") mime="text/html; charset=utf-8"
+        code+=PgBytes(site,mime)?
+        code+="if (__ku_handler_timeout_poll()) { expired=1; __ku_handler_timeout_enter(); ku_string_drop(&body); }\n"
+        code+="else { response.status=200; response.content_type="+PgStatic(site)+"; response.body=ku_string_move(&body); }\n"
+    }
+    code+="}\nif(expired) __ku_handler_timeout_leave();\n--__ku_call_depth;\nreturn response;\n}\n"
+    code+="static bool ku_stage_pg_sync_"+suffix+"(KuHttpServer *app,KuCell_pg_client *cell) {\nif(!app) return false;\n"
+    code+=PgBytes(route,verb)?
+    code+=PgBytes(path,ops[path].text)?
+    if (cap) {
+        code+="if(!cell||!cell->value) return false;\nKuStagePgSyncEnv *environment=malloc(sizeof(*environment));\nif(!environment) return false;\nenvironment->h.retain=ku_stage_pg_sync_hold; environment->h.release=ku_stage_pg_sync_drop;\nku_atomic_refcount_init(&environment->h.rc); environment->cell=cell; ku_cell_pg_client_retain(cell);\n"
+    } else code+="(void)cell;\nvoid *environment=NULL;\n"
+    code+="KuStruct___ku_http_response (*callback)(void*)="+fnName+";\n"
+    code+="KuHttpServer *registered=ku_http_server_add_route(app,"+PgStatic(route)+","+PgStatic(path)+",(void*)callback,environment,0,0);\n"
+    if (cap) code+="ku_stage_pg_sync_drop(environment);\n"
+    return ok(code+"return registered==app;\n}\n")
+}

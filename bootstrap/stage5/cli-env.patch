@@ -1,0 +1,76 @@
+--- a/bootstrap/semantics/scalar_result_null.ku
++++ b/bootstrap/semantics/scalar_result_null.ku
+@@ -392,5 +392,5 @@
+     // operations outside the no-escape list. An explicit clone owns its result.
+     id = callee.node
+-    if (callee.unit == 0 && ((id >= 2 && id <= 4) || id == 16 || id == 17 || id == 19 || id >= 21 && id <= 24)) {
++    if (callee.unit == 0 && ((id >= 2 && id <= 4) || id == 16 || id == 17 || id == 19 || id >= 21 && id <= 25)) {
+         input = LinkedNullChild(project, 1, call, 1)
+         root = ProjectionPlaceRoot(project.supplied[0].named.parsed.arena.nodes,
+--- a/bootstrap/semantics/struct_layouts.ku
++++ b/bootstrap/semantics/struct_layouts.ku
+@@ -51,5 +51,8 @@
+
+ fn RejectLinkedBuiltinBorrow(id: int, at: Span): null! {
+-    if (id == 16 || id == 17 || id == 19 || id >= 21 && id <= 24) {
++    if (id == 25) {
++        return RejectLayout("linked_cli_borrow", "cli.env requires an owned name; clone the View explicitly", at)
++    }
++    if (id >= 16) {
+         return RejectLayout("linked_fs_borrow", "filesystem query requires an owned path; clone the View explicitly", at)
+     }
+--- a/bootstrap/semantics/type_names.ku
++++ b/bootstrap/semantics/type_names.ku
+@@ -404,26 +404,28 @@
+         return ProjectionBuiltinLink { name: "encode", namespace: "json", path: "std/json.ku", symbol: encoder }
+     }
+-    // Select both literals together. No runtime string construction.
+     fs_name = ""
+-    fs_symbol = ""
+-    if (id == 1) { fs_name = "read" fs_symbol = "ku_linked_dep_fs_read" }
+-    if (id == 9) { fs_name = "cwd" fs_symbol = "ku_linked_dep_fs_cwd" }
+-    if (id == 10) { fs_name = "write" fs_symbol = "ku_linked_dep_fs_write" }
+-    if (id == 11) { fs_name = "mkdir" fs_symbol = "ku_linked_dep_fs_mkdir" }
+-    if (id == 12) { fs_name = "write_new" fs_symbol = "ku_linked_dep_fs_write_new" }
+-    if (id == 13) { fs_name = "write_pair" fs_symbol = "ku_linked_dep_fs_write_pair" }
+-    if (id == 14) { fs_name = "read_dir" fs_symbol = "ku_linked_dep_fs_read_dir" }
+-    if (id == 16) { fs_name = "is_file" fs_symbol = "ku_linked_dep_fs_is_file" }
+-    if (id == 17) { fs_name = "is_dir" fs_symbol = "ku_linked_dep_fs_is_dir" }
+-    if (id == 19) { fs_name = "exists" fs_symbol = "ku_linked_dep_fs_exists" }
+-    if (id == 21) { fs_name = "temp_dir" fs_symbol = "ku_linked_dep_fs_temp_dir" }
+-    if (id == 22) { fs_name = "temp_file" fs_symbol = "ku_linked_dep_fs_temp_file" }
+-    if (id == 23) { fs_name = "remove_file" fs_symbol = "ku_linked_dep_fs_remove_file" }
+-    if (id == 24) { fs_name = "remove_empty_dir" fs_symbol = "ku_linked_dep_fs_remove_empty_dir" }
++    if (id == 1) { fs_name = "read" }
++    if (id == 9) { fs_name = "cwd" }
++    if (id == 10) { fs_name = "write" }
++    if (id == 11) { fs_name = "mkdir" }
++    if (id == 12) { fs_name = "write_new" }
++    if (id == 13) { fs_name = "write_pair" }
++    if (id == 14) { fs_name = "read_dir" }
++    if (id == 16) { fs_name = "is_file" }
++    if (id == 17) { fs_name = "is_dir" }
++    if (id == 19) { fs_name = "exists" }
++    if (id == 21) { fs_name = "temp_dir" }
++    if (id == 22) { fs_name = "temp_file" }
++    if (id == 23) { fs_name = "remove_file" }
++    if (id == 24) { fs_name = "remove_empty_dir" }
+     if (fs_name != "") {
++        fs_symbol = "ku_linked_dep_fs_" + fs_name.clone()
+         return ProjectionBuiltinLink { name: fs_name, namespace: "fs", path: "std/fs.ku", symbol: fs_symbol }
+     }
+     if (id == 15) {
+         return ProjectionBuiltinLink { name: "lower", namespace: "string", path: "std/string.ku", symbol: "ku_linked_dep_string_lower" }
++    }
++    if (id == 25) {
++        return ProjectionBuiltinLink { name: "env", namespace: "cli", path: "std/cli.ku", symbol: "ku_linked_dep_cli_env" }
+     }
+     if (id == 8) {
+--- a/bootstrap/semantics/struct_projection_c.ku
++++ b/bootstrap/semantics/struct_projection_c.ku
+@@ -319,4 +319,5 @@
+     if (name == "temp_dir") { return 21 }
+     if (name == "temp_file") { return 22 }
++    if (name == "env") { return 25 }
+     if (name == "remove_file") { return 23 }
+     if (name == "remove_empty_dir") { return 24 }

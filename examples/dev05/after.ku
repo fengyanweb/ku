@@ -1,0 +1,96 @@
+// DEV05. Same report and input contract as before.ku, no timestamp sidecar.
+import {fs} from "std"
+
+// 01. UTF-8 upload quota.
+fn upload_bytes(path: str): int! {
+    return fs.size(path)
+}
+
+// 02. Refresh timestamp.
+fn modified(path: str): int! {
+    return fs.modified_unix(path)
+}
+
+// 03. Count records without counting a final newline as an empty record.
+fn row_count(&text: str): int {
+    return text.lines().len()
+}
+
+// 04. Validate TSV width, including an empty final owner field.
+fn columns(&line: str): int {
+    return line.split("\t").len()
+}
+
+// 05. Report the first section marker as a Unicode scalar offset.
+fn section_marker(&title: str): int {
+    return title.index_of("::")
+}
+
+// 06. Parse a canonical signed decimal minute count.
+fn minutes(&value: str): int! {
+    number = value.parse_int()?
+    if (str(number) != value) fail "expected canonical minutes"
+    return ok(number)
+}
+
+// 07. Render all nonempty labels in their original order.
+fn labels(&tags: str): str {
+    values = tags.split(",")
+    kept: [str] = []
+    for i in values.len() {
+        if (values[i].trim() != "") kept = kept.push(values[i].trim())
+    }
+    return kept.join(" / ")
+}
+
+// 08. Build a review queue of unassigned IDs.
+fn unassigned(&rows: [str]): str! {
+    ids: [str] = []
+    for i in rows.len() {
+        row = rows[i].split("\t")
+        if (row.len() != 5) fail "expected five columns"
+        if (row[4] == "") ids = ids.push(row[0].clone())
+    }
+    return ok(ids.join(","))
+}
+
+// 09. Aggregate signed adjustments, including corrections.
+fn net_minutes(&rows: [str]): int! {
+    total = 0
+    for i in rows.len() {
+        row = rows[i].split("\t")
+        if (row.len() != 5) fail "expected five columns"
+        amount = minutes(row[2])?
+        if (amount < -1440 || amount > 1440) fail "adjustment exceeds one day"
+        total += amount
+    }
+    return ok(total)
+}
+
+// 10. Keep the leaf title from a nested section path.
+fn display_title(&title: str): str! {
+    parts = title.split("::")
+    return ok(parts[parts.len() - 1].clone())
+}
+
+fn main(): null! {
+    path = "tasks.tsv"
+    bytes = upload_bytes(path.clone())?
+    if (bytes == 0 || bytes > 16384) fail "expected a small nonempty report"
+    text = fs.read(path.clone())?
+    rows = text.lines()
+    if (rows.len() == 0) fail "empty report"
+    first = rows[0].split("\t")
+    if (first.len() != 5) fail "expected five columns"
+    println("bytes=" + str(bytes))
+    println("modified=" + str(modified(path)?))
+    println("records=" + str(row_count(text)))
+    println("columns=" + str(columns(rows[0])))
+    println("section=" + str(section_marker(first[1])))
+    println("minutes=" + str(minutes(first[2])?))
+    println("tags=" + labels(first[3]))
+    println("unassigned=" + unassigned(rows)?)
+    println("net=" + str(net_minutes(rows)?))
+    println("title=" + display_title(first[1])?)
+    return ok(null)
+}

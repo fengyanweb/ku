@@ -1,0 +1,32 @@
+--- a/bootstrap/semantics/linked_owner_assignment_c.ku
++++ b/bootstrap/semantics/linked_owner_assignment_c.ku
+@@ -69,5 +69,8 @@
+     value = LinkedFieldAppendPlace(LowerLinkedNullValue(project, state, LinkedNullChild(project, 1, assignment, 0), 0)?)
+     record = target.ty.declaration_kind == "Struct"
+-    owner = record || LinkedStringResult(target.ty) || LinkedNullOwnedArray(target.ty) || LinkedScalarArrayOwner(target.ty)
++    // A JSON lookup returns a distinct owning slot. Evaluate it before
++    // dropping the old tree, then use the normal checked slot transfer.
++    tree = target.ty.declaration_kind == "LocalJson"
++    owner = record || tree || LinkedStringResult(target.ty) || LinkedNullOwnedArray(target.ty) || LinkedScalarArrayOwner(target.ty)
+     // A selected owned field has a tracked path in a separate owner.
+     // A View or an indexed borrowed element cannot supply that ownership.
+@@ -76,5 +79,5 @@
+     if (target.borrowed || !owner || !SameLinkedType(target.ty, value.value.ty)
+         || (value.value.borrowed && value.value.member_path == "")
+-        || value.value.slot == index || (record && value.value.slot == 0)) {
++        || value.value.slot == index || ((record || tree) && value.value.slot == 0)) {
+         RejectLayout("linked_rebind_type", "replacement requires a separate owner of the declared type", DeclarationSpan(assignment))?
+     }
+--- a/bootstrap/semantics/linked_char_iter_c.ku
++++ b/bootstrap/semantics/linked_char_iter_c.ku
+@@ -322,7 +322,7 @@
+         source_id = LinkedNullChild(project, 1, statement, 0)
+         source = LinkedNullNode(project, 1, source_id)
+-        // Fresh arrays use the same validated header and item transfer
+-        // as checked calls. The owner path rejects unsupported payloads.
+-        owned = source.kind == "Field" || source.kind == "TryUnwrap" || source.kind == "Array"
++        // A checked expression can yield an int count or an array.
++        // Let OpenLinkedNumericFor dispatch after one checked evaluation.
++        owned = source.kind == "Field" || source.kind == "Array"
+             || (source.kind == "Call" && ProjectionCloneSource(
+             project.supplied[0].named.parsed.arena.nodes, project.supplied[0].named.parsed.arena.edges, source_id) != 0)

@@ -1,0 +1,130 @@
+// Indices refer to one unmerged ProductTree, before object specialization.
+// A negative incoming edge denotes the other region of the same statement.
+import { Op } from "./numeric.ku"
+
+fn PgParents(&ops:[Op]):[int]! {
+    n=ops.len()
+    if (n==0 || n>2048 || ops[n-1].kind!="Program") fail "pg expected a declaration tree"
+    up:[int]=[]
+    for i in n { up=up.push(0) }
+    for i in n {
+        for k in ops[i].args.clone() {
+            if (k<0 || k>=i || up[k]!=0) fail "pg invalid argument tree"
+            up[k]=i+1
+        }
+        for k in ops[i].body.clone() {
+            if (k<0 || k>=i || up[k]!=0) fail "pg invalid statement tree"
+            up[k]=i+1
+        }
+        for k in ops[i].other.clone() {
+            if (k<0 || k>=i || up[k]!=0) fail "pg invalid branch tree"
+            up[k]=0-(i+1)
+        }
+    }
+    for i in n-1 { if (up[i]==0) fail "pg disconnected declaration" }
+    return ok(up)
+}
+
+fn PgOuter(&up:[int], i:int):int {
+    if (i<0 || i>=up.len()) return -1
+    edge=up[i]
+    if (edge<0) return 0-edge-1
+    return edge-1
+}
+
+fn PgFunction(&ops:[Op],&up:[int],site:int):int {
+    i=site
+    for step in up.len() {
+        i=PgOuter(up,i)
+        if (i<0) break
+        if (ops[i].kind=="Function" || ops[i].kind=="FunctionExpr" || ops[i].kind=="AsyncFunction") return i
+    }
+    return -1
+}
+
+fn UnderPgRegion(&up:[int],edge:int,site:int):bool {
+    i=site
+    for step in up.len() {
+        if (i<0) break
+        if (up[i]==edge) return true
+        i=PgOuter(up,i)
+    }
+    return false
+}
+
+fn PgVisible(&up:[int],binding:int,site:int):bool {
+    return binding>=0 && binding<site && UnderPgRegion(up,up[binding],site)
+}
+
+// Moving the same value in disjoint arms is valid. A use after the
+// conditional must still respect the move on either incoming edge.
+fn PgExclusive(&ops:[Op],&up:[int],left:int,right:int):bool {
+    cursor=left
+    for step in up.len() {
+        parent=PgOuter(up,cursor)
+        if (parent<0) break
+        if (ops[parent].kind=="If" && UnderPgRegion(up,0-up[cursor],right)) return true
+        cursor=parent
+    }
+    return false
+}
+
+fn PgDefines(&node:Op):bool {
+    return node.kind=="Assign" || node.kind=="Parameter" || node.kind=="VarDecl" ||
+        node.kind=="CatchBinding" || node.kind=="Function" || node.kind=="AsyncFunction"
+}
+
+fn PgDefinition(&ops:[Op],&up:[int],site:int):int {
+    found=-1
+    for i in site {
+        if (ops[i].text==ops[site].text && PgDefines(ops[i]) && PgVisible(up,i,site)) found=i
+    }
+    return found
+}
+
+fn PgMethod(&ops:[Op],&up:[int],receiver:int):int! {
+    member=PgOuter(up,receiver)
+    call=PgOuter(up,member)
+    if (call<0 || ops[member].kind!="Field" || ops[member].args.len()!=1 ||
+        ops[call].kind!="Call" || ops[call].args.len()==0 || ops[call].args[0]!=member)
+        fail "pg receiver must be borrowed by a direct method"
+    return ok(call)
+}
+
+fn PgChecked(&ops:[Op],&up:[int],call:int):int! {
+    unwrap=PgOuter(up,call)
+    if (unwrap<0 || ops[unwrap].kind!="TryUnwrap" || ops[unwrap].args.len()!=1)
+        fail "pg result requires propagation"
+    return ok(unwrap)
+}
+
+fn PgAssignment(&ops:[Op],&up:[int],call:int):int! {
+    unwrap=PgChecked(ops,up,call)?
+    binding=PgOuter(up,unwrap)
+    if (binding<0 || ops[binding].kind!="Assign" || ops[binding].text=="" ||
+        ops[binding].args.len()!=1 || ops[binding].args[0]!=unwrap)
+        fail "pg expected a result binding"
+    return ok(binding)
+}
+
+fn PgHandler(&ops:[Op],&up:[int],call:int):int! {
+    cursor=call
+    for step in up.len() {
+        cursor=PgOuter(up,cursor)
+        if (cursor<0) break
+        if (ops[cursor].kind=="TryBody") {
+            region=PgOuter(up,cursor)
+            if (region<0 || ops[region].kind!="Try" || ops[region].other.len()!=1 ||
+                ops[ops[region].other[0]].kind!="Catch") fail "pg unsupported cleanup region"
+            return ok(ops[region].other[0])
+        }
+        if (ops[cursor].kind=="Function" || ops[cursor].kind=="AsyncFunction" ||
+            ops[cursor].kind=="FunctionExpr") {
+            count=ops[cursor].args.len()
+            if (count==0 || ops[ops[cursor].args[count-1]].kind!="TypeResult")
+                fail "pg propagation outside a checked function"
+            return ok(-1)
+        }
+    }
+    fail "pg missing result handler"
+}

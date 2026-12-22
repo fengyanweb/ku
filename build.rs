@@ -3,6 +3,8 @@
 mod browser_import_support;
 #[path = "build_support/build_identity.rs"]
 mod build_identity;
+#[path = "build_support/unicode_tables.rs"]
+mod unicode_tables;
 use sha2::{Digest, Sha256};
 use std::{env, fs, path::Path, process::Command};
 
@@ -91,12 +93,8 @@ fn main() {
             }
         }
     }
-    let mut sources = vec![
-        "Cargo.toml".into(),
-        "Cargo.lock".into(),
-        "build.rs".into(),
-        "build_support/build_identity.rs".into(),
-    ];
+    let mut sources = vec!["Cargo.toml".into(), "Cargo.lock".into(), "build.rs".into()];
+    files(&root, &root.join("build_support"), &mut sources);
     files(&root, &root.join("src"), &mut sources);
     files(&root, &root.join("crates/ku-native-calendar"), &mut sources);
     files(
@@ -123,14 +121,27 @@ fn main() {
         build_identity::calculate(&source_sha256, &version, &environment)
     );
     let out = std::path::PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    println!(
-        "cargo:rustc-env=KU_BUILD_PROFILE_DIR={}",
-        out.ancestors().nth(3).unwrap().display()
-    );
+    unicode_tables::generate(&out);
+    println!("cargo:rerun-if-env-changed=KU_DISTRIBUTION_BUILD");
+    // The installed CLI must only discover the SDK beside the executable.
+    // Do not embed the publisher's checkout or Cargo output directory.
+    match env::var_os("KU_DISTRIBUTION_BUILD") {
+        None => {
+            println!(
+                "cargo:rustc-env=KU_BUILD_PROFILE_DIR={}",
+                out.ancestors().nth(3).unwrap().display()
+            );
+            println!("cargo:rustc-env=KU_BUILD_SOURCE_ROOT={}", root.display());
+        }
+        Some(value) if value == "1" => {
+            println!("cargo:rustc-env=KU_BUILD_PROFILE_DIR=");
+            println!("cargo:rustc-env=KU_BUILD_SOURCE_ROOT=");
+        }
+        _ => panic!("expected KU_DISTRIBUTION_BUILD=1 or unset"),
+    }
     for key in ["TARGET", "HOST", "PROFILE"] {
         println!("cargo:rustc-env=KU_BUILD_{key}={}", env::var(key).unwrap());
     }
-    println!("cargo:rustc-env=KU_BUILD_SOURCE_ROOT={}", root.display());
     for path in [
         "src",
         "Cargo.toml",

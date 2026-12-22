@@ -1,0 +1,49 @@
+--- a/bootstrap/semantics/scalar_program_c.ku
++++ b/bootstrap/semantics/scalar_program_c.ku
+@@ -353,7 +353,10 @@
+             argument = LinkedNullNode(project, 1, LinkedNullChild(project, 1, call, 1))
+             source = LinkedNullBinding(state.slots, argument.text)
+             if (source > 0 && StandardJsonView(project.supplied[0].named.names.declarations,
+-                project.binding.modules[0].imports, argument, state.slots[source - 1].value.ty)) { provider = 18 }
++                project.binding.modules[0].imports, argument, state.slots[source - 1].value.ty)) {
++                provider = 18
++                if (state.slots[source - 1].value.ty.declaration_kind == "Builtin") { provider = 20 }
++            }
+         }
+         implicit = unshadowed && receiver.text == "string" && call.edge_count == 4 &&
+             LinkedBuiltinNameAvailable(project.supplied[0].named.names.declarations,
+--- a/bootstrap/semantics/type_names.ku
++++ b/bootstrap/semantics/type_names.ku
+@@ -390,8 +390,10 @@
+ }
+
+ fn ProjectionBuiltinLinkFor(id: int): ProjectionBuiltinLink {
+-    if (id == 18) {
+-        return ProjectionBuiltinLink { name: "encode", namespace: "json", path: "std/json.ku", symbol: "ku_linked_dep_json_encode" }
++    if (id == 18 || id == 20) {
++        encoder = "ku_linked_dep_json_encode"
++        if (id == 20) { encoder = "ku_linked_dep_json_encode_str" }
++        return ProjectionBuiltinLink { name: "encode", namespace: "json", path: "std/json.ku", symbol: encoder }
+     }
+     if (id == 16) {
+         return ProjectionBuiltinLink { name: "is_file", namespace: "fs", path: "std/fs.ku", symbol: "ku_linked_dep_fs_is_file" }
+@@ -448,13 +450,13 @@
+     return ProjectionBuiltinLink { name: name, namespace: "bytes", path: "std/bytes.ku", symbol: symbol }
+ }
+
+-// Only a named [str] View uses the linked encoder. Owned arrays and other
+-// JSON payloads retain their existing lowering and diagnostics.
++// Only named [str] views and named str values use these providers.
++// A StringView parameter is a borrowed Builtin str once bound in a slot.
++// Owned arrays and other payloads keep their existing resolution.
+ fn StandardJsonView(&names: [TopLevelName], &imports: [ImportBinding], &argument: Node, &ty: TypeNameBinding): bool {
+-    if (argument.kind != "Variable" || argument.edge_count != 0 || ty.declaration_kind != "BuiltinArray" || ty.name != "str") {
+-        return false
+-    }
+-    return StandardJsonName(names, imports, "json")
++    return argument.kind == "Variable" && argument.edge_count == 0 && ty.name == "str"
++        && (ty.declaration_kind == "Builtin" || ty.declaration_kind == "BuiltinArray")
++        && StandardJsonName(names, imports, "json")
+ }
+
+ fn StandardJsonName(&names: [TopLevelName], &imports: [ImportBinding], &name: str): bool {

@@ -466,6 +466,12 @@ impl<'a> Proof<'a> {
                 | "string.len"
                 | "string.byte_len"
                 | "string.chars"
+                | "string.split"
+                | "string.lines"
+                | "string.index_of"
+                | "string.parse_int"
+                | "string.parse_float"
+                | "array.join"
                 | "string.trim"
                 | "string.lower"
                 | "string.upper"
@@ -639,7 +645,10 @@ impl<'a> Proof<'a> {
             | TaskOp::StringContainsStep { .. }
             | TaskOp::StringClone { .. }
             | TaskOp::PrimitiveString { .. }
+            | TaskOp::ArrayStore { .. }
+            | TaskOp::TextSpan { .. }
             | TaskOp::StringConcat { .. }
+            | TaskOp::ArrayRead { .. }
             | TaskOp::ArrayTryGet { .. }
             | TaskOp::ArrayTake { .. }
             | TaskOp::Bytes { .. }

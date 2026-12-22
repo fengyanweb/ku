@@ -1,0 +1,77 @@
+import { Op } from "./numeric.ku"
+import { PgFact } from "./pg_service.ku"
+import { PgBytes, PgStatic, PgOperandFor } from "./pg_operands.ku"
+import { ResponseRead, ResponseLocal } from "./response_shape.ku"
+
+struct ResponseField {
+    arguments:str
+    guards:str
+    setup:str
+    evaluate:str
+    value:str
+    owned:bool
+}
+
+fn ResponseLiteralType(&value:Op):str! {
+    if (value.kind=="String") return ok("str")
+    if (value.kind=="Int" && value.value>=0) return ok("int")
+    if (value.kind=="Bool" && ((value.value==0 && value.text=="false") ||
+        (value.value==0 && value.text=="true"))) return ok("bool")
+    fail "response invalid scalar literal"
+}
+
+fn ResponseOperand(&ops:[Op],&up:[int],&facts:[PgFact],node:int,proc:int,handler:int):ResponseField! {
+    key=str(node)
+    slot="v"+key.clone()
+    arg="p"+key
+    args=""
+    guards=""
+    setup=""
+    compute=""
+    ty=""
+    call=ops[node].kind=="TryUnwrap" || ops[node].kind=="Call"
+    if (call) ty=ResponseRead(ops,facts,node,proc,handler)?
+    else if (ops[node].args.len()!=0) fail "response effectful expression"
+    else if (ops[node].kind=="Variable") ty=ResponseLocal(ops,up,facts,node,proc,handler)?
+    else if (ops[node].kind=="Null") ty="null"
+    else if (ops[node].kind=="String" || ops[node].kind=="Int" || ops[node].kind=="Bool")
+        ty=ResponseLiteralType(ops[node])?
+    else fail "response unsupported value"
+    owned=ty=="str"
+    if (owned) slot="s->"+slot.clone()
+    else if (ty=="int") setup="    int64_t "+slot.clone()+"=0;\n"
+    else if (ty=="bool") setup="    bool "+slot.clone()+"=false;\n"
+    else if (ty!="null") fail "response non-scalar value"
+    if (call) {
+        site=node
+        if (ops[node].kind=="TryUnwrap") site=ops[node].args[0]
+        indices=""
+        for i in ops[site].args.len()-1 {
+            at=ops[site].args[i+1]
+            item=PgOperandFor(ops,at,"int")?
+            if (item.argument=="") continue
+            args+=", "+item.argument
+            indices+=", p"+str(at)
+        }
+        compute="    rc=ku_stage_pg_load_"+str(site)+"(f,h"+indices+",&"+slot.clone()+",error,edge);\n    if (rc!=KU_TASK_CONTROL_OK || *edge!=-2) goto unwind;\n"
+    } else if (ops[node].kind=="Variable") {
+        if (owned) {
+            args=", KuString *"+arg.clone()
+            guards="    if (!"+arg.clone()+" || "+arg.clone()+"==out || ku_task_frame_ranges_overlap("+arg.clone()+",sizeof(*out),s,sizeof(*s)) || ku_task_frame_ranges_overlap("+arg.clone()+",sizeof(*out),error,sizeof(*error))) return KU_TASK_CONTROL_INVALID_STATE;\n"
+            guards+="    if (ku_task_frame_ranges_overlap("+arg.clone()+",sizeof(*out),edge,sizeof(*edge)) || ku_task_frame_ranges_overlap("+arg.clone()+",sizeof(*out),f,sizeof(*f))) return KU_TASK_CONTROL_INVALID_STATE;\n"
+            compute="    "+slot.clone()+"=ku_string_move("+arg.clone()+");\n"
+        } else {
+            native="int64_t"
+            if (ty=="bool") native="bool"
+            args=", "+native+" "+arg.clone()
+            compute="    "+slot.clone()+"="+arg+";\n"
+        }
+    } else if (owned) {
+        setup=PgBytes(node,ops[node].text)?
+        compute="    "+slot.clone()+"="+PgStatic(node)+";\n"
+    } else if (ty=="int") compute="    "+slot.clone()+"=INT64_C("+str(ops[node].value)+");\n"
+    else if (ty=="bool") compute="    "+slot.clone()+"="+ops[node].text.clone()+";\n"
+    if (ty=="null") slot=""
+    return ok(ResponseField{arguments:args,guards:guards,setup:setup,evaluate:compute,
+        value:"ku_v_"+ty+"("+slot+")",owned:owned})
+}

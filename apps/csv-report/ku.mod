@@ -1,0 +1,8 @@
+name = "csv-report"
+version = "0.1.0"
+root = "src"
+main = "main.ku"
+dep.stats = "0.1.0"
+dep.stats.source = "path:vendor/stats"
+dep.kit = "0.1.0"
+dep.kit.source = "path:vendor/kit"

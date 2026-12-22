@@ -1,0 +1,24 @@
+--- a/bootstrap/semantics/scalar_int_c.ku
++++ b/bootstrap/semantics/scalar_int_c.ku
+@@ -343,7 +343,7 @@
+ // strictly increasing value by its minimum with the upper bound.
+ // A chain starting at x < bound must still end strictly above x.
+ fn clippedStride(&arena: Arena, &loop: Node, &cursor: str, &bound: str, &stride: str, &rhs: Node): bool {
+-    if (stride == "" || stride == cursor || stride == bound || rhs.kind != "Variable") { return false }
++    if (stride == cursor || stride == bound || rhs.kind != "Variable") { return false }
+     previous = cursor.clone()
+     first = 0
+     limit = loop.edge_count - 3
+@@ -355,7 +355,11 @@
+         if (add.kind != "Binary" || add.text != "+" || add.edge_count != 2) { return false }
+         base_value = RangeChild(arena, add, 0)
+         increment = RangeChild(arena, add, 1)
+-        if (!rangeVariable(base_value, previous) || !rangeVariable(increment, stride)) { return false }
++        // A clipped, constant positive increment also proves progress.
++        // The existing checked add must still fail before an overflowing cap.
++        literal = increment.kind == "Int" && increment.edge_count == 0 && increment.int_value > 0
++        if (!rangeVariable(base_value, previous)) return false
++        if (!literal && (stride == "" || !rangeVariable(increment, stride))) return false
+         cap = RangeChild(arena, loop, first + 2)
+         if (cap.kind != "If" || cap.int_value != 1 || cap.edge_count != 2) { return false }
+         test = RangeChild(arena, cap, 0)

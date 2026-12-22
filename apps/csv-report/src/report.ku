@@ -1,0 +1,208 @@
+import { ReadCsv, WriteCsv, CsvRow } from "@kit/csv"
+import { Order, Describe } from "@stats/stats"
+import { ParseDecimal } from "@stats/decimal"
+import { Parse, Options, Metrics } from "options"
+
+struct Export {
+    text: str
+    path: str
+}
+
+fn number(&rows: [CsvRow], row: int, col: int): float! {
+    try {
+        return ok(ParseDecimal(rows[row].fields[col].clone())?)
+    } catch (e) {
+        fail "record " + str(row + 1) + ", column " + rows[0].fields[col].clone() + ": " + e.message
+    }
+}
+
+fn filterRows(&rows: [CsvRow], &opt: Options): [int]! {
+    indices: [int] = []
+    for i in rows.len() {
+        if (i == 0) continue
+        if (rows[i].fields.len() != rows[0].fields.len()) fail "wrong field count at record " + str(i + 1)
+        if (opt.whereCol >= 0 && rows[i].fields[opt.whereCol] != opt.expected) continue
+        if (opt.minCol >= 0 && (rows[i].fields[opt.minCol].trim() == "" || number(rows, i, opt.minCol)? < opt.low)) continue
+        if (opt.maxCol >= 0 && (rows[i].fields[opt.maxCol].trim() == "" || number(rows, i, opt.maxCol)? > opt.high)) continue
+        indices = indices.push(i)
+    }
+    return ok(indices)
+}
+
+// Sort only nonempty observations and put missing rows last in either direction.
+fn sorted(&values: [float], &ids: [int], missing: [int], descending: bool): [int]! {
+    perm = Order(values, descending)?
+    result: [int] = []
+    for i in perm.len() result = result.push(ids[perm[i]])
+    return ok(result.concat(missing))
+}
+
+fn project(&row: CsvRow, &cols: [int]): CsvRow {
+    fields: [str] = []
+    for i in cols.len() {
+        field = row.fields[cols[i]].clone()
+        fields = fields.push(field)
+    }
+    return CsvRow { fields: fields }
+}
+
+fn detail(&rows: [CsvRow], &indices: [int], &opt: Options): [CsvRow]! {
+    result = [project(rows[0], opt.columns)]
+    if (opt.sort < 0) {
+        for i in indices.len() {
+            item = project(rows[indices[i]], opt.columns)
+            result = result.push(item)
+        }
+        return ok(result)
+    }
+    numbers: [float] = []
+    ids: [int] = []
+    missing: [int] = []
+    for i in indices.len() {
+        row = indices[i]
+        if (rows[row].fields[opt.sort].trim() == "") {
+            missing = missing.push(row)
+        } else {
+            x = number(rows, row, opt.sort)?
+            numbers = numbers.push(x)
+            ids = ids.push(row)
+        }
+    }
+    order = sorted(numbers, ids, missing, opt.descending)?
+    for i in order.len() {
+        item = project(rows[order[i]], opt.columns)
+        result = result.push(item)
+    }
+    return ok(result)
+}
+
+// Assign group ids by first occurrence, then collect each group in one run.
+// Sorting a permutation leaves the source fields and their record numbers intact.
+fn grouped(&rows: [CsvRow], &indices: [int], col: int): [int]! {
+    if (col < 0) return ok(indices.clone())
+    keys = {}
+    count = 0
+    ids: [float] = []
+    for i in indices.len() {
+        key = rows[indices[i]].fields[col].clone()
+        id = keys.get_or(key, -1).as_int()?
+        if (id < 0) {
+            id = count
+            keys[key] = id
+            count += 1
+            if (count > 4096) fail "more than 4096 groups"
+        }
+        ids = ids.push(id * 1.0)
+    }
+    perm = Order(ids, false)?
+    order: [int] = []
+    for i in perm.len() order = order.push(indices[perm[i]])
+    return ok(order)
+}
+
+fn summaries(&rows: [CsvRow], &indices: [int], &opt: Options): [CsvRow]! {
+    order = grouped(rows, indices, opt.group)?
+    result = [CsvRow { fields: Metrics() }]
+    keys: [float] = []
+    ids: [int] = []
+    last: [int] = []
+    i = 0
+    while (i < order.len() || (opt.group < 0 && result.len() == 1)) {
+        label = ""
+        if (opt.group >= 0) label = rows[order[i]].fields[opt.group].clone()
+        observations: [float] = []
+        missing = 0
+        while (i < order.len()) {
+            row = order[i]
+            if (opt.group >= 0 && rows[row].fields[opt.group] != label) break
+            if (rows[row].fields[opt.value].trim() == "") {
+                missing += 1
+            } else {
+                x = number(rows, row, opt.value)?
+                observations = observations.push(x)
+            }
+            i += 1
+        }
+        metrics = [0.0, 1.0 * missing, 0.0]
+        if (observations.len() != 0) {
+            s = Describe(observations, false)?
+            metrics = [1.0 * s.count, 1.0 * missing, s.sum, s.mean, s.min, s.max, s.median, s.p95, s.variance, s.stddev]
+        }
+        position = result.len()
+        if (opt.sort > 0) {
+            if (opt.sort > metrics.len()) {
+                last = last.push(position)
+            } else {
+                keys = keys.push(metrics[opt.sort - 1])
+                ids = ids.push(position)
+            }
+        }
+        fields = [label]
+        for j in 10 {
+            if (j < metrics.len()) {
+                fields = fields.push(json.encode(metrics[j])?)
+            } else {
+                fields = fields.push("")
+            }
+        }
+        item = CsvRow { fields: fields }
+        result = result.push(item)
+    }
+    if (opt.sort < 0) return ok(result)
+    positions = sorted(keys, ids, last, opt.descending)?
+    output = [result[0].clone()]
+    for j in positions.len() {
+        item = result[positions[j]].clone()
+        output = output.push(item)
+    }
+    return ok(output)
+}
+
+fn encode(&rows: [CsvRow], summary: bool): str! {
+    keys: [str] = []
+    for j in rows[0].fields.len() {
+        key = json.encode(rows[0].fields[j])?
+        keys = keys.push(key)
+    }
+    text = "["
+    for i in rows.len() {
+        if (i == 0) continue
+        if (i > 1) text += ","
+        text += "{"
+        for j in keys.len() {
+            if (j > 0) text += ","
+            text += keys[j].clone() + ":"
+            field = rows[i].fields[j].clone()
+            // Only numbers produced by json.encode above take this branch.
+            if (summary && j != 0) {
+                if (field == "") field = "null"
+                text += field
+            } else {
+                text += json.encode(field)?
+            }
+            if (text.byte_len() > 999997) fail "JSON exceeds 1000000 bytes"
+        }
+        text += "}"
+    }
+    return ok(text + "]\n")
+}
+
+fn Report(input: str, &args: [str]): Export! {
+    rows = ReadCsv(input)?
+    if (rows.len() == 0) fail "missing CSV header"
+    opt = Parse(rows[0].fields, args)?
+    indices = filterRows(rows, opt)?
+    output: [CsvRow] = []
+    if (opt.value < 0) {
+        output = detail(rows, indices, opt)?
+    } else {
+        output = summaries(rows, indices, opt)?
+    }
+    text = ""
+    if (opt.asJson) {
+        text = encode(output, opt.value >= 0)?
+    } else {
+        text = WriteCsv(output)?
+    }
+    return ok(Export { text: text, path: opt.path.clone() })
+}

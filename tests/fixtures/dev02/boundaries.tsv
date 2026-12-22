@@ -1,0 +1,33 @@
+union_else	str	fn choose<T>(x:T):T|str{return "str"} fn main(){println(choose(7))}
+union_flip	7	fn choose<T>(x:T):str|T{return x} fn main(){println(choose(7))}
+nested_clone	7	fn main(){ o={p:{n:7}} b=o.clone() println(b.p.n) }
+nested_alias	7	fn main(){ o={p:{n:7}} b=o println(b.p.n) }
+deep_snapshot	7	fn main(){o={p:{n:7}} b=o.clone() o["p"]={n:8} println(b.p.n)}
+changed_tag	z	fn main(){o={p:{n:7}} o["p"]={n:"z"} b=o.clone() println(b.p.n)}
+alias_write	z	fn main(){o={p:{n:7}} b=o.clone() b["p"]={n:"z"} println(b.p.n)}
+nested_dynamic	8	fn main(){ o={p:{n:7}} k="n" o.p[k]=8 println(o.p.n) }
+nested_write	8	fn main(){ o={p:{n:7}} o.p.n=8 println(o.p.n) }
+nested_assign	9	fn main(){ o={p:{n:7}} o={p:{n:9}} println(o.p.n) }
+nested_capture	7	fn main(){ o={p:{n:7}} f=fn():int {return o.p.n} println(f()) }
+nested_cap_print	7	fn main(){ o={p:{n:7}} f=fn(){println(o.p.n)} f() }
+capture_flat	7	fn main(){o={n:7} f=fn(){println(o.n)} f()}
+closure_gen	7	fn id<T>(x:T):T{return x} fn main(){o={p:{n:7}} f=fn():int{return id(o.p.n)} println(f())}
+plain_union	str	fn identity(v:int):int|str{return "str"} fn main(){println(identity(7))}
+g_union	7	fn identity<T>(v:T):T | str { return v } fn main(){println(identity(7))}
+union_same	s	fn choose<T>(x:T):T|str{return x} fn main(){println(choose("s"))}
+cb_array	2	struct S { f:fn([int]): int } fn length(xs:[int]): int {return xs.len()} fn main(){ s=S{f:length} println(s.f([1,2])) }
+cb_borrow	7\n7	struct Item { n:int } struct S { f:fn(&Item): int } fn read(&x:Item): int {return x.n} fn main(){ s=S{f:read} i=Item{n:7} println(s.f(i)) println(i.n) }
+async_gen	7	async fn Keep<T>(x:T): T! {return ok(x)} async fn main():null! {println((await Keep(7))?) return ok(null)}
+async_rows	7\n1	async fn Tick(): int! {return ok(7)} async fn main():null! {xs:[[int]]=[[7]] println((await Tick())?) println(xs.len()) return ok(null)}
+async_borrow	7	fn Read(&x:int):int{return x} async fn main():null! {x=7 println(Read(x)) return ok(null)}
+async_opt	7	struct Box{n:int} async fn main():null! {x:Box|null=Box{n:7} if (x!=null) {println(x.n)} return ok(null)}
+sync_ok	7\ntrue\ntrue\ntrue\ntrue	struct Row{errno:int} fn blank():[int]{x:[int]=[] return x} fn f():int!{fail "x"} fn main(){a:[[int]]=[[]] x:[int|null]=[1] y:[int]=[1] println(Row{errno:7}.errno) println(x==y) println([]==blank()) println(a==[[]]) println(f()!=err("x"))}
+unknown_empty	true\nfalse	fn main(){ println([]==[]) println([]!=[]) }
+unknown_err	true\nfalse	fn main(){ println(err("x")==err("x")) println(err("x")==err("y")) }
+generic_ok	7\nnull	fn edge<T>(values:[T]):T|null { return array.first(values) } fn main(){x:[int]=[] println(edge([7])) println(edge(x))}
+typed_cb	7	struct S { f:fn(int): int } fn id(x:int):int{return x} fn main(){s=S{f:id} println(s.f(7))}
+closed	7	fn main(){ o={p:{n:7}} println(o.p.n) }
+capture_obj_ok	7	fn main():null! {o={n:7} f=fn():int! {return ok(o["n"]?.as_int()?)} println(f()?) return ok(null)}
+nested_dynamic_ok	8	fn main():null! {o={p:{n:7}} o["p"]={n:8} child=o["p"]? println(child["n"]?.as_int()?) return ok(null)}
+async_flat	7\n1	async fn Tick(): int! {return ok(7)} async fn main():null! {xs:[int]=[7] println((await Tick())?) println(xs.len()) return ok(null)}
+opt_ok	7	struct Box{n:int} async fn main():null! {x:Box|null=Box{n:7} println(x?.n) return ok(null)}

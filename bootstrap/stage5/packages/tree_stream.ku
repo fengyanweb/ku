@@ -1,0 +1,12 @@
+// Private graph host ABI. Ku still chooses the names, validates the
+// provider and checks ku.lock. No native dependency code is executed.
+fn TreeHash(&root: str, &paths: str): str! {
+    record = __ku_interop_str("self", "TreeHash", root, paths)?
+    if (record.starts_with("!")) fail record
+    if (record.byte_len() < 64 || record.byte_len() > 96) fail "invalid package digest record"
+    return ok(record)
+}
+
+fn TreeStage(&root: str, &paths: str, &dest: str): int! {
+    return __ku_interop_int("self","TreeStage",root,paths,dest)
+}

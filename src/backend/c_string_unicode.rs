@@ -1,110 +1,21 @@
-//! Locale-independent C string transforms from the same Unicode implementation
-//! as the interpreter. Tables are built once, only when a program uses casing.
-use std::{fmt::Write, sync::OnceLock};
-
+//! Locale-independent C string transforms using tables from the compiler
+//! build. Include only the fragments used by this particular program.
 use super::output::COutput;
 use crate::error::KuResult;
 
-type Mapping = Vec<(u32, Vec<u32>)>;
-type Ranges = Vec<(u32, u32, u8)>;
+const SPACE_TABLE: &str = include_str!(concat!(env!("OUT_DIR"), "/ku_unicode_space.inc"));
+const CASE_TABLES: &str = include_str!(concat!(env!("OUT_DIR"), "/ku_unicode_case.inc"));
 
-struct Tables {
-    lower: Mapping,
-    upper: Mapping,
-    context: Ranges,
-    whitespace: Ranges,
-}
-
-fn range_push(ranges: &mut Ranges, cp: u32, kind: u8) {
-    if kind == 0 {
-        return;
-    }
-    if let Some((_, last, previous)) = ranges.last_mut() {
-        if *last + 1 == cp && *previous == kind {
-            *last = cp;
-            return;
-        }
-    }
-    ranges.push((cp, cp, kind));
-}
-
-fn tables() -> &'static Tables {
-    static TABLES: OnceLock<Tables> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        let mut tables = Tables {
-            lower: Vec::new(),
-            upper: Vec::new(),
-            context: Vec::new(),
-            whitespace: Vec::new(),
-        };
-        for cp in 0..=0x10ffff {
-            let Some(c) = char::from_u32(cp) else {
-                continue;
-            };
-            for (mapping, value) in [
-                (&mut tables.lower, c.to_lowercase().collect::<Vec<_>>()),
-                (&mut tables.upper, c.to_uppercase().collect::<Vec<_>>()),
-            ] {
-                if value.as_slice() != [c] {
-                    mapping.push((cp, value.into_iter().map(u32::from).collect()));
-                }
-            }
-            range_push(&mut tables.whitespace, cp, u8::from(c.is_whitespace()));
-            // Stable Rust does not expose Case_Ignorable/Cased. Ask its full
-            // string conversion in two contexts instead of importing another
-            // Unicode version or using unstable APIs. Overlapping properties
-            // (e.g. U+0345) must be classified as ignorable first.
-            let preceding = format!("A{c}Σ.").to_lowercase().ends_with("ς.");
-            let following = format!("AΣ{c}.").to_lowercase().chars().nth(1) == Some('σ');
-            let class = match (preceding, following) {
-                (true, false) => 1, // Case_Ignorable, including cased overlaps.
-                (true, true) => 2,  // Non-ignorable cased character.
-                (false, false) => 0,
-                (false, true) => unreachable!("inconsistent Unicode sigma contexts"),
-            };
-            range_push(&mut tables.context, cp, class);
-        }
-        tables
-    })
-}
-
-fn emit_ranges(out: &mut COutput, name: &str, ranges: &Ranges) {
-    out.push_str(&format!("static const KuUnicodeRange {name}[]={{\n"));
-    for &(first, last, kind) in ranges {
-        out.push_str(&format!("  {{{first}u,{last}u,{kind}u}},\n"));
-    }
-    out.push_str("};\n");
-}
-
-fn emit_mapping(out: &mut COutput, name: &str, mapping: &Mapping) {
-    let mut values: Vec<u32> = Vec::new();
-    out.push_str(&format!("static const KuUnicodeMap {name}[]={{\n"));
-    for (cp, result) in mapping {
-        out.push_str(&format!(
-            "  {{{cp}u,{}u,{}u}},\n",
-            values.len(),
-            result.len()
-        ));
-        values.extend(result.iter().copied());
-    }
-    out.push_str("};\n");
-    let mut text = format!("static const uint32_t {name}_values[]={{\n");
-    for chunk in values.chunks(16) {
-        for value in chunk {
-            write!(&mut text, "{value}u,").expect("writing Unicode scalar");
-        }
-        text.push('\n');
-    }
-    text.push_str("};\n");
-    out.push_str(&text);
-}
-
-pub(super) fn emit(out: &mut COutput, trim: bool, casing: bool) -> KuResult<()> {
+pub(super) fn emit(
+    out: &mut COutput,
+    trim: bool,
+    casing: bool,
+    recoverable_alloc: bool,
+) -> KuResult<()> {
     if !trim && !casing {
         return Ok(());
     }
     out.check()?;
-    let t = tables();
     out.push_str(&format!(
         "/* Rust Unicode {}.{}.{}; no locale or runtime library. */\n",
         char::UNICODE_VERSION.0,
@@ -113,14 +24,18 @@ pub(super) fn emit(out: &mut COutput, trim: bool, casing: bool) -> KuResult<()> 
     ));
     out.push_str(BASE);
     if trim {
-        emit_ranges(out, "ku_unicode_space", &t.whitespace);
+        out.push_str(SPACE_TABLE);
         out.push_str(TRIM);
     }
     if casing {
-        emit_ranges(out, "ku_unicode_context", &t.context);
-        emit_mapping(out, "ku_unicode_lower", &t.lower);
-        emit_mapping(out, "ku_unicode_upper", &t.upper);
-        out.push_str(CASE);
+        out.push_str(CASE_TABLES);
+        out.push_str(CASE_SCAN);
+        if recoverable_alloc {
+            out.push_str("    if(!pass){result=ku_string_alloc(length);if(length&&!result.ptr)return result;}\n");
+        } else {
+            out.push_str("    if(!pass)result=ku_string_alloc(length);\n");
+        }
+        out.push_str(CASE_END);
     }
     out.check()
 }
@@ -129,7 +44,7 @@ const BASE: &str = include_str!("c_string_unicode_base.c");
 
 const TRIM: &str = include_str!("c_string_unicode_trim.c");
 
-const CASE: &str = r#"
+const CASE_SCAN: &str = r#"
 static const KuUnicodeMap* ku_unicode_mapping(const KuUnicodeMap* table,size_t count,uint32_t cp) {
   size_t lo=0,hi=count;
   while(lo<hi){size_t mid=lo+(hi-lo)/2u;if(table[mid].codepoint<cp)lo=mid+1u;else hi=mid;}
@@ -172,8 +87,8 @@ static KuString ku_string_unicode_case(KuString s,int upper) {
       unsigned kind=ku_unicode_class(ku_unicode_context,sizeof(ku_unicode_context)/sizeof(*ku_unicode_context),cp);
       if(kind!=1u)preceded=kind==2u;
     }
-    if(!pass)result=ku_string_alloc(length);
-  }
+"#;
+const CASE_END: &str = r#"  }
   return result;
 }
 static KuString ku_string_unicode_lower(KuString s){return ku_string_unicode_case(s,0);}
@@ -182,7 +97,7 @@ static KuString ku_string_unicode_upper(KuString s){return ku_string_unicode_cas
 
 #[cfg(test)]
 mod tests {
-    use super::{emit_ranges, tables, COutput};
+    use super::{emit, COutput, CASE_TABLES, SPACE_TABLE};
 
     #[test]
     fn bootstrap_whitespace_matches_native_unicode_table() {
@@ -191,7 +106,7 @@ mod tests {
         expected.push_str(&format!(
             "/* Rust Unicode whitespace {major}.{minor}.{patch}. Generated from char::is_whitespace(). */\n"
         ));
-        emit_ranges(&mut expected, "ku_unicode_space", &tables().whitespace);
+        expected.push_str(SPACE_TABLE);
 
         let actual = include_str!("../../bootstrap/tools/compiler_driver/string_trim_whitespace.h");
         assert_eq!(
@@ -199,5 +114,23 @@ mod tests {
             expected.finish().expect("whitespace table fits"),
             "regenerate the bootstrap whitespace table with the pinned Rust toolchain"
         );
+    }
+
+    #[test]
+    fn unicode_fragments_are_lazy_and_respect_the_c_output_limit() {
+        for (trim, casing) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut out = COutput::new(256 * 1024);
+            emit(&mut out, trim, casing, false).unwrap();
+            let text = out.finish().unwrap();
+            assert_eq!(text.contains(SPACE_TABLE), trim);
+            assert_eq!(text.contains(CASE_TABLES), casing);
+            if !trim && !casing {
+                assert!(text.is_empty());
+            } else {
+                let mut short = COutput::new(text.len() - 1);
+                assert!(emit(&mut short, trim, casing, false).is_err());
+                assert!(short.finish().is_err());
+            }
+        }
     }
 }

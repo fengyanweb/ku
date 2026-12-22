@@ -1,0 +1,349 @@
+// Root C and direct locked C or Rust bindings are admitted only through a descriptor validated by
+// ku-graph in a new private project snapshot. No path in that snapshot is
+// loaded as executable code. Clang inspects the header, then ordinary Ku
+// resolution and ownership checks process the adapter body.
+import { fs, string } from "std"
+import { Count, Identifier, Split } from "./common.ku"
+import { CppCompiler } from "./link.ku"
+import { FileDigest, Run } from "./host.ku"
+import { NativeRoutes, PublishSystemFlags } from "./interop_routes.ku"
+import { Unit, Declaration } from "./plan.ku"
+import { NativeSignature, NativeType, ReadNative } from "./interop_types.ku"
+import { NativeUnit } from "./interop_emit.ku"
+import { BindingRecord } from "./interop_record.ku"
+
+fn prefix(&source: str):str { return source.clone()+"/.ku-interop" }
+
+fn definition(&helper: str, &sig: NativeSignature): str! {
+    params = ""
+    values = ""
+    for i in sig.args.len() {
+        ty = NativeType(sig.args[i])?
+        if (i>0) params += ", "
+        if (ty == "str") params += "&"
+        params += "p"+str(i)+": "+ty
+        values += ",p"+str(i)
+    }
+    result = NativeType(sig.result)?
+    return ok("\nfn "+helper.clone()+sig.name.clone()+"("+params+"): "+result.clone()+"! { return __ku_interop_"
+    +result+"(\"self\",\""+sig.name.clone()+"\""+values+") }\n")
+}
+
+fn writeBinding(&base: str, &sig: NativeSignature, &header: str, &digest: str): null! {
+    text = BindingRecord(sig.name,sig.target,sig.release,sig.result,sig.args,
+        sig.address,sig.length,header,digest)?
+    return fs.write_new(base.clone()+"-"+sig.name.clone()+".json",text)
+}
+
+// Keep intrinsic arguments, checked propagation and error handlers in
+// the original Ku function. Emit a private checked declaration for each
+// operation; link the declaration only when the function is reachable.
+fn PrepareNative(&source: str, &work: str): null! {
+    root=prefix(source)
+    routes=NativeRoutes(root)?
+    for i in routes.len() {
+        prepareBinding(source,work,routes[i].base)?
+    }
+    return ok(null)
+}
+
+fn prepareBinding(&source:str, &work:str, &base:str):null! {
+    marker=base.clone()+".json"
+    meta = json.decode(fs.read(marker)?)?
+    edits = meta["edits"]?
+    count = Count(edits,"[")?
+    if (count==0) return ok(null)
+    folder = base.clone()
+    side = base.clone()+"-c.json"
+    seal = ""
+    prototypeRoot = folder.clone()
+    files = meta["files"]?
+    if (fs.is_file(side.clone())) {
+        folder = base.clone()+"-pkg/src"
+        prototypeRoot = folder.clone()
+        details = json.decode(fs.read(side.clone())?)?
+        checkDependencies(folder,meta.clone(),details.clone(),work.clone()+"/native.dep")?
+        seal = FileDigest(side)?
+        if (cppFiles(files)?) {
+            prototypeRoot = base.clone()+"-cpp"
+            cppSnapshot(folder,prototypeRoot,work,details["cpp"]?)?
+            seal += FileDigest(prototypeRoot.clone()+"/ku_cpp_bridge.cpp")?
+        }
+    }
+    sigs = ReadNative(prototypeRoot,meta.clone(),work.clone()+"/native.ast")?
+    header = meta["header"]?.as_str()?
+    digest = seal + FileDigest(prototypeRoot.clone()+"/"+header.clone())?
+    sourceCount = Count(files,"[")?
+    for i in sourceCount {
+        digest += FileDigest(folder.clone()+"/"+files[i]?.as_str()?)?
+    }
+    if (sourceCount == 0) {
+        // This marker includes the digest of all locked package inputs.
+        digest += FileDigest(base.clone()+"-rust.json")?
+    }
+    adapter = source.clone()+"/"+meta["module"]?.as_str()?
+    previous = fs.read(adapter.clone())?
+    names = {}
+    helper = meta["helper"]?.as_str()?
+    declarations = ""
+    starts: [int] = []
+    ends: [int] = []
+    replacements: [str] = []
+    for i in count {
+        item = edits[i]?
+        name = item["api"]?.as_str()?
+        ident = item["primitive"]?.as_str()?
+        at = -1
+        for j in sigs.len() {
+            if (sigs[j].name == name) at = j
+        }
+        if (at<0 || ident != "__ku_interop_"+NativeType(sigs[at].result)?) fail "incorrect intrinsic for C export "+name
+        if (names.get_or(name,0)==0) {
+            names[name] = 1
+            declarations += definition(helper,sigs[at])?
+            writeBinding(base,sigs[at],header,digest)?
+        }
+        starts = starts.push(item["start"]?.as_int()?)
+        ends = ends.push(item["end"]?.as_int()?)
+        replacements = replacements.push(helper.clone()+name+"(")
+    }
+    rewritten = ""
+    offset = 0
+    j = 0
+    skipping = false
+    for ch in previous.chars() {
+        if (j<count && offset==starts[j]) {
+            if (skipping || ch!="_") fail "C binding span mismatch"
+            rewritten += replacements[j].clone()
+            skipping = true
+        }
+        offset += ch.byte_len()
+        if (!skipping) rewritten += ch
+        else if (offset==ends[j]) {
+            j += 1
+            skipping = false
+        }
+    }
+    if (skipping || j!=count) fail "incomplete C binding spans"
+    return fs.write(adapter,rewritten+declarations)
+}
+
+fn ExternalUnits(&source: str, &request: Declaration): [Unit]! {
+    result: [Unit] = []
+    if (!request.name.starts_with("ku_boot_c_")) return ok(result)
+    root=prefix(source)
+    routes=NativeRoutes(root)?
+    at=-1
+    for i in routes.len() {
+        if (routes[i].module_path==request.path) at=i
+    }
+    if (at<0) return ok(result)
+    base=routes[at].base.clone()
+    marker=base.clone()+".json"
+    meta = json.decode(fs.read(marker)?)?
+    if (meta["module"]? != request.path) return ok(result)
+    helper = meta["helper"]?.as_str()?
+    if (!request.name.starts_with(helper.clone()) || request.name.len() == helper.len()) return ok(result)
+    name = string.slice(request.name.clone(),helper.len(),request.name.len())?
+    Identifier(name)?
+    path = base+"-"+name.clone()+".json"
+    if (!fs.is_file(path.clone())) return ok(result)
+    row = json.decode(fs.read(path)?)?
+    if (name != row["api"]?) fail "unexpected C binding record"
+    sig = NativeSignature {name:name,target:row["target"]?.as_str()?,result:row["result"]?.as_str()?,
+        args:[],release:row["release"]?.as_str()?,address:row["address"]?.as_int()?,length:row["length"]?.as_int()?}
+    params = row["params"]?
+    args: [str] = []
+    for i in Count(params,"[")? {args = args.push(params[i]?.as_str()?)}
+    sig.args = args
+    files = meta["files"]?
+    cpp = cppFiles(files)?
+    native = NativeUnit(request.clone(),sig,routes[at].part.clone()+row["header"]?.as_str()?,row["sha256"]?.as_str()?,cpp,routes[at].scope)?
+    result = result.push(native)
+    return ok(result)
+}
+
+fn copyFile(&base: str, &include: str, name: str, transfer: bool): null! {
+    folder = include.clone()+"/"
+    for ch in name.clone().chars() {
+        if (ch == "/") fs.mkdir(folder.clone())?
+        folder += ch
+    }
+    input = base.clone()+"/"+name
+    if (transfer) {
+        // Ownership stays inside the compiler's two private stages. A move
+        // avoids materializing a large external file in a language string.
+        // On another volume only the normal bounded copy is available.
+        try {
+            fs.move_new(input.clone(),folder.clone())?
+            return ok(null)
+        } catch (cause) {
+            if (!fs.is_file(input.clone()) || fs.exists(folder.clone())) fail cause.message
+        }
+    }
+    return fs.copy_new(input,folder)
+}
+
+// Compile each implementation as an independent C translation unit. Retain
+// its header-relative layout for a standalone emit-c directory. No imported
+// operation means no C source, include path or initializer in the output.
+fn StageNative(&source: str, &dest: str, &units: [Unit]): int! {
+    root=prefix(source)
+    routes=NativeRoutes(root)?
+    extra=0
+    sides:[str]=[]
+    for i in routes.len() {
+        side=dest.clone()+"/ku-c.json"
+        if (routes.len()>1) side=dest.clone()+"/ku-c-"+str(i)+".json"
+        n=stageBinding(routes[i].base,dest,units,extra,routes[i].part,side)?
+        if (routes.len()>1 && n>0) sides=sides.push(side)
+        extra+=n
+    }
+    if (sides.len()>0) PublishSystemFlags(dest,sides)?
+    return ok(extra)
+}
+
+fn stageBinding(&base:str,&dest:str,&units:[Unit],offset:int,&part:str,&sideFile:str):int! {
+    marker=base.clone()+".json"
+    meta = json.decode(fs.read(marker)?)?
+    adapter = meta["module"]?.as_str()?
+    reached = false
+    for i in units.len() {
+        if (units[i].decl.path==adapter && units[i].decl.symbol.starts_with("ku_bridge_")) reached = true
+    }
+    if (!reached) return ok(0)
+    include = dest.clone()+"/include/ku-native"
+    if (offset==0) fs.mkdir(include.clone())?
+    if (part!="") {
+        include+="/"+string.slice(part.clone(),0,part.len()-1)?
+        fs.mkdir(include.clone())?
+    }
+    side = base.clone()+"-c.json"
+    locked = fs.is_file(side.clone())
+    sources = base.clone()
+    if (locked) {
+        sources = base.clone()+"-pkg/src"
+        details = json.decode(fs.read(side.clone())?)?
+        headers = details["headers"]?
+        for i in Count(headers,"[")? {
+            copyFile(sources,include,headers[i]?.as_str()?,true)?
+        }
+        fs.copy_new(side,sideFile.clone())?
+    } else {
+        copyFile(base,include,meta["header"]?.as_str()?,false)?
+    }
+    files = meta["files"]?
+    count = Count(files,"[")?
+    if (count == 0) {
+        // emit-c carries the complete sealed sources, not an opaque archive.
+        // Only the build linker may start the local Rust library toolchain.
+        detail = base.clone()+"-rust.json"
+        rust = json.decode(fs.read(detail.clone())?)?
+        paths = rust["paths"]?
+        target = dest.clone()+"/ku-rust"
+        fs.mkdir(target.clone())?
+        for i in Count(paths,"[")? {
+            copyFile(base,target,paths[i]?.as_str()?,false)?
+        }
+        fs.copy_new(detail,dest.clone()+"/ku-rust.json")?
+    }
+    cpp = false
+    if (locked) cpp = cppFiles(files)?
+    total = count
+    if (cpp) {
+        total += 1
+        copyFile(base.clone()+"-cpp",include,"ku_cpp_bridge.h",true)?
+    }
+    if (units.len()+offset+total>768) fail "application exceeds the 768-provider build limit"
+    for index in total {
+        name = "ku_cpp_bridge.cpp"
+        if (index==count) {
+            copyFile(base.clone()+"-cpp",include,name.clone(),true)?
+        } else {
+            name = files[index]?.as_str()?
+            copyFile(sources,include,name.clone(),locked)?
+        }
+        number = str(units.len()+offset+index)
+        while (number.len()<4) {number = "0"+number}
+        folder = dest.clone()+"/provider-"+number
+        fs.mkdir(folder.clone())?
+        name=part.clone()+name
+        if (locked) fs.write_new(folder.clone()+"/native-c",name.clone())?
+        unit = "/unit.c"
+        if (cpp) unit = "/unit.cpp"
+        fs.write_new(folder+unit,"#include \"ku-native/"+name+"\"\n")?
+    }
+    return ok(total)
+}
+
+// Validate preprocessor dependencies in the authenticated snapshot. Only C
+// files named by the descriptor and regular package .h files may enter the
+// standalone projection. System headers remain the toolchain's concern.
+fn checkDependencies(&folder:str,meta:KuValue,side:KuValue,&dump:str):null! {
+    allowed = {}
+    header = meta["header"]?.as_str()?
+    files = meta["files"]?
+    cpp = cppFiles(files)?
+    if (cpp) header = side["cpp"]?["header"]?.as_str()?
+    headers = side["headers"]?
+    for i in Count(headers,"[")? {
+        key = headers[i]?.as_str()?
+        allowed[key] = 1
+    }
+    if (allowed.get_or(header,0) != 1) fail "missing locked C header"
+    lines = Count(files,"[")?
+    compiler = "clang"
+    language = "c"
+    standard = "-std=gnu11"
+    if (cpp) {
+        compiler = CppCompiler()?
+        language = "c++"
+        standard = "-std=c++17"
+    }
+    argv = [compiler,"-x",language,standard,"-I.","-MM","-MT","ku", "./"+header]
+    for i in lines {
+        name = files[i]?.as_str()?
+        allowed[name] = 1
+        argv = argv.push("./"+name)
+    }
+    Run(argv,folder,dump,30)?
+    raw = fs.read(dump.clone())?
+    fs.remove_file(dump.clone())?
+    flat = raw.replace("\\\r\n"," ").replace("\\\n"," ")
+    rows = 0
+    for line in Split(flat,"\n") {
+        if (line == "") continue
+        // -MT uses a fixed identifier. No package file name may contain
+        // whitespace or make metacharacters, by fileName in the scanner.
+        if (!line.starts_with("ku: ")) fail "invalid local C dependency output"
+        tokens = Split(line.trim()," ")
+        if (tokens.len() < 2) fail "missing local C dependencies"
+        for part in tokens {
+            if (part == "" || part == "ku:") continue
+            relative = part.clone()
+            if (part.starts_with("./")) relative = string.slice(part.clone(),2,part.len())?
+            if (allowed.get_or(relative,0) != 1) fail "C include outside the locked file set: "+part
+        }
+        rows += 1
+    }
+    if (rows != lines+1) fail "missing C dependency scan"
+    return ok(null)
+}
+
+fn cppFiles(&files:KuValue):bool! {
+    if (Count(files,"[")? == 0) return ok(false)
+    first = files.clone()[0]?.as_str()?
+    return ok(first.ends_with(".cpp"))
+}
+
+// Generated files have their own private directory. The locked tree stays
+// byte-for-byte intact while local includes and the typed calls are checked.
+fn cppSnapshot(&folder:str,&out:str,&work:str,cpp:KuValue):null! {
+    fs.mkdir(out.clone())?
+    fs.write_new(out.clone()+"/ku_cpp_bridge.h",cpp["decl"]?.as_str()?)?
+    path = out.clone()+"/ku_cpp_bridge.cpp"
+    fs.write_new(path.clone(),cpp["code"]?.as_str()?)?
+    compiler = CppCompiler()?
+    Run([compiler,"-x","c++","-std=c++17","-O2","-fsyntax-only","-I"+folder.clone(),path],work,"",30)?
+    return ok(null)
+}

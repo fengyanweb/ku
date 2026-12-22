@@ -68,6 +68,26 @@ pub(crate) struct NativeGenericInstance {
 pub(crate) struct NativeSpecializationPlan {
     pub instances: Vec<NativeGenericInstance>,
     pub calls: BTreeMap<GenericCallSite, String>,
+    pub objects: NativeObjectTypes,
+}
+
+// The source grammar has no name for a structural object signature. Keep
+// its checked shape until the concrete syntax tree has been rechecked.
+// Only the IR erases these unspellable names to the existing object ABI.
+#[derive(Default)]
+pub(crate) struct NativeObjectTypes(HashMap<String, Type>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl NativeObjectTypes {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn recheck(self, program: &Program) -> KuResult<NativeFieldFacts> {
+        let mut checker = Checker::new();
+        checker.generic_state.bindings = self.0;
+        checker.check_with_native_fields(program)
+    }
 }
 
 fn limit(span: Span, detail: &str) -> KuError {
@@ -358,7 +378,12 @@ impl Checker {
     }
 }
 
-fn native_type(ty: &Type, span: Span, depth: usize) -> KuResult<TypeName> {
+fn native_type(
+    ty: &Type,
+    span: Span,
+    depth: usize,
+    objects: &mut NativeObjectTypes,
+) -> KuResult<TypeName> {
     if depth > MAX_TYPE_DEPTH {
         return Err(limit(span, "native type depth"));
     }
@@ -368,9 +393,41 @@ fn native_type(ty: &Type, span: Span, depth: usize) -> KuResult<TypeName> {
         Type::Bool => TypeName::Bool,
         Type::String => TypeName::String,
         Type::Null | Type::Void => TypeName::Null,
-        Type::Array(inner) => TypeName::Array(Box::new(native_type(inner, span, depth + 1)?)),
-        Type::Result(inner) => TypeName::Result(Box::new(native_type(inner, span, depth + 1)?)),
+        Type::Array(inner) => {
+            TypeName::Array(Box::new(native_type(inner, span, depth + 1, objects)?))
+        }
+        Type::Result(inner) => {
+            TypeName::Result(Box::new(native_type(inner, span, depth + 1, objects)?))
+        }
         Type::Struct(name) | Type::Enum(name) => TypeName::Custom(name.clone()),
+        Type::Object(_) | Type::KuValue => {
+            let name = if matches!(ty, Type::KuValue) {
+                "@ku_value".to_owned()
+            } else {
+                let mut key = String::new();
+                if !concrete_key(ty, &mut key, depth, span)? {
+                    return Err(KuError::runtime(
+                        "generic object requires concrete fields",
+                        span,
+                    ));
+                }
+                format!("@ku_object_{:x}", Sha256::digest(key.as_bytes()))
+            };
+            objects.0.entry(name.clone()).or_insert_with(|| ty.clone());
+            TypeName::Custom(name)
+        }
+        // Keep all concrete arms until the IR chooses a representation.
+        // A substitution can introduce another union, including repeated nulls.
+        Type::Union(parts) => {
+            let mut members = Vec::new();
+            for part in parts {
+                match native_type(part, span, depth + 1, objects)? {
+                    TypeName::Union(nested) => members.extend(nested),
+                    ty => members.push(ty),
+                }
+            }
+            TypeName::Union(members)
+        }
         Type::FunctionValue {
             params,
             return_type,
@@ -389,6 +446,7 @@ fn native_type(ty: &Type, span: Span, depth: usize) -> KuResult<TypeName> {
                         })?,
                         span,
                         depth + 1,
+                        objects,
                     )
                 })
                 .collect::<KuResult<_>>()?,
@@ -402,6 +460,7 @@ fn native_type(ty: &Type, span: Span, depth: usize) -> KuResult<TypeName> {
                 })?,
                 span,
                 depth + 1,
+                objects,
             )?),
             is_async: false,
         },
@@ -439,23 +498,37 @@ pub(crate) fn native_specialization_plan(program: &Program) -> KuResult<NativeSp
             ));
         }
     }
+    let mut objects = NativeObjectTypes::default();
     let mut instances = Vec::with_capacity(checker.generic_state.instances.len());
     for request in checker.generic_state.instances.values() {
         let function = &checker.functions[&request.source];
         let bindings = request
             .bindings
             .iter()
-            .map(|(name, ty)| Ok((name.clone(), native_type(ty, request.span, 0)?)))
+            .map(|(name, ty)| {
+                Ok((
+                    name.clone(),
+                    native_type(ty, request.span, 0, &mut objects)?,
+                ))
+            })
             .collect::<KuResult<BTreeMap<_, _>>>()?;
         let parameters = function
             .params
             .iter()
-            .map(|ty| native_type(&substitute_generics(ty, &request.bindings), request.span, 0))
+            .map(|ty| {
+                native_type(
+                    &substitute_generics(ty, &request.bindings),
+                    request.span,
+                    0,
+                    &mut objects,
+                )
+            })
             .collect::<KuResult<_>>()?;
         let returns = native_type(
             &substitute_generics(&function.returns, &request.bindings),
             request.span,
             0,
+            &mut objects,
         )?;
         instances.push(NativeGenericInstance {
             source: request.source.clone(),
@@ -468,6 +541,7 @@ pub(crate) fn native_specialization_plan(program: &Program) -> KuResult<NativeSp
     Ok(NativeSpecializationPlan {
         instances,
         calls: checker.generic_state.calls,
+        objects,
     })
 }
 

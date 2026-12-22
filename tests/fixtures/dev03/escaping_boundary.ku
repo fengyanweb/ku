@@ -1,0 +1,8 @@
+fn make(base:int):fn(int):int {
+    return (step:int) => base + step
+}
+async fn main():null! {
+    step=make(17)
+    println(step(2))
+    return ok(null)
+}

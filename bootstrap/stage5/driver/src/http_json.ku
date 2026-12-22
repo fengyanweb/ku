@@ -1,0 +1,125 @@
+// Emit one synchronous response body. The service owns registration,
+// projected-request cleanup and the call-depth and timeout boundaries.
+import { Op } from "./numeric.ku"
+import { HttpJsonCall, HttpJsonLiteral, HttpJsonPart, HttpJsonStatus } from "./http_json_sources.ku"
+
+fn valueSlot(depth:int):str {
+    return "json_values["+str(depth)+"]"
+}
+
+// Build parents before their children. The runtime moves a child only
+// after insertion succeeds, so a partial tree has at most one live owner
+// per active depth and the same reverse-order cleanup handles all exits.
+fn jsonValue(&ops:[Op],i:int,depth:int,&param:str,&prefix:str):HttpJsonPart! {
+    if (depth>32) fail "http.json response nesting limit"
+    dst=valueSlot(depth)
+    tag=ops[i].kind.clone()
+    if (tag=="Call") return HttpJsonCall(ops,i,param,prefix,dst)
+    object=tag=="ObjectLiteral"
+    array=tag=="Array"
+    if (!object && !array) {
+        if (ops[i].args.len()!=0) fail "http.json unsupported expression"
+        if (tag=="String") {
+            bytes=HttpJsonLiteral(0,ops[i].text)?
+            return ok(HttpJsonPart{kind:"str",code:"{\n"+bytes+dst
+                +"=ku_v_str(ku_string_static(ku_const_0,sizeof(ku_const_0)-1));\n}\n",slots:1})
+        }
+        if (tag=="Int" && ops[i].value>=0) {
+            return ok(HttpJsonPart{kind:"int",code:dst+"=ku_v_int(INT64_C("+str(ops[i].value)+"));\n",slots:1})
+        }
+        if (tag=="Bool" && (ops[i].text=="true" || ops[i].text=="false")) {
+            literal="false"
+            if (ops[i].text=="true") literal="true"
+            return ok(HttpJsonPart{kind:"bool",code:dst+"=ku_v_bool("+literal+");\n",slots:1})
+        }
+        if (tag=="Null") return ok(HttpJsonPart{kind:"null",code:dst+"=ku_v_null();\n",slots:1})
+        fail "http.json unsupported expression"
+    }
+    n=ops[i].args.len()
+    if (array && n==0) fail "http.json expected inferred array element type"
+    code="{\n"
+    if (array) {
+        code+="KuValueArray *list=NULL;\nif (!ku_value_array_try_new("+str(n)+",&list)) goto json_oom;\n"
+        code+=dst.clone()+"=ku_v_array(list);\n"
+    } else {
+        code+="KuObject *fields=NULL;\nif (!ku_object_try_new("+str(n)+",&fields)) goto json_oom;\n"
+        code+=dst.clone()+"=ku_v_object(fields);\n"
+    }
+    child=valueSlot(depth+1)
+    slots=1
+    element=""
+    previous=-1
+    for pos in n {
+        node=ops[i].args[pos]
+        if (node<=previous || node>=i) fail "http.json invalid field order"
+        previous=node
+        value=node
+        if (object) {
+            if (ops[node].kind!="ObjectLiteralField" || ops[node].args.len()!=1) fail "http.json invalid field"
+            for before in pos {
+                other=ops[i].args[before]
+                if (ops[node].text==ops[other].text) fail "http.json duplicate field"
+            }
+            value=ops[node].args[0]
+        }
+        part=jsonValue(ops,value,depth+1,param,prefix)?
+        if (slots<=part.slots) slots=part.slots+1
+        code+=part.code
+        if (object) {
+            code+="{\n"
+            code+=HttpJsonLiteral(0,ops[node].text)?
+            code+="KuString key=ku_string_static(ku_const_0,sizeof(ku_const_0)-1);\n"
+            code+="if (!ku_object_try_set_owned(fields,&key,&"+child.clone()+")) { ku_string_drop(&key); goto json_oom; }\n}\n"
+        } else {
+            if (part.kind!="int" && part.kind!="bool" && part.kind!="str") fail "http.json expected scalar array"
+            if (element=="") element=part.kind.clone()
+            if (part.kind!=element) fail "http.json mixed array"
+            code+="if (!ku_value_array_try_push_owned(list,&"+child.clone()+")) goto json_oom;\n"
+        }
+        if (code.byte_len()>900000) fail "http.json response code limit"
+    }
+    return ok(HttpJsonPart{kind:tag,code:code+"}\n",slots:slots})
+}
+
+fn HttpJsonCode(&ops:[Op],owner:int,call:int,arity:int):str! {
+    if (owner<0 || owner>=ops.len() || call<0 || call>=owner || ops.len()>2048 ||
+        ops[owner].body.len()!=1 || arity<0 || arity>2) fail "http.json expected leaf"
+    ret=ops[owner].body[0]
+    if (ops[ret].kind!="Return" || ops[ret].args.len()!=1 || ops[ret].args[0]!=call)
+        fail "http.json expected handler return"
+    count=ops[call].args.len()
+    if (ops[call].kind!="Call" || count<2 || count>3) fail "http.json expected value or status and value"
+    selector=ops[call].args[0]
+    if (ops[selector].kind!="Field" || ops[selector].text!="json" || ops[selector].args.len()!=1)
+        fail "http.json expected direct call"
+    base=ops[selector].args[0]
+    if (ops[base].kind!="Variable" || ops[base].text!="http") fail "http.json expected standard namespace"
+    param=""
+    for p in ops[owner].args.clone() {
+        if (ops[p].kind=="Parameter") {
+            if (param!="" || arity!=1+ops[p].value) fail "http.json invalid request mode"
+            param=ops[p].text.clone()
+        }
+    }
+    if ((arity==0)!=(param=="")) fail "http.json missing request parameter"
+    prefix=""
+    if (arity==1) prefix="req."
+    if (arity==2) prefix="req->"
+    status=200
+    if (count==3) status=HttpJsonStatus(ops,ops[call].args[1])?
+    body=jsonValue(ops,ops[call].args[count-1],0,param,prefix)?
+    size=str(body.slots)
+    code="KuValue json_values["+size.clone()+"];\nfor (size_t j=0;j<"+size.clone()+";++j) json_values[j]=ku_v_null();\n"
+    code+=body.code
+    // Native validation runs after argument evaluation. Invalid status
+    // publishes the existing sync signal and never enters the writer.
+    code+="int64_t json_status=ku_http_json_status(INT64_C("+str(status)+"));\n"
+    code+="if (json_status) response=ku_http_json_response(json_status,ku_json_stringify(json_values[0]));\n"
+    drop="for (size_t j="+size+";j>0;--j) ku_value_drop(&json_values[j-1]);\n"
+    if (body.kind=="Array" || body.kind=="ObjectLiteral") {
+        code+="goto json_done;\njson_oom:\n"+drop.clone()
+        if (arity==1) code+="ku_drop_struct___ku_http_request(&req);\n"
+        code+="ku_object_hard_fail_oom();\njson_done:\n"
+    }
+    return ok(code+drop)
+}

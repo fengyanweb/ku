@@ -1,0 +1,9 @@
+async fn Transfer(rows:[[[int]]]):[[[int]]]! {
+    return ok(rows)
+}
+async fn main():null! {
+    rows:[[[int]]] = [[[1]],[[4,5]]]
+    moved = (await Transfer(rows))?
+    println(moved.len())
+    return ok(null)
+}

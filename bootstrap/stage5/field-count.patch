@@ -1,0 +1,73 @@
+--- a/bootstrap/semantics/linked_char_iter_c.ku
++++ b/bootstrap/semantics/linked_char_iter_c.ku
+@@ -13,7 +13,7 @@
+ import { DropLinkedNullScope, LinkedIncreasingGuard, LinkedLiveIntBinding } from "./linked_member_ownership.ku"
+ import { LowerLinkedNullValue, LowerLinkedExpectedValue } from "./linked_null_values_c.ku"
+ import { LowerLinkedNullRead } from "./linked_null_read_c.ku"
+-import { ContainsIndex, ProjectionCloneSource } from "./struct_projection_c.ku"
++import { ContainsIndex, ProjectionPlaceRoot, ProjectionCloneSource } from "./struct_projection_c.ku"
+ import { LinkedCopyResult, TypeNameBinding } from "./type_names.ku"
+ import { FinishLinkedFunctionC } from "./guarded_struct_c.ku"
+ import { ManagedSourceCharactersErrors } from "./guarded_string_parts.ku"
+@@ -314,28 +314,26 @@
+     if (statement.edge_count != 0) {
+         source_id = LinkedNullChild(project, 1, statement, 0)
+         source = LinkedNullNode(project, 1, source_id)
+-        // A checked expression can yield an int count or an array.
+-        // Let OpenLinkedNumericFor dispatch after one checked evaluation.
+-        owned = source.kind == "Field" || source.kind == "Array"
+-            || (source.kind == "Call" && ProjectionCloneSource(
+-            project.supplied[0].named.parsed.arena.nodes, project.supplied[0].named.parsed.arena.edges, source_id) != 0)
++        if (source.kind == "Field") {
++            binding = LinkedNullBinding(state.slots, ProjectionPlaceRoot(project.supplied[0].named.parsed.arena.nodes,
++                project.supplied[0].named.parsed.arena.edges, source_id))
++            if (binding != 0 && state.slots[binding - 1].value.borrowed) {
++                before = state.slots.len()
++                input = LowerLinkedNullValue(project, state, source_id, 0)?
++                return OpenLinkedOwnedForLoop(project, input, statement, before, id, depth)
++            }
++        }
++        // Keep the specialized integer binding loop. Checked expressions
++        // share one evaluation before dispatch to count or owned-array loops.
+         if (source.kind == "Variable" && source.edge_count == 0) {
+             slot = LinkedNullBinding(state.slots, source.text)
+             if (slot != 0) {
+                 ty = state.slots[slot - 1].value.ty.clone()
+-                owned = LinkedNullOwnedArray(ty) || ty.declaration_kind == "OwnedStringArray"
+-                if (LinkedNullIntArrayOwner(ty)) {
+-                    return openLinkedIntLoop(project, state, statement, slot, id, depth)
+-                }
++                if (LinkedNullIntArrayOwner(ty)) return openLinkedIntLoop(project, state, statement, slot, id, depth)
+                 if (ty.declaration_kind == "BuiltinArray" && ty.name == "int") {
+                     RejectLayout("linked_int_for_borrowed", "borrowed integer arrays cannot be iterated as owners", DeclarationSpan(source))?
+                 }
+             }
+-        }
+-        if (owned) {
+-            before = state.slots.len()
+-            input = LowerLinkedNullValue(project, state, source_id, 0)?
+-            return OpenLinkedOwnedForLoop(project, input, statement, before, id, depth)
+         }
+     }
+     return openLinkedCharacterLoop(project, state, statement, id, depth)
+--- a/bootstrap/semantics/linked_statement_c.ku
++++ b/bootstrap/semantics/linked_statement_c.ku
+@@ -325,15 +325,15 @@
+                         source: int, id: int, depth: int): LinkedForLoop! {
+     at = DeclarationSpan(statement)
+     // openLinkedCharacterLoop has already checked the control depth.
+-    if (LinkedNullBinding(state.slots, statement.text) != 0) {
+-        RejectLayout("linked_binding_shadowed", "integer-count iteration requires a fresh local binding", at.clone())?
+-    }
+     before = state.slots.len()
+     limit = LowerLinkedNullValue(project, state, source, 0)?
+     // Direct calls can produce either a count or an independent array.
+     // Dispatch only after evaluation and transfer that very same owner.
+     if (limit.value.ty.declaration_kind != "Builtin") {
+         return OpenLinkedOwnedForLoop(project, limit, statement, before, id, depth)
++    }
++    if (LinkedNullBinding(limit.state.slots, statement.text) != 0) {
++        RejectLayout("linked_binding_shadowed", "integer-count iteration requires a fresh local binding", at.clone())?
+     }
+     if (limit.value.ty.name != "int") {
+         RejectLayout("unsupported_linked_for", "expected an int count or an owned iterable", at.clone())?

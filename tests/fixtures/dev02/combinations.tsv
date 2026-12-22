@@ -1,0 +1,120 @@
+union_pass	你好！\n12	fn show(value: str | int): str { return str(value) } fn main(){println(show("你好"+"！")) println(show(12))}
+union_view	ab\nab\n6	fn show(&value: str | int): str {return str(value)} fn main(){s="a"+"b" println(show(s)) println(s) println(show(6))}
+union_local	1\nab\ntrue	fn main(){v:int|str=1 println(v) v="a"+"b" println(v) println(v=="ab")}
+union_field	6\ncd	struct R{v:int|str} fn main(){a=R{v:6} println(a.v) a.v="c"+"d" println(a.v)}
+union_array	1\nt	fn main(){a:[int|str]=[1,"t"] println(a[0]) println(a[1])}
+union_multi	1\nfalse\nnull\nbd	fn g(x:int|str|bool|null):int|str|bool|null{return x} fn main(){println(g(1)) println(g(false)) println(g(null)) println(g("b"+"d"))}
+cb_arrstr	de	struct A{f:fn([str]):str} fn inv(a:[str]):str{return a[0].clone()} fn main(){t=A{f:inv} println(t.f(["d"+"e"]))}
+cb_borrowstr	hi!\nhi!	struct S {f:fn(&T):str} struct T{s:str} fn g(&a:T):str {return a.s.clone()} fn main(){t=T{s:"hi"+"!"} a=S{f:g} println(a.f(t)) println(t.s)}
+cb_return	3	struct S {f:fn(int):[int]} fn f(x:int):[int]{return [x]} fn main(){s=S{f:f} a=s.f(3) println(a[0])}
+num	2\n2.5	fn sum(x:int|float):float{return x+1.0} fn main(){println(sum(1)) println(sum(1.5))}
+tostr	1.1	fn stringify(x:int|float):str{return str(x)} fn main(){println(stringify(1.1))}
+typearr	1\nz	fn pass(v:[int|str]):[int|str] {return v} fn choose(x:bool):int|str{if(x){return 1}return "z"} fn main(){a=pass([choose(true),choose(false)]) println(a[0]) println(a[1])}
+nominal	A { n: 3 }\n11\ntrue	struct A { n:int } fn select(b:bool):A|int {if(b){return A{n:3}} return 11} fn main(){a=select(true) println(a) println(select(false)) println(a==A{n:3})}
+tagged	true\ntrue	struct Rec { txt:str } fn select(b:bool):Rec|int {if(b){return Rec{txt:"a"+"x"}} return 11} fn main(){a=select(true) b=a.clone() println(a==b) println(select(false)==11)}
+enummix	xz	enum Msg { X(x: int|str) } fn main(){v=Msg.X("x"+"z") x=match v { Msg.X(a)=>str(a) } println(x)}
+arrmix	3\nz	fn main(){x:int|str=3 a:[int|str]=[x,"z"] println(a[0]) println(a[1])}
+nullmix	7\nnull	fn opt(x:int|null):int|null|str{return x} fn main(){println(opt(7)) println(opt(null))}
+typeview	hi!\nhi!	fn show(&s:int|str):str{return str(s)} fn re(&t:str):str {return show(t)} fn main(){s="hi"+"!" println(re(s)) println(s)}
+numprint	1.1	fn out(x:float|str):float|str{return x} fn main(){println(out(1.1))}
+fooarr	7	struct Foo{f:fn([int]):int} fn main(){ n=5 f=fn(a:[int]):int{return n+a.len()} h=Foo{f:f} println(h.f([1,2]))}
+addx	9\n3.5	fn calc(n:int|float):int|float{return n+2} fn main(){println(calc(7)) println(calc(1.5))}
+holdx	14\n4.5	fn calc(n:int|float,m:int|float):int|float{return n*m} fn main(){println(calc(7,2)) println(calc(1.5,3))}
+widenx	R { a: hi }	struct R{a:str} fn get(z:bool):R|int {if(z){return R{a:"hi"}}return 3} fn more(v:int|R|bool):str{return str(v)} fn main(){println(more(get(true)))}
+nestedx	S { b: R { a: 你好 }, z: 2 }\ntrue	struct R{a:str} struct S{b:R,z:int} fn main(){v:S|str=S{b:R{a:"你"+"好"},z:2} println(v) println(v==S{b:R{a:"你好"},z:2})}
+nullrecx	true\nnull	struct Box{n:int} fn main(){v:Box|int|null=null println(v==null) println(v)}
+cbretx	12	fn make(x:int):fn(int):int {return fn(y:int):int{return x+y}} fn main(){a=make(5) println(a(7))}
+asyncsumx	7\nab	async fn Tick():int!{return ok(7)} async fn main():null!{x:int|str="a"+"b" println((await Tick())?) println(x) return ok(null)}
+asyncgenx	ab	async fn Keep<T>(x:T):T!{return ok(x)} async fn main():null!{x:int|str="a"+"b" println((await Keep(x))?) return ok(null)}
+structarrx	A { x: 7 }\n3	struct A{x:int} fn main(){v:[A|int]=[A{x:7},3] println(v[0]) println(v[1])}
+cbarrayx	9	fn main(){n=2 a=[fn(x:int):int{return x+n}] println(a[0](7))}
+arrunionx	[3, 4]	fn main(){x:[int]|str=[3,4] println(x)}
+sumobjx	ws	fn main(){v:int|str="w"+"s" o={name:v} println(o.name)}
+widearr	[ab, c]\n[ab, c]	fn f(arr:[str]|int):str {return str(arr)} fn main(){a:[str]|int=["a"+"b","c"] b=a.clone() println(f(a)) println(f(b))}
+sumlt	true\nfalse\ntrue	fn g(a:int|float,b:int|float):bool{return a<b} fn main(){println(g(3,4)) println(g(1.5,1)) println(g(9007199254740992,9007199254740993))}
+sumdiv	3\n1.75	fn g(a:int|float,b:int|float):int|float{return a/b} fn main(){println(g(7,2)) println(g(3.5,2))}
+sumarrrec	R { id: 10, lines: [xy, z] }	struct R {lines:[str], id:int} fn g(a:int|R):str{return str(a)} fn main(){println(g(R{lines:["x"+"y","z"],id:10}))}
+arrnested	[[7, 3], [8]]	fn show(a:[[int]]|int):str{return str(a)} fn main(){println(show([[7,3],[8]]))}
+capturedrec	Rec { a: ax }\nfalse	struct Rec{a:str} fn main(){v:Rec|bool=Rec{a:"a"+"x"} f=fn():str {return str(v)} println(f()) v=false println(f())}
+roundtrip	ab\nab	fn send(x:int|str):int|str{return x} fn main(){a:int|str="a"+"b" b=send(a.clone()) println(a) println(b)}
+joinrec1	xy	struct R{x:int} fn foo(a:int|str|R):str{return str(a)} fn main(){v:int|str="x"+"y" println(foo(v))}
+joinrec2	mn	struct R{x:int} fn foo(a:R|str|null):str{return str(a)} fn main(){v:str|null="m"+"n" println(foo(v))}
+joinrec3	xz\nxz	struct R{x:int} fn foo(&a:int|str|R):str{return str(a)} fn main(){v:str|R="x"+"z" println(foo(v)) println(v)}
+joinrec4	xz\nxz	struct R{x:int} fn foo(&a:int|str|R):str{return str(a)} fn main(){v:int|str="x"+"z" println(foo(v)) println(v)}
+joinrec6	R { x: 5 }	struct R{x:int} fn use(r:R|str):str{return str(r)} fn main(){v:R|str|null=R{x:5} if(v!=null){println(use(v))}}
+joinrec7	7\nyo	struct R{x:int} fn get(a:int|str|R):int|str|R{return a} fn main(){println(get(7)) println(get("yo"))}
+joinrec8	X { n: ab }	struct X{n:int|str} fn test(v:bool|X):str{return str(v)} fn main(){println(test(X{n:"a"+"b"}))}
+joinrec9	hi	fn intshow(n:int|str):str{return str(n)} fn main(){a:int|str|null="hi" if(a!=null){println(intshow(a))}}
+joinrec10	s\n4	fn main(){v:int|str="s" x=fn():str{return str(v)} println(x()) v=4 println(x())}
+retfloat	3	fn calc(x:int|float):float{return x+1} fn main(){println(calc(2))}
+letfloat	2	fn main(){x:int|float=1 y:float=x+1 println(y)}
+divfloat	3\n1.75	fn calc(x:int|float):float{return x/2} fn main(){println(calc(7)) println(calc(3.5))}
+fltcontext	1	fn calc(x:int|float):float{return x/2} fn main(){println(calc(7)/2)}
+varcomp	7	fn main(){x:int|float=5 x+=2 println(x)}
+varcomp2	9	fn main(){x:int|float=5 f=fn(){x+=4} f() println(x)}
+capturetest	true\n20	fn main(){x:int|float=5 change=fn():int{ x=20 return 8 } println(x < change()) println(x)}
+capsame	true\n20	fn main(){x:int|float=5 change=fn():int{ x=20 return 5 } println(x == change()) println(x)}
+capsum	10\n20	fn main(){x:int|float=5 change=fn():int{ x=20 return 5 } println(x + change()) println(x)}
+dynid	3	fn identity(x:float):float{return x/2} fn main(){y:int|float=5 println(identity(y+2))}
+sumcopy	5\n5	fn echo(v:int|float):int|float{return v} fn main(){x:int|float=5 println(echo(x)) println(x)}
+sumcopy2	5\n5	fn main(){x:int|bool=5 y=x println(x) println(y)}
+crosssum	true\n7	struct R{n:int} fn main(){a:R|int|str=7 b:int|str=7 println(a==b) println(b)}
+crossview	7\nfalse\n7	fn read(&x:int|bool):str{return str(x)} fn main(){x:int|bool=7 println(read(x)) println(read(false)) println(x)}
+crossparam	7\nfalse\n7	fn read(&x:int|bool|str):str{return str(x)} fn main(){x:int|bool=7 println(read(x)) println(read(false)) println(x)}
+crossright	true\nab\nab	struct R{n:int} fn main(){a:R|int|str="a"+"b" b:int|str="a"+"b" println(a==b) println(b) println(a)}
+crossrecords	true	struct R{n:int} fn main(){a:R|int|str=R{n:10} b:R|str=R{n:10} println(a==b)}
+cascade	3\n1.125	fn outer(x:float):float{return inner(x)/2} fn inner(x:float):float{return x/2} fn main(){y:int|float=13 println(outer(y+2)) println(outer(4.5))}
+sumarraycopy	3\n3	fn main(){x:int|bool=3 a:[int|bool]=[x,false,x] println(a[0]) println(x)}
+sumequal	true	struct R{n:int|bool} fn main(){a=R{n:5} b=R{n:5} println(a==b)}
+nummixtry	3.5	fn main(){v:int|float=2 v+=1.5 println(v)}
+typedbranch	0	fn main(){x:int|float=3 y:float=2.0 if (x==3){y=x/2} println(y/2)}
+typedcell	0	fn main(){x:int|float=3 y:float=2.0 f=fn(){y=x/2} f() println(y/2)}
+inferredreassign	0	fn main(){x:int|float=3 y=2.0 y=x/2 println(y/2)}
+typedreassign	0	fn main(){x:int|float=3 y:float=2.0 y=x/2 println(y/2)}
+copytoowner	3\n3	fn main(){x:int|float=3 y:int|float|str=x println(y) println(x)}
+conditional	5	fn main(){a:int|float=3 if(a==3){a+=2} println(a)}
+genericnullable	3\nhi	fn maybe<T>(x:T):T|null{return x} fn main(){println(maybe(3)) println(maybe("hi"))}
+sumcell	hi!\n3	fn main(){v:int|str="hi"+"!" f=fn(){v=3} println(v) f() println(v)}
+objrec	2\n2	fn main(){a={b:{c:2}} println(a.b.c) q=a.clone() println(q.b.c)}
+passinline	6	fn id<T>(x:T):T{return x} fn main(){a:int|float=3 println(id(a)+a)}
+escaped	8	fn make(x:int):fn():int{return fn():int{return x}} fn main(){a=make(3) b=make(5) println(a()+b())}
+emptysum	null\nfalse	fn main(){a:int|str|null=null println(a) println(a!=null)}
+objerr	q\n7	fn main(){a={p:{n:7}} b=a.clone() b["p"]={n:"q"} println(b.p.n) println(a.p.n)}
+reassignrecord	S { n: ab }\n5	struct S{n:str} fn main(){a:S|int=S{n:"a"+"b"} println(a) a=5 println(a)}
+cellborrow	3\n7	fn seen(&x:int|float):int|float{return x} fn main(){x:int|float=3 f=fn(){x+=4} println(seen(x)) f() println(seen(x))}
+vary	1.75\n0	fn arg(n:float):float{return n/2} fn main(){a:int|float=3 println(arg(3.5)) println(arg(a/2))}
+obj_array	9\n7	fn main(){a=[{p:{n:7}},{p:{n:9}}] println(a[1].p.n) println(a[0].p.n)}
+obj_array_write	9	fn main(){a=[{p:{n:7}}] a[0].p.n=9 println(a[0].p.n)}
+obj_unpack	7\nab	fn main(){o={p:{n:7},s:"a"+"b"} {p,...rest}=o println(p.n) println(rest.s)}
+obj_return	8	fn pass(v:KuValue):KuValue{return v} fn main():null!{o={p:{n:8}} v=pass(o["p"]?) println(v["n"]?.as_int()?) return ok(null)}
+obj_borrow	{ n: 8 }\n8	fn get(&v:KuValue):str{return str(v)} fn main():null!{o={p:{n:8}} v=o["p"]? println(get(v)) println(v["n"]?.as_int()?) return ok(null)}
+obj_changed_unpack	new	fn main(){o={p:{n:7}} o["p"]={n:"new"} {p}=o println(p.n)}
+obj_post_generic_leaf	7	fn id<T>(x:T):T{return x} fn main(){println(id({n:7}).n)}
+obj_post_generic	7	fn id<T>(o:T):T{return o} fn main(){o={p:{n:7}} r=id(o) println(r.p.n)}
+obj_post_copy	7\n8	fn id<T>(x:T):T{return x} fn copy<T>(&o:T):T{return o.clone()} fn main(){a={p:{n:7}} b=copy(a) println(a.p.n) println(b.p.n+1)}
+obj_post_clone	x\n8	fn id<T>(x:T):T{return x} fn main(){a={p:{n:7}} b=id(a.clone()) a["p"]={n:"x"} println(a.p.n) println(b.p.n+1)}
+obj_post_retag	new	fn id<T>(x:T):T{return x} fn main(){o={p:{n:7}} o["p"]={n:"new"} r=id(o) println(r.p.n)}
+obj_post_tag	7	fn id<T>(x:T):T{return x} fn main():null!{o={p:{n:7}} a=id(o["p"]?) println(a["n"]?.as_int()?) return ok(null)}
+obj_post_array	9\n7	fn id<T>(x:T):T{return x} fn main(){a=[{p:{n:7}},{p:{n:9}}] b=id(a) println(b[1].p.n) println(b[0].p.n)}
+async_row_transfer	3\n2\n0\n1	async fn Send(xs:[[int]]):[[int]]! { return ok(xs) } async fn main():null! { data:[[int]]=[[7,8],[],[9]] result=(await Send(data))? println(result.len()) for row in result.clone(){println(row.len())} return ok(null) }
+async_row_strings	abcd\nxy	async fn Send(xs:[[str]], suffix:str):[[str]]! { println(suffix) return ok(xs) } async fn main():null! { data:[[str]]=[["x"+"y"]] result=(await Send(data,"ab"+"cd"))? for row in result.clone(){println(row.try_get(0)?)} return ok(null) }
+async_row_first	2	async fn Send():[[bool]]! { return ok([[true],[]]) } async fn main():null! { data=(await Send())? println(data.len()) return ok(null) }
+async_row_empty	0	async fn Send(xs:[[int]]):[[int]]! {return ok(xs)} async fn main():null! {e:[[int]]=[] data=(await Send(e))? println(data.len()) return ok(null)}
+plusfunc	1	fn main(){x:int|float=7 f=fn():float{return x/2} println(f()/2)}
+plusboth	1.5\n1	fn arg(x:int|float):float{if(x>2){return x/2}return 1.5} fn main(){println(arg(2)) println(arg(7)/2)}
+plusint	24\n9.5	fn main(){x:int|float=8 if(x!=2){println(x*3)} println(x+1.5)}
+plusfunview	4	fn hold(&x:float):float{return x/2} fn main(){x:int|float=7 println(hold(x+2))}
+plustypearg	2.25\n4	fn hold(x:float):float{return x/2} fn main(){x:int|float=7 f:fn(float):float=hold println(f(4.5)) println(hold(x+2))}
+plusparam	3.5\n4	fn twice(f:fn(float):float):float{return f(7.0)} fn hold(x:float):float{return x/2} fn main(){x:int|float=7 println(twice(hold)) println(hold(x+2))}
+plusret	1	fn make(x:int|float):fn():float{return fn():float{return x/2}} fn main(){f=make(7) println(f()/2)}
+plususe	1	fn main(){f=fn(x:float):float{return x/2} a:int|float=7 println(f(a/2))}
+pluslocal	1	fn main(){x:int|float=7 fn get():float{return x/2} println(get()/2)}
+plusunannot	1	fn main(){x:int|float=7 f=fn(){return x/2} println(f()/2)}
+extra_floats	7\n1.5	async fn Tick():int! { return ok(7) } async fn main():null! { x:int|float=1.5 println((await Tick())?) println(x) return ok(null) }
+extra_floats2	1.5	async fn Keep<T>(x:T):T! {return ok(x)} async fn main():null! { x:int|float=1.5 println((await Keep(x))?) return ok(null) }
+extra_floats3	-0.1	async fn Keep<T>(x:T):T! {return ok(x)} async fn main():null! { x:int|str|float=-0.1 println((await Keep(x))?) return ok(null) }
+extra_floatcombo	42\ntrue\nnull\n字幕！\n-0\n0.000001\n0.1	async fn Keep<T>(x:T):T! {return ok(x)} async fn main():null! { a:int|float=42 b:float|bool=true c:int|str|float|null=null d:float|str="字幕"+"！" f:float=-0.0 println((await Keep(a))?) println((await Keep(b))?) println((await Keep(c))?) println((await Keep(d))?) println(f) println(0.000001) println(0.1) return ok(null) }
+extra_object	3	async fn main():null! { item = {name:"计算", n:3} key = "n" println(item[key]) return ok(null) }
+extra_triple	2	async fn main():null! { layers: [[[int]]] = [[[1]], [[2,3]]] println(layers.len()) return ok(null) }
+extra_combination	7	fn apply<T>(x:T):T|str {return x} fn main(){ xs=[1,2,3] x=4 f=fn(n:int):int{return n+x} c=[f] println(apply(c[0](xs[2]))) }
+extra_func	5	fn inc(x:int):int {return x+1} fn main(){ops=[inc] println(ops[0](4))}

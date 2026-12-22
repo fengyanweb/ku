@@ -1,0 +1,223 @@
+// Typed basic blocks for single-entry scalar loops. A variable gets one
+// writable C local. Expression temporaries, including the condition, are
+// computed within their owning block in source order on each iteration.
+import {Op, Immutable, Operation, BinaryType, LiteralValue} from "./numeric.ku"
+import {Lowering, Find, Fresh, Take, Text, Leaf, Bind} from "./products_values.ku"
+
+fn HasLoop(&ops:[Op]):bool {
+    for i in ops.len() { if (ops[i].kind=="While") return true }
+    return false
+}
+
+// A short-circuit guard can only restrict the range of its left-hand
+// comparison. Require a positive update before any possible continue.
+// The scalar pass rejects calls and aliases that could hide another write.
+fn CounterGuard(&ops:[Op],loopId:int):bool {
+    loop=ops[loopId].clone()
+    if (loop.body.len()!=1 || loop.other.len()==0) return false
+    test=ops[loop.body[0]].clone()
+    if (test.kind!="Binary" || test.text!="&&" || test.args.len()!=1) return false
+    limit=ops[test.args[0]].clone()
+    if (limit.kind!="Binary" || limit.text!="<" || limit.args.len()!=2) return false
+    cursor=ops[limit.args[0]].clone()
+    if (cursor.kind!="Variable" || ops[limit.args[1]].kind!="Int") return false
+    first=loop.other[0]
+    advance=ops[first].clone()
+    if (advance.kind!="Assign" || advance.text!=cursor.text || advance.args.len()!=1) return false
+    add=ops[advance.args[0]].clone()
+    if (add.kind!="Binary" || add.text!="+" || add.args.len()!=2) return false
+    lhs=ops[add.args[0]].clone()
+    step=ops[add.args[1]].clone()
+    if (lhs.kind!="Variable" || lhs.text!=cursor.text || step.kind!="Int" || step.value<=0) return false
+    // IDs are topologically ordered. This range includes nested branches.
+    for offset in loopId-first-1 {
+        stmt=ops[first+1+offset].clone()
+        if ((stmt.kind=="Assign" || stmt.kind=="VarDecl") && stmt.text==cursor.text) return false
+        if (stmt.kind=="CompoundAssign" && (stmt.args.len()==0 || ops[stmt.args[0]].text==cursor.text)) return false
+    }
+    return true
+}
+
+fn scalar(seed:Lowering,&ops:[Op],at:int):Lowering! {
+    s=seed
+    n=ops[at].clone()
+    if (n.kind=="Variable") {
+        slot=Find(s,n.text)
+        if (slot<0) fail "unknown scalar binding"
+        return Take(s,slot,false)
+    }
+    if (n.kind=="String") return Text(s,n.text,at)
+    if (n.kind=="Int" || n.kind=="Float" || n.kind=="Bool") {
+        lit=LiteralValue(n)?
+        v=Fresh(lit.ty)
+        v.expr=lit.output
+        return Leaf(s,v,at)
+    }
+    if (n.kind=="Unary" && n.text=="!") {
+        if (n.args.len()!=1) fail "invalid boolean negation"
+        s=scalar(s,ops,n.args[0])?
+        operand=s.pool[s.last].clone()
+        if (operand.ty!="bool") fail "expected a boolean operand"
+        inverted=Fresh("bool")
+        inverted.expr="ku_n_b(!ku_n_truth("+operand.expr+"))"
+        return Leaf(s,inverted,at)
+    }
+    if (n.kind=="Binary" && (n.text=="&&" || n.text=="||")) {
+        // The RHS is a region, not an eager argument. A scalar expression
+        // cannot bind or move a local. Only its boolean result escapes.
+        if (n.args.len()!=1 || n.body.len()!=1 || n.other.len()!=0) fail "invalid conditional region"
+        s=scalar(s,ops,n.args[0])?
+        left=s.pool[s.last].clone()
+        if (left.ty!="bool") fail "expected a boolean left operand"
+        result=Fresh("bool")
+        result.expr=left.expr
+        s=Leaf(s,result,at)?
+        join=s.last
+        name=s.pool[join].expr.clone()
+        neg=""
+        if (n.text=="||") neg="!"
+        s.code+="    if ("+neg+"ku_n_truth("+name.clone()+")) {\n"
+        s=scalar(s,ops,n.body[0])?
+        right=s.pool[s.last].clone()
+        if (right.ty!="bool") fail "expected a boolean right operand"
+        s.code+="        "+name+"="+right.expr+";\n    }\n"
+        s.last=join
+        return ok(s)
+    }
+    if (n.kind=="Binary" && n.args.len()==2) {
+        s=scalar(s,ops,n.args[0])?
+        a=s.pool[s.last].clone()
+        s=scalar(s,ops,n.args[1])?
+        b=s.pool[s.last].clone()
+        if (a.ty=="str" || b.ty=="str") fail "unsupported text expression in loop"
+        ty=BinaryType(n.text,a.ty,b.ty)?
+        out=Fresh(ty)
+        out.expr="ku_n_"+Operation(n.text)?+"("+a.expr+","+b.expr+")"
+        return Leaf(s,out,at)
+    }
+    if (n.kind=="Unary" && n.text=="-") {
+        s=scalar(s,ops,n.args[0])?
+        input=s.pool[s.last].clone()
+        if (input.ty!="int" && input.ty!="float") fail "expected numeric operand"
+        input.expr="ku_n_neg("+input.expr+")"
+        return Leaf(s,input,at)
+    }
+    fail "unsupported scalar expression in loop: "+n.kind
+}
+
+fn write(seed:Lowering,&ops:[Op],at:int):Lowering! {
+    s=seed
+    n=ops[at].clone()
+    name=n.text.clone()
+    compound=n.kind=="CompoundAssign"
+    if (compound) {
+        if (n.args.len()!=2 || ops[n.args[0]].kind!="Variable") fail "invalid scalar destination"
+        name=ops[n.args[0]].text.clone()
+    }
+    slot=Find(s,name)
+    s=scalar(s,ops,n.args[n.args.len()-1])?
+    src=s.pool[s.last].clone()
+    if (src.ty=="str") fail "expected a numeric or boolean variable"
+    if (n.kind=="VarDecl") {
+        if (ops[n.args[0]].kind!="TypeName" || ops[n.args[0]].text!=src.ty || slot>=0) fail "invalid local type or shadow"
+    }
+    if (slot<0) {
+        if (compound) fail "undefined scalar destination"
+        value=Fresh(src.ty)
+        value.expr=src.expr
+        s=Leaf(s,value,at)?
+        return Bind(s,name,!Immutable(n),false)
+    }
+    if (!s.cells[slot].writable) fail "immutable scalar destination"
+    target=s.pool[s.cells[slot].value].clone()
+    if (target.ty!=src.ty) fail "loop assignment changes variable type"
+    rhs=src.expr
+    if (compound) {
+        if (target.ty=="bool" || BinaryType(n.text,target.ty,src.ty)?!=target.ty) fail "invalid update"
+        rhs="ku_n_"+Operation(n.text)?+"("+target.expr.clone()+","+rhs+")"
+    }
+    s.code+="    "+target.expr+"="+rhs+";\n"
+    return ok(s)
+}
+
+fn blocks(seed:Lowering,&ops:[Op],&ids:[int],depth:int):Lowering! {
+    s=seed
+    saved=s.scope.locals.clone()
+    for i in ids.clone() {
+        n=ops[i].clone()
+        tag=n.kind.clone()
+        if (tag=="Assign" || tag=="VarDecl" || tag=="CompoundAssign") s=write(s,ops,i)?
+        else if (tag=="For") {
+            if (n.args.len()!=1 || n.text=="" || Find(s,n.text)>=0) fail "expected an unshadowed integer iterator"
+            s=scalar(s,ops,n.args[0])?
+            bound=s.pool[s.last].clone()
+            if (bound.ty!="int") fail "for expects integer count"
+            k=str(i)
+            s.code+="    { const int64_t end"+k.clone()+"="+bound.expr+".as.i;\n"
+            +"    if(end"+k.clone()+"<0) ku_n_fail(\"for int iterator expects a non-negative int\");\n"
+            +"    for(int64_t it"+k.clone()+"=0;it"+k.clone()+"<end"+k.clone()+";++it"+k.clone()+"){\n"
+            iter=Fresh("int")
+            iter.expr="ku_n_i(it"+k+")"
+            s=Leaf(s,iter,i)?
+            prior=s.scope.locals.clone()
+            s=Bind(s,n.text,false,false)?
+            s=blocks(s,ops,n.body,depth+1)?
+            s.scope.locals=prior
+            s.code+="    }}\n"
+        } else if (tag=="While") {
+            if (n.body.len()!=1) fail "expected a single loop condition"
+            s.code+="    for(;;){\n"
+            guard=ops[n.body[0]].clone()
+            if (guard.kind=="Binary" && (guard.text=="&&" || guard.text=="||")) {
+                if (!CounterGuard(ops,i)) fail "short-circuit loop requires a bounded counter"
+                cmp=ops[guard.args[0]].clone()
+                slot=Find(s,ops[cmp.args[0]].text)
+                if (slot<0 || s.pool[s.cells[slot].value].ty!="int") fail "expected integer loop counter"
+            }
+            s=scalar(s,ops,n.body[0])?
+            cond=s.pool[s.last].clone()
+            if (cond.ty!="bool") fail "expected boolean condition"
+            s.code+="    if(!ku_n_truth("+cond.expr+")) break;\n"
+            s=blocks(s,ops,n.other,depth+1)?
+            s.code+="    }\n"
+        } else if (tag=="If") {
+            s=scalar(s,ops,n.args[0])?
+            cond=s.pool[s.last].clone()
+            if (cond.ty!="bool") fail "expected boolean condition"
+            s.code+="    if(ku_n_truth("+cond.expr+")){\n"
+            s=blocks(s,ops,n.body,depth)?
+            s.code+="    } else {\n"
+            s=blocks(s,ops,n.other,depth)?
+            s.code+="    }\n"
+        } else if (tag=="Break" || tag=="Continue") {
+            if (depth==0) fail "control transfer outside loop"
+            if (tag=="Break") s.code+="    break;\n"
+            else s.code+="    continue;\n"
+        } else if (tag=="ExprStmt" || tag=="Print") {
+            arg=n.args[0]
+            newline=false
+            if (tag=="ExprStmt") {
+                c=ops[arg].clone()
+                if (c.kind!="Call" || c.args.len()!=2 || ops[c.args[0]].kind!="Variable") fail "expected print call"
+                name=ops[c.args[0]].text.clone()
+                if ((name!="print" && name!="println") || Find(s,name)>=0) fail "unknown loop callee"
+                newline=name=="println"
+                arg=c.args[1]
+            }
+            s=scalar(s,ops,arg)?
+            s.code+="    ku_n_print("+s.pool[s.last].expr.clone()+","+str(newline)+");\n"
+        } else fail "unsupported statement in scalar loop: "+tag
+    }
+    s.scope.locals=saved
+    return ok(s)
+}
+
+fn ScalarLoops(seed:Lowering,&ops:[Op],main:int):Lowering! {
+    s=seed
+    if (s.task || s.scope.result!="" || ops[ops.len()-1].args.len()!=1) fail "expected single synchronous scalar entry"
+    s.checked[main]=true
+    s=blocks(s,ops,ops[main].body,0)?
+    value=Fresh("null")
+    value.expr="ku_n_null()"
+    return Leaf(s,value,main)
+}

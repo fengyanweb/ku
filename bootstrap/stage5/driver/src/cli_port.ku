@@ -1,0 +1,269 @@
+// Checked synchronous prefix for an optional two-argument port override.
+// The module linker independently proves the selected import has the owned
+// (str) -> int! ABI and supplies its private C name, never source text.
+import { Op, Immutable, TextLiteral } from "./numeric.ku"
+import { Identifier } from "./common.ku"
+
+struct PortPlan {
+    source:str
+    variable:str
+    first:int
+    low:int
+    high:int
+    option:str
+    usage:str
+    rangeMessage:str
+}
+
+fn portCheck(&ops:[Op],i:int,&kind:str,n:int):null! {
+    if (i<0 || i>=ops.len() || ops[i].kind!=kind || ops[i].args.len()!=n ||
+        ops[i].body.len()!=0 || ops[i].other.len()!=0) fail "http port expected "+kind.clone()
+    return ok(null)
+}
+
+fn portVariable(&ops:[Op],i:int,&name:str):null! {
+    portCheck(ops,i,"Variable",0)?
+    if (ops[i].text!=name) fail "http port unexpected variable"
+    return ok(null)
+}
+
+fn portMethod(&ops:[Op],i:int,&name:str,n:int):int! {
+    portCheck(ops,i,"Call",n+1)?
+    field=ops[i].args[0]
+    portCheck(ops,field,"Field",1)?
+    if (ops[field].text!=name) fail "http port expected method "+name.clone()
+    return ok(ops[field].args[0])
+}
+
+fn portText(&ops:[Op],i:int):str! {
+    portCheck(ops,i,"String",0)?
+    if (ops[i].text.byte_len()>8192) fail "http port literal limit"
+    return ok(ops[i].text.clone())
+}
+
+fn portIndex(&ops:[Op],i:int,&name:str,index:int):null! {
+    portCheck(ops,i,"Index",2)?
+    portVariable(ops,ops[i].args[0],name)?
+    value=ops[i].args[1]
+    portCheck(ops,value,"Int",0)?
+    if (ops[value].value!=index) fail "http port unexpected argument index"
+    return ok(null)
+}
+
+fn portTest(&ops:[Op],i:int,&name:str,&op:str):int! {
+    portCheck(ops,i,"Binary",2)?
+    if (ops[i].text!=op) fail "http port unexpected comparison"
+    target=ops[i].args[0]
+    if (op=="==" || op=="!=") target=portMethod(ops,target,"len",0)?
+    portVariable(ops,target,name)?
+    value=ops[i].args[1]
+    portCheck(ops,value,"Int",0)?
+    return ok(ops[value].value)
+}
+
+// The right operand is a region. Never hoist an indexed string read
+// above the length test, including on the empty argument path.
+fn portGuard(&ops:[Op],branch:int,&predicate:str,alternate:int):int! {
+    if (ops[branch].kind!="If" || ops[branch].args.len()!=1 || ops[branch].body.len()!=1 ||
+        ops[branch].other.len()!=alternate) fail "http port invalid branch"
+    test=ops[branch].args[0]
+    if (ops[test].kind!="Binary" || ops[test].text!=predicate || ops[test].args.len()!=1 ||
+        ops[test].body.len()!=1 || ops[test].other.len()!=0) fail "http port expected lazy guard"
+    return ok(test)
+}
+
+fn portParser(&ops:[Op],branch:int,&args:str,&name:str):str! {
+    store=ops[branch].body[0]
+    portCheck(ops,store,"Assign",1)?
+    if (ops[store].text!=name) fail "http port unexpected destination"
+    attempt=ops[store].args[0]
+    portCheck(ops,attempt,"TryUnwrap",1)?
+    invoke=ops[attempt].args[0]
+    portCheck(ops,invoke,"Call",2)?
+    symbol=ops[invoke].args[0]
+    portCheck(ops,symbol,"Variable",0)?
+    item=portMethod(ops,ops[invoke].args[1],"clone",0)?
+    portIndex(ops,item,args,1)?
+    return ok(ops[symbol].text.clone())
+}
+
+fn portFailure(&ops:[Op],branch:int):str! {
+    statement=ops[branch].body[0]
+    portCheck(ops,statement,"Fail",1)?
+    return portText(ops,ops[statement].args[0])
+}
+
+fn portImports(&ops:[Op],&parser:str,&args:str,&port:str,&app:str):null! {
+    for name in ["cli","http","str","ok","main",""] {
+        if (name==args || name==port || name==parser || name==app) fail "http port reserved binding"
+    }
+    if (args==port || args==parser || parser==port || app==args || app==port || app==parser)
+        fail "http port shadowed binding"
+    cliFound=false
+    external=false
+    for top in ops[ops.len()-1].args.clone() {
+        if (ops[top].kind!="Import") {
+            if (ops[top].text==parser || ops[top].text=="cli" || ops[top].text=="str")
+                fail "http port ambiguous symbol"
+            continue
+        }
+        if (ops[top].args.len()==0 && ops[top].text=="std.cli") {
+            if (cliFound) fail "http port ambiguous cli"
+            cliFound=true
+        }
+        for k in ops[top].args.clone() {
+            if (ops[k].args.len()!=0) fail "http port unsupported alias"
+            if (ops[k].text=="cli") {
+                if (cliFound || !((ops[k].kind=="ImportName" && ops[top].text=="std") ||
+                    (ops[k].kind=="ImportNamespace" && ops[top].text=="std.cli")))
+                    fail "http port ambiguous cli"
+                cliFound=true
+            } else if (ops[k].text==parser) {
+                if (external || ops[k].kind!="ImportName" || ops[top].text=="std" ||
+                    ops[top].text.starts_with("std.")) fail "http port ambiguous converter"
+                external=true
+            } else if (ops[k].text=="str" || ops[k].text==args || ops[k].text==port || ops[k].text==app)
+                fail "http port ambiguous import"
+        }
+    }
+    if (!cliFound || !external) fail "http port missing import"
+    return ok(null)
+}
+
+fn portPlan(&ops:[Op],root:int,appAt:int):PortPlan! {
+    if (ops.len()==0 || ops.len()>2048 || ops[ops.len()-1].kind!="Program" ||
+        root<0 || root>=ops.len()-1 || ops[root].kind!="Function" || ops[root].text!="main" ||
+        ops[root].args.len()!=1 || appAt!=4 || ops[root].body.len()<=appAt) fail "http port invalid prefix"
+    ty=ops[root].args[0]
+    portCheck(ops,ty,"TypeResult",1)?
+    base=ops[ty].args[0]
+    portCheck(ops,base,"TypeName",0)?
+    if (ops[base].text!="null") fail "http port expected null!"
+    app=ops[root].body[appAt]
+    portCheck(ops,app,"Assign",1)?
+    read=ops[root].body[0]
+    portCheck(ops,read,"Assign",1)?
+    attempt=ops[read].args[0]
+    portCheck(ops,attempt,"TryUnwrap",1)?
+    owner=portMethod(ops,ops[attempt].args[0],"args",0)?
+    portVariable(ops,owner,"cli")?
+    argv=ops[read].text.clone()
+    init=ops[root].body[1]
+    portCheck(ops,init,"Assign",1)?
+    if (Immutable(ops[init])) fail "http port expected mutable port"
+    name=ops[init].text.clone()
+    first=ops[init].args[0]
+    portCheck(ops,first,"Int",0)?
+    branch=ops[root].body[2]
+    gate=portGuard(ops,branch,"&&",1)?
+    count=portTest(ops,ops[gate].args[0],argv,"==")?
+    if (count!=2) fail "http port expected two arguments"
+    rhs=ops[gate].body[0]
+    portCheck(ops,rhs,"Binary",2)?
+    if (ops[rhs].text!="==") fail "http port expected flag equality"
+    portIndex(ops,ops[rhs].args[0],argv,0)?
+    flag=portText(ops,ops[rhs].args[1])?
+    parser=portParser(ops,branch,argv,name)?
+    portImports(ops,parser,argv,name,ops[app].text)?
+    fallback=ops[branch].other[0]
+    if (ops[fallback].kind!="If" || ops[fallback].args.len()!=1 ||
+        ops[fallback].body.len()!=1 || ops[fallback].other.len()!=0) fail "http port expected usage guard"
+    threshold=portTest(ops,ops[fallback].args[0],argv,"!=")?
+    if (threshold!=0) fail "http port expected empty argument fallback"
+    usage=portFailure(ops,fallback)?
+    guard=ops[root].body[3]
+    bounds=portGuard(ops,guard,"||",0)?
+    lo=portTest(ops,ops[bounds].args[0],name,"<")?
+    hi=portTest(ops,ops[bounds].body[0],name,">")?
+    message=portFailure(ops,guard)?
+    return ok(PortPlan{source:parser,variable:name,first:ops[first].value,low:lo,high:hi,
+        option:flag,usage:usage,rangeMessage:message})
+}
+
+fn HttpPortSymbol(&ops:[Op],root:int,appAt:int):str! {
+    plan=portPlan(ops,root,appAt)?
+    return ok(plan.source)
+}
+
+// Include only when the checked cli prefix was requested. Reuse the native
+// UTF-8 and Windows wide argument paths, including their cleanup on errors.
+fn HttpPortRuntime():str {
+    return "typedef struct { size_t len; KuString* data; size_t capacity; } KuPortArgs;\n"
+        + "typedef struct { bool ok; KuPortArgs value; KuError error; } KuPortResult;\n"
+        + "static void ku_http_port_drop(KuPortArgs* v) {\n"
+        + "    for (size_t i=0;i<v->len;++i) ku_string_drop(&v->data[i]);\n"
+        + "    free(v->data); *v=(KuPortArgs){0};\n}\n"
+        + "#define KuArray_str KuPortArgs\n#define KuResult_array_str KuPortResult\n"
+        + "#define ku_array_drop_str ku_http_port_drop\n"
+        + "#ifndef _WIN32\n#define ku_fs_utf8_valid ku_http_port_utf8\n#include \"cli_utf8.h\"\n"
+        + "#endif\n#include \"c_cli_args.c\"\n"
+        + "#undef ku_fs_utf8_valid\n#undef ku_array_drop_str\n#undef KuResult_array_str\n#undef KuArray_str\n"
+        + "static void ku_http_port_start(int argc,char** argv) {\n"
+        + "#ifndef _WIN32\n    __ku_cli_argc=argc; __ku_cli_argv=argv;\n"
+        + "#else\n    (void)argc; (void)argv;\n#endif\n}\n"
+}
+
+fn portFailCode(id:int):str {
+    name="ku_const_"+str(id)
+    return "        --__ku_call_depth;\n"
+        + "        return (KuResult_null){false,0,ku_error_make(ku_string_static((const uint8_t*)\"ku\",2),"
+        + "ku_string_static((const uint8_t*)\"fail\",4),ku_string_static("
+        + name.clone()+",sizeof("+name+")-1))};\n"
+}
+
+// Insert inside ku_main, after its depth guard and before server creation.
+fn HttpPortMain(&ops:[Op],root:int,appAt:int,&symbol:str):str! {
+    Identifier(symbol)?
+    plan=portPlan(ops,root,appAt)?
+    code="    int64_t ku_port=INT64_C("+str(plan.first)+");\n    {\n"
+    code+=TextLiteral(0,plan.option)?
+    code+=TextLiteral(1,plan.usage)?
+    code+=TextLiteral(2,plan.rangeMessage)?
+    code+="    KuPortResult input=__ku_cli_args();\n"
+    code+="    if (!input.ok) { --__ku_call_depth; return (KuResult_null){false,0,ku_error_move(&input.error)}; }\n"
+    code+="    if (input.value.len==2 && ku_string_equal(input.value.data[0],ku_string_static(ku_const_0,sizeof(ku_const_0)-1))) {\n"
+    code+="        KuResult_int parsed="+symbol.clone()+"(ku_string_clone(input.value.data[1]));\n"
+    code+="        ku_http_port_drop(&input.value);\n"
+    code+="        if (__ku_sync_return_signal.kind!=KU_SYNC_EXIT_NONE) {\n"
+    code+="            ku_result_drop_int(&parsed); --__ku_call_depth; return (KuResult_null){0};\n        }\n"
+    code+="        if (!parsed.ok) { --__ku_call_depth; return (KuResult_null){false,0,ku_error_move(&parsed.error)}; }\n"
+    code+="        ku_port=ku_result_take_int(&parsed);\n"
+    code+="    } else {\n        int invalid=input.value.len!=0;\n        ku_http_port_drop(&input.value);\n"
+    code+="        if (invalid) {\n"+portFailCode(1)+"        }\n    }\n"
+    code+="    if (ku_port<INT64_C("+str(plan.low)+") || ku_port>INT64_C("+str(plan.high)+")) {\n"
+    return ok(code+portFailCode(2)+"    }\n    }\n")
+}
+
+// Only the final checked listen call and ok(null) are consumed. The caller
+// checks all intervening routes, the server initializer and module coverage.
+fn HttpPortListen(&ops:[Op],root:int,appAt:int):str! {
+    plan=portPlan(ops,root,appAt)?
+    count=ops[root].body.len()
+    if (count<appAt+4) fail "http port expected routes and checked listener"
+    ret=ops[root].body[count-1]
+    portCheck(ops,ret,"Return",1)?
+    success=ops[ret].args[0]
+    portCheck(ops,success,"Call",2)?
+    portVariable(ops,ops[success].args[0],"ok")?
+    portCheck(ops,ops[success].args[1],"Null",0)?
+    statement=ops[root].body[count-2]
+    portCheck(ops,statement,"ExprStmt",1)?
+    attempt=ops[statement].args[0]
+    portCheck(ops,attempt,"TryUnwrap",1)?
+    call=ops[attempt].args[0]
+    owner=portMethod(ops,call,"listen",1)?
+    portVariable(ops,owner,ops[ops[root].body[appAt]].text)?
+    address=ops[call].args[1]
+    portCheck(ops,address,"Binary",2)?
+    if (ops[address].text!="+") fail "http port expected concatenation"
+    prefix=portText(ops,ops[address].args[0])?
+    cast=ops[address].args[1]
+    portCheck(ops,cast,"Call",2)?
+    portVariable(ops,ops[cast].args[0],"str")?
+    portVariable(ops,ops[cast].args[1],plan.variable)?
+    return ok(TextLiteral(0,prefix)?
+        + "    KuString suffix=ku_string_from_int(ku_port);\n"
+        + "    KuString address=ku_string_concat(ku_string_static(ku_const_0,sizeof(ku_const_0)-1),suffix);\n"
+        + "    ku_string_drop(&suffix);\n"
+        + "    KuResult_null result=ku_http_listen(app,address);\n")
+}

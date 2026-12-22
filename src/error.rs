@@ -77,6 +77,7 @@ diagnostic_registry! {
     NonBooleanCondition => ("E0302", "Condition must be bool",
         &["Ku does not use truthy/falsy conditions"],
         &["compare explicitly, for example `value != 0` or `text != \"\"`"]),
+    UnknownStructField => ("E0303", "Unknown struct field", &[], &[]),
     InvalidResultPropagation => ("E0401", "Invalid Result propagation",
         &["`?` can only unwrap recoverable Result values"],
         &["change the enclosing function to return `T!`, or handle the error with `try/catch`"]),
@@ -586,6 +587,22 @@ impl KuError {
     pub fn diagnostic_id(&self) -> DiagnosticId {
         self.diagnostic_id
             .unwrap_or_else(|| self.legacy_diagnostic_id())
+    }
+
+    /// Render an imported module against its own source. Leave errors with
+    /// no file context alone (e.g. linker output and cleanup failures).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn render_import_diagnostic(self) -> Self {
+        if self
+            .context
+            .as_ref()
+            .and_then(|c| c.diagnostic.as_ref())
+            .is_some()
+        {
+            Self::message(self.diagnostic("", "")).with_diagnostic_id(self.diagnostic_id())
+        } else {
+            self
+        }
     }
 
     pub fn with_diagnostic_context(

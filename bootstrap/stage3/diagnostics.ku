@@ -1,0 +1,16 @@
+import { Token } from "../stage1/token.ku"
+import { SpanFromToken } from "../stage2/span.ku"
+import { MakeDiagnostic, DiagnosticCanonical } from "../stage2/diagnostic.ku"
+
+// Import scanning needs parser diagnostics without loading the expression parser.
+fn RejectAt(token: Token, code: str, message: str): null! {
+    diagnostic = MakeDiagnostic("error", "bootstrap.parser.stage3", code.clone(), message, "<source>", SpanFromToken(token))
+    canonical = DiagnosticCanonical(diagnostic)
+    fail { domain: "bootstrap.parser.stage3", code: code, message: canonical }
+}
+
+fn RejectAtPoint(code: str, message: str): null! {
+    point = Token { kind: "Eof", lexeme: "", int_value: 0, line: 1, column: 1, offset: 0, end_line: 1, end_column: 1, end_offset: 0 }
+    RejectAt(point, code, message)?
+    return ok(null)
+}

@@ -1,0 +1,120 @@
+import { Op } from "./numeric.ku"
+import { Unit } from "./plan.ku"
+import { HttpHandlerPlan, HttpHandlerProvider } from "./http_handler.ku"
+import { HttpRouteLeaf, HttpRouteOwner } from "./http_service.ku"
+import { HttpTransfers, HttpCheckedTarget } from "./http_checked.ku"
+import { HttpServerInit } from "./http_config.ku"
+import { HttpPortMain, HttpPortRuntime, HttpPortSymbol, HttpPortListen } from "./cli_port.ku"
+import { HttpServiceEntry } from "./http_main.ku"
+
+fn reserved(&s:str):bool {
+    return s=="cli" || s=="http" || s=="str" || s=="ok" || s=="HttpRequest" ||
+        s=="HttpResponse" || s.starts_with("__ku_")
+}
+
+fn HttpBoundary(&ops:[Op]):int! {
+    if (ops.len()==0 || ops[ops.len()-1].kind!="Program") return ok(-1)
+    root=-1
+    found=false
+    names={}
+    for item in ops[ops.len()-1].args.clone() {
+        if (ops[item].kind=="Import") {
+            for arg in ops[item].args.clone() {
+                key=ops[arg].text.clone()
+                if (ops[arg].kind!="ImportName" || ops[arg].args.len()!=0 ||
+                    names.get_or(key,0)!=0) return ok(-1)
+                if (ops[item].text=="std") {
+                    if (key=="http") found=true
+                    else if (key!="cli") return ok(-1)
+                } else if (reserved(key)) return ok(-1)
+                names[key]=1
+            }
+            if (ops[item].args.len()==0) return ok(-1)
+        } else {
+            key=ops[item].text.clone()
+            if (ops[item].kind!="Function" || reserved(key) || names.get_or(key,0)!=0) return ok(-1)
+            if (key=="main") root=item
+            names[key]=1
+        }
+    }
+    if (!found || root<0 || ops[root].body.len()<8) return ok(-1)
+    app=ops[ops[root].body[4]].text.clone()
+    if (reserved(app) || names.get_or(app,0)!=0) fail "http project app shadowed"
+    for i in ops.len() {
+        if (ops[i].kind=="Parameter" || ops[i].kind=="Assign") {
+            name=ops[i].text.clone()
+            if (reserved(name) || names.get_or(name,0)!=0) fail "http project shadowed binding"
+        }
+    }
+    return ok(root)
+}
+
+fn external(&units:[Unit],&name:str):int! {
+    for i in units.len() {
+        if (units[i].decl.name==name) return ok(i)
+    }
+    fail "http project missing imported function"
+}
+
+fn forwarding(&ops:[Op],node:int):bool {
+    if (ops[node].body.len()!=1) return false
+    ret=ops[node].body[0]
+    if (ops[ret].kind!="Return" || ops[ret].args.len()!=1) return false
+    call=ops[ret].args[0]
+    return ops[call].kind=="Call" && ops[call].args.len()>0 && ops[ops[call].args[0]].kind=="Variable"
+}
+
+fn HttpBoundCode(&ops:[Op],root:int,&units:[Unit]):str! {
+    symbol=HttpPortSymbol(ops,root,4)?
+    parser=external(units,symbol)?
+    helpers=HttpTransfers()+HttpCheckedTarget(units[parser],1,true)?
+    prefix=HttpPortMain(ops,root,4,"ku_http_invoke_"+units[parser].decl.symbol.clone())?
+    init=ops[root].body[4]
+    app=ops[init].text.clone()
+    body=HttpServerInit(ops,ops[init].args[0])?
+    providers=""
+    checked={}
+    used={}
+    used[symbol]=1
+    for i in ops[root].body.len()-7 {
+        site=ops[root].body[i+5]
+        handler=HttpRouteOwner(ops,site)?
+        registration=ops[site].args[0]
+        field=ops[registration].args[0]
+        if (ops[ops[field].args[0]].text!=app) fail "http project incorrect server receiver"
+        verb="GET"
+        if (ops[field].text=="post") verb="POST"
+        handlerKey=str(handler)
+        checked[handlerKey]=1
+        if (forwarding(ops,handler)) {
+            facts=HttpHandlerPlan(ops,site)?
+            targetKey=str(facts.target)
+            checked[targetKey]=1
+            provider=external(units,facts.name)?
+            bridge=HttpCheckedTarget(units[provider],facts.argc,false)?
+            binding=facts.name.clone()
+            if (used.get_or(binding.clone(),0)==0) helpers+=bridge
+            used[binding]=1
+            providers+=HttpHandlerProvider(ops,site,verb,"ku_http_invoke_"+units[provider].decl.symbol.clone())?
+        } else {
+            providers+=HttpRouteLeaf(ops,site,verb)?
+        }
+        body+="    ku_register_leaf_"+str(site)+"(app);\n"
+        if (providers.byte_len()+helpers.byte_len()+body.byte_len()>2097152) fail "http project code limit"
+    }
+    for node in ops[ops.len()-1].args.clone() {
+        if (node!=root && ops[node].kind!="Import") {
+            nodeKey=str(node)
+            if (checked.get_or(nodeKey,0)==0) fail "http project unchecked declaration"
+        }
+    }
+    for k in units.len() {
+        importName=units[k].decl.name.clone()
+        if (used.get_or(importName,0)==0) fail "http project unused import"
+    }
+    listen=HttpPortListen(ops,root,4)?
+    return ok("#include \"ku_stage_http.h\"\n"+HttpPortRuntime()+helpers+providers
+        +"static KuResult_null ku_main(void) {\n"
+        +"    if (++__ku_call_depth > KU_MAX_CALL_DEPTH) { fprintf(stderr,\"maximum call depth exceeded: %d\\n\",KU_MAX_CALL_DEPTH); exit(1); }\n"
+        +prefix+body+listen+"    --__ku_call_depth; return result;\n}\n"+HttpServiceEntry())
+}

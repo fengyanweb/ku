@@ -1,0 +1,18 @@
+--- a/bootstrap/semantics/scalar_string_replace.ku
++++ b/bootstrap/semantics/scalar_string_replace.ku
+@@ -354,6 +354,14 @@
+     for level in 32 {
+         input = LinkedNullNode(project, 1, LinkedNullChild(project, 1, access, 1))
++        owner = jsonOwner(project, access)
++        // Only a direct lookup can evaluate the key before visiting its
++        // receiver without moving allocation ahead of a fallible lookup.
++        // Inspect the leaf here, but lower the original clone as an owner.
++        if (level == 0 && owner.kind == "Variable" && input.kind == "Call" && input.edge_count == 1) {
++            method = jsonOwner(project, input)
++            if (method.kind != "Field" || method.edge_count != 1 || method.text != "clone") { return 0 }
++            input = jsonOwner(project, method)
++        }
+         if (input.edge_count != 0 || (input.kind != "String" && input.kind != "Variable")) { return 0 }
+-        owner = jsonOwner(project, access)
+         if (owner.kind == "Variable" && owner.edge_count == 0) {
+             slot = LinkedNullBinding(state.slots, owner.text)

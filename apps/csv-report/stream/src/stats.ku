@@ -1,0 +1,134 @@
+import { math } from "std"
+import { Replay, Next } from "@tape/sort"
+
+// The same Neumaier correction, scaled second moment, and type-7 ranks
+// as @stats/stats. Keep a constant number of scalars per group and replay
+// only projected numeric observations, never the source file.
+struct Pair {
+    value: float
+    residual: float
+}
+
+fn zero(): Pair {
+    return Pair { value: 0.0, residual: 0.0 }
+}
+
+fn add(&p: Pair, x: float): Pair {
+    total = p.value + x
+    lost = 0.0
+    if (math.abs(p.value) >= math.abs(x)) {
+        lost = (p.value - total) + x
+    } else {
+        lost = (x - total) + p.value
+    }
+    return Pair { value: total, residual: p.residual + lost }
+}
+
+fn finite(x: float): float! {
+    if (!math.is_finite(x)) fail "expected a finite number"
+    return ok(x)
+}
+
+struct Bucket {
+    count: int
+    missing: int
+    sum: Pair
+    mean: float
+    low: float
+    high: float
+    partial: Pair
+    correction: float
+    scale: float
+    median: float
+    p95: float
+    cursor: int
+}
+
+fn Initial(): Bucket {
+    return Bucket {
+        count: 0, missing: 0, sum: zero(), mean: 0.0,
+        low: 0.0, high: 0.0, partial: zero(), correction: 0.0,
+        scale: 0.0, median: 0.0, p95: 0.0, cursor: 0
+    }
+}
+
+fn Observe(bucket: Bucket, x: float): Bucket {
+    b = bucket
+    if (b.count == 0 || x < b.low) b.low = x
+    if (b.count == 0 || x > b.high) b.high = x
+    b.count += 1
+    b.sum = add(b.sum, x)
+    return b
+}
+
+fn rank(previous: float, cursor: int, count: int, pct: int, x: float): float {
+    lo = ((count - 1) * pct) / 100
+    if (cursor == lo) return x
+    if (cursor != lo + 1) return previous
+    weight = (pct * 1.0 * (count - 1)) / 100.0 - lo
+    if (previous < 0.0 && x > 0.0) return previous * (1.0 - weight) + x * weight
+    return previous + (x - previous) * weight
+}
+
+fn ReplayMetrics(input: [Bucket]): [Bucket]! {
+    groups = input
+    for i in groups.len() {
+        if (groups[i].count != 0) {
+            n = groups[i].count
+            total = finite(groups[i].sum.value + groups[i].sum.residual)?
+            groups[i].mean = total / n
+        }
+    }
+    for pass in 3 {
+        Replay(pass == 2, false)?
+        while (true) {
+            block = Next()?
+            if (block == "") break
+            rows = block.lines()
+            for i in rows.len() {
+                parts = rows[i].split(",")
+                if (parts.len() != 2) fail "incomplete spill record"
+                g = parts[0].parse_int()?
+                if (g < 0 || g >= groups.len()) fail "invalid spill group"
+                x = parts[1].parse_float()?
+                cursor = groups[g].cursor
+                n = groups[g].count
+                if (cursor >= n) fail "too many observations on replay"
+                groups[g].cursor += 1
+                if (pass == 2) {
+                    groups[g].median = rank(groups[g].median, cursor, n, 50, x)
+                    groups[g].p95 = rank(groups[g].p95, cursor, n, 95, x)
+                } else if (pass == 0) {
+                    groups[g].partial = add(groups[g].partial, x - groups[g].mean)
+                } else if (groups[g].scale != 0.0) {
+                    z = ((x - groups[g].mean) - groups[g].correction) / groups[g].scale
+                    groups[g].partial = add(groups[g].partial, z * z)
+                }
+            }
+        }
+        for i in groups.len() {
+            n = groups[i].count
+            if (groups[i].cursor != n) fail "incomplete observation replay"
+            groups[i].cursor = 0
+            if (pass == 0 && n > 0) {
+                correction = finite((groups[i].partial.value + groups[i].partial.residual) / n)?
+                groups[i].correction = correction
+                groups[i].partial = zero()
+                // The largest absolute deviation occurs at one of the extrema.
+                low = math.abs((groups[i].low - groups[i].mean) - correction)
+                high = math.abs((groups[i].high - groups[i].mean) - correction)
+                groups[i].scale = finite(math.max(low, high))?
+            }
+        }
+    }
+    return ok(groups)
+}
+
+fn Values(&b: Bucket): [float]! {
+    if (b.count == 0) return ok([0.0, b.missing * 1.0, 0.0])
+    total = b.sum.value + b.sum.residual
+    sd = finite(b.scale * math.sqrt((b.partial.value + b.partial.residual) / b.count))?
+    variance = finite(sd * sd)?
+    return ok([b.count * 1.0, b.missing * 1.0, total, b.mean,
+    b.low, b.high, b.median, b.p95, variance, sd])
+}

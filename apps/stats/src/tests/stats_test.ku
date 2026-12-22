@@ -1,0 +1,66 @@
+import { Sum, Mean, Median, Percentile, Extrema, Order, StdDev, Variance, Describe, Add, Dot, Scale, Norm } from "stats"
+
+fn near(actual: float, expected: float): null! {
+    delta = actual - expected
+    if (!(delta >= -0.000000000001 && delta <= 0.000000000001)) {
+        fail "expected " + str(expected) + ", got " + str(actual)
+    }
+    return ok(null)
+}
+
+fn main(): null! {
+    v = [9.0, 1.0, 2.0, 4.0]
+    summary = Describe(v, false)?
+    if (summary.count != 4 || summary.sum != 16.0 || summary.mean != 4.0) fail "count/sum/mean"
+    if (summary.min != 1.0 || summary.max != 9.0 || summary.median != 3.0) fail "order statistics"
+    near(summary.p95, 8.25)?
+    near(summary.variance, 9.5)?
+    near(summary.stddev, 3.082207001484488)?
+    near(Percentile(v, 0.0)?, 1.0)?
+    near(Percentile(v, 100.0)?, 9.0)?
+    near(Percentile(v, 37.5)?, 2.25)?
+    boundary: [float] = []
+    for _i in 29 boundary = boundary.push(-1000000000000000.0)
+    for _i in 72 boundary = boundary.push(1.0)
+    if (Percentile(boundary, 29.0)? != 1.0) fail "exact integer rank at p29"
+    near(Median([-4.0, -5.0, 7.0])?, -4.0)?
+    near(Variance(v, true)?, 12.666666666666666)?
+    near(StdDev([1.0], false)?, 0.0)?
+    bounds = Extrema([-2.0, 1.0, 0.0])?
+    if (bounds.min != -2.0 || bounds.max != 1.0) fail "extrema"
+    indices = Order([1.0, 3.0, 2.0, 3.0], true)?
+    if (indices[0] != 1 || indices[1] != 3 || indices[2] != 2 || indices[3] != 0) fail "stable order"
+    if (v[0] != 9.0 || v[1] != 1.0) fail "modified input"
+
+    wide = [10000000000000000.0, 1.0, -10000000000000000.0]
+    near(Sum(wide)?, 1.0)?
+    near(Mean(wide)?, 1.0 / 3.0)?
+    near(Variance([10000000000000000.0, 10000000000000002.0], false)?, 1.0)?
+    near(Variance([1000000000001.0, 1000000000002.0, 1000000000003.0], true)?, 1.0)?
+    near(Dot(wide, [1.0, 1.0, 1.0])?, 1.0)?
+    a = [3.0, -4.0]
+    near(Norm(a)?, 5.0)?
+    near(Dot(a, a)?, 25.0)?
+    doubled = Scale(a, 2.0)?
+    added = Add(a, doubled)?
+    if (added[0] != 9.0 || added[1] != -12.0) fail "vector add/scale"
+
+    empty: [float] = []
+    near(Sum(empty)?, 0.0)?
+    near(Dot(empty, empty)?, 0.0)?
+    near(Norm(empty)?, 0.0)?
+    caught = 0
+    try { _x = Mean(empty)? } catch (_e) { caught += 1 }
+    try { _x = Median(empty)? } catch (_e) { caught += 1 }
+    try { _x = Extrema(empty)? } catch (_e) { caught += 1 }
+    try { _x = Describe(empty, false)? } catch (_e) { caught += 1 }
+    try { _x = Variance(empty, false)? } catch (_e) { caught += 1 }
+    try { _x = StdDev([1.0], true)? } catch (_e) { caught += 1 }
+    try { _x = Percentile(v, -0.1)? } catch (_e) { caught += 1 }
+    try { _x = Percentile(v, 100.1)? } catch (_e) { caught += 1 }
+    try { _x = Dot(v, a)? } catch (_e) { caught += 1 }
+    try { _x = Add(v, a)? } catch (_e) { caught += 1 }
+    if (caught != 10) fail "error checks"
+    println("stats ok")
+    return ok(null)
+}

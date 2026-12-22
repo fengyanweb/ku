@@ -1,0 +1,102 @@
+/* No scheduler stubs. Drive one public quantum at a time. The parent value
+ * holds the generated instance live while the test inspects the adapter.
+ * The child always comes from the actual hosted call in the POST handler. */
+enum TimeoutCase { EXPIRED_AT_ARM, TIGHTEN_ARMED, ACK_BEFORE_TIGHTEN, CHILD_DEADLINE };
+
+static void ask(KuTaskValueV1 *v,uint32_t reason,uint64_t until) {
+    uint32_t rc=ku_task_driver_request_cancel(&v->ticket,&v->owner.lease,reason,until);
+    assert(rc==KU_TASK_CONTROL_OK || rc==KU_TASK_CONTROL_PENDING);
+}
+static void tick(KuTaskDriverV1 *d,KuTaskInstance_@INDEX@ *p,enum TimeoutCase mode) {
+    uint64_t next=0;
+    uint32_t rc=ku_task_driver_pump(d,0,1,&next);
+    if (rc!=KU_TASK_DRIVER_OK && rc!=KU_TASK_DRIVER_PENDING) {
+        fprintf(stderr,"case %d, pump %u, fault %u, values_cleaned %u, frame_initialized %d, drain_failure %u, scope failure %u\n",
+            (int)mode,(unsigned)rc,(unsigned)d->fault,(unsigned)p->values_cleaned,(int)p->frame_initialized,
+            (unsigned)p->drain_failure,(unsigned)d->slots[p->ticket.slot].scope_wait_failure);
+    }
+    assert(rc==KU_TASK_DRIVER_OK || rc==KU_TASK_DRIVER_PENDING);
+}
+static void timeout_case(enum TimeoutCase mode) {
+    KuTaskDriverV1 d={0};
+    KuTaskDriverSlotV1 slots[2]={{0}};
+    size_t ring[2]={0};
+    KuPgClient client={0};
+    Lifetime env={0};
+    ku_atomic_refcount_init(&env.header.rc);
+    env.header.retain=retain_capture;
+    env.header.release=release_capture;
+    assert(!ku_pg_sync_init(&client.lock,&client.cv));
+    uint64_t until=ku_task_driver_now_ms()+5000u;
+    assert(!ku_task_driver_init_external(&d,sizeof(d),KU_TASK_DRIVER_ABI_VERSION,slots,2,ring,2,
+        ku_task_driver_fixed_storage_bytes(2)+1048576u,1,until,&env,wake));
+    KuTaskPgCapture capture={0};
+    assert(ku_task_pg_capture_acquire(&client,&env,until,&capture));
+    KuStruct___ku_http_request req={0};
+    req.body=owned("{\"title\":\"queued\"}");
+    KuTaskValueV1 v={0};
+    assert(!ku_stage_pg_start_@POST@(&d,&req,&capture,&v));
+    assert(v.tag==KU_TASK_VALUE_LIVE && !ku_task_value_check(&v) && !req.body.ptr && !capture.client);
+    assert(v.function_id==@INDEX@u);
+    KuTaskInstance_@INDEX@ *p=(KuTaskInstance_@INDEX@ *)v.owner.lease.control;
+    assert(p->control.operations.resume==ku_task_@INDEX@_resume);
+    tick(&d,p,mode);
+    KuTaskValueV1 *child=&p->frame.outer.w.child;
+    assert(d.resident==2 && child->tag==KU_TASK_VALUE_LIVE && !ku_task_value_check(child));
+    KuTaskDriverTicketV1 original=child->ticket;
+    KuTaskDriverWaitSnapshotV1 snap={0};
+    assert(!ku_task_driver_wait_read(&p->wait,&snap));
+    assert(snap.kind==KU_TASK_DRIVER_WAIT_KIND_RESULT && snap.child_slot==original.slot &&
+           snap.child_generation==original.generation && snap.state==KU_TASK_DRIVER_WAIT_ARMED);
+    assert(env.pins==1 && client.capture_pins==1 && !p->values_cleaned);
+    /* A real deadline of zero is already expired, with no wall-clock sleep.
+     * In the final case cancellation starts in the child, not in its parent. */
+    if (mode==CHILD_DEADLINE) ask(child,KU_TASK_CONTROL_TIMED_OUT,0);
+    else ask(&v,KU_TASK_CONTROL_TIMED_OUT,mode==EXPIRED_AT_ARM?0:until);
+    for (unsigned i=0;i<16u && !p->drain_started;i++) tick(&d,p,mode);
+    assert(p->drain_started);
+    KuTaskDriverCleanupReceiptV1 receipt=@RECEIPT@;
+    assert(receipt.driver==&d && receipt.slot==original.slot && receipt.generation==original.generation);
+    assert(ku_task_driver_cleanup_receipt_read(&receipt)==KU_TASK_DRIVER_PENDING);
+    assert(!child->tag && !p->frame.issued.tag && p->values_cleaned);
+    assert(!client.capture_pins && !env.pins);
+    if (mode==TIGHTEN_ARMED || mode==ACK_BEFORE_TIGHTEN) {
+        assert(ku_task_control_status(&v.owner.lease)==KU_TASK_CONTROL_PENDING);
+        assert(!ku_task_driver_wait_read(&p->wait,&snap));
+        assert(snap.kind==KU_TASK_DRIVER_WAIT_KIND_CLEANUP_ACK && snap.state==KU_TASK_DRIVER_WAIT_ARMED);
+        if (mode==ACK_BEFORE_TIGHTEN) {
+            for (unsigned i=0;i<16u && ku_task_driver_cleanup_receipt_read(&receipt)==KU_TASK_DRIVER_PENDING;i++)
+                tick(&d,p,mode);
+            assert(ku_task_driver_cleanup_receipt_read(&receipt)==KU_TASK_DRIVER_CLEANUP_ACK);
+        }
+        /* The second request tightens D but cannot change the first reason.
+         * An ACK already published must win even when the parent resumes late. */
+        ask(&v,KU_TASK_CONTROL_CANCELLED,0);
+        assert(!ku_task_driver_wait_read(&p->wait,&snap));
+        assert(snap.state==KU_TASK_DRIVER_WAIT_NOTIFIED);
+        assert(snap.outcome==(mode==ACK_BEFORE_TIGHTEN?KU_TASK_DRIVER_CLEANUP_ACK:KU_TASK_DRIVER_CLEANUP_TIMEOUT));
+    }
+    for (unsigned i=0;i<32u && ku_task_control_status(&v.owner.lease)==KU_TASK_CONTROL_PENDING;i++) tick(&d,p,mode);
+    assert(ku_task_control_status(&v.owner.lease)==KU_TASK_CONTROL_TIMED_OUT);
+    assert(p->drain_deadline==0 && p->drain_failure==(mode==ACK_BEFORE_TIGHTEN?0u:KU_TASK_DRIVER_CLEANUP_TIMEOUT));
+    assert(!p->wait.driver && !p->frame_initialized && !p->payload_initialized && !d.fault);
+    KuTaskAdapterOutcomeV1 outcome={0};
+    assert(ku_task_value_take(&v,NULL,&outcome)==KU_TASK_CONTROL_TIMED_OUT && !outcome.result_kind);
+    assert(!ku_task_value_drop(&v,until));
+    for (unsigned i=0;i<64u && d.resident;i++) once(&d);
+    assert(!d.resident && !d.reserved_bytes && !d.binding_count && !d.fault);
+    assert(ku_task_driver_cleanup_receipt_read(&receipt)==KU_TASK_DRIVER_CLEANUP_ACK);
+    assert(ku_task_driver_cancel_receipt(&receipt,0)==KU_TASK_DRIVER_CLEANUP_ACK);
+    assert(!ku_task_driver_request_close(&d,until));
+    once(&d);
+    assert(!ku_task_driver_join(&d,until) && !ku_task_driver_destroy(&d));
+    ku_pg_sync_destroy(&client.lock,&client.cv);
+}
+int main(void) {
+    assert(!pg_ordinary_tests());
+    timeout_case(EXPIRED_AT_ARM);
+    timeout_case(TIGHTEN_ARMED);
+    timeout_case(ACK_BEFORE_TIGHTEN);
+    timeout_case(CHILD_DEADLINE);
+    return 0;
+}

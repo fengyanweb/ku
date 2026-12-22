@@ -1,0 +1,200 @@
+// Per-function metadata. Sites use zero-based local offsets while edges,
+// shadowed names and reported positions keep their original absolute IDs.
+// A zero column means absent. Facts[0] is the neutral refinement.
+import { Op, BranchFacts, NumericSlot as slot, NumericConditioned as conditioned } from "./numeric.ku"
+
+struct NumericSite {
+    statement:bool
+    returned:bool
+    alreadyReturned:bool
+    lazy:int
+    enter:int
+    alternate:int
+    enclosing:int
+    branch:int
+    track:int
+    moved:int
+    borrowedIn:int
+}
+
+struct NumericState {
+    sites:[NumericSite]
+    done:bool
+    scope:int
+    types:[str]
+    refs:[int]
+    facts:[int]
+    branches:[BranchFacts]
+    columns:[int]
+    code:str
+    called:[int]
+    emittedText:int
+    ty:str
+    output:str
+    tested:int
+    ref:int
+}
+
+// Only keys in [start,end) are ever read in the scan. Keep the old
+// last-write-wins order, including empty arms and coincident boundaries.
+fn NumericStart(&ops:[Op],start:int,end:int,code:str):NumericState! {
+    if (start<0 || start>end || end>=ops.len() || ops.len()>4096) fail "invalid numeric region boundary"
+    sites:[NumericSite]=[]
+    for i in end-start {
+        sites=sites.push(NumericSite{statement:false, returned:false, alreadyReturned:false,
+            lazy:0, enter:0, alternate:0, enclosing:-1, branch:0, track:0, moved:0, borrowedIn:0})
+    }
+    for key in ops[end].body.clone() {
+        if (key>=start && key<end) sites[key-start].statement=true
+    }
+    for k in end-start {
+        where=start+k
+        if (ops[where].kind=="Binary" && ops[where].body.len()==1) {
+            at=ops[where].args[0]+1
+            if (at>=start && at<end) sites[at-start].lazy=where+1
+        }
+        if (ops[where].kind=="If") {
+            first=ops[where].args[0]+1
+            if (first>=start && first<end) sites[first-start].enter=where+1
+            for key in ops[where].body.clone() {
+                if (key>=start && key<end) sites[key-start].statement=true
+            }
+            if (ops[where].other.len()>0) {
+                last=ops[where].args[0]
+                if (ops[where].body.len()>0) last=ops[where].body[ops[where].body.len()-1]
+                second=last+1
+                if (second>=start && second<end) sites[second-start].alternate=where+1
+                for key in ops[where].other.clone() {
+                    if (key>=start && key<end) sites[key-start].statement=true
+                }
+            }
+        }
+    }
+    return ok(NumericState{sites:sites,done:false,scope:start,types:[],refs:[],facts:[0],
+        branches:[],columns:[],code:code,called:[],emittedText:0,ty:"",output:"",tested:0,ref:0})
+}
+
+// A direct indexed lookup requires a present entry. Only optional lookup
+// sites are allowed to consume the zero sentinel.
+fn RequiredColumn(column:int,key:int):int! {
+    if (column==0) fail "missing object key: "+str(key)
+    return ok(column)
+}
+
+fn NumericOpen(initial:NumericState,&ops:[Op],start:int,i:int):NumericState! {
+    s=initial
+    j=start+i
+    guarded = s.sites[i].lazy
+    if (guarded > 0) {
+        if (j <= start || s.types[i-1] != "bool") fail "logical left operand must be bool"
+        andOp = ops[guarded-1].text == "&&"
+        if (s.facts.len() > 1) {
+            s.sites[guarded-1-start].branch = s.branches.len()+1
+            s.branches = s.branches.push(BranchFacts {before:[], alternate:s.facts.clone(), first:[]})
+            work = s.facts
+            s.facts = conditioned(ops,j-1,andOp,start,s.columns,work)?
+        }
+        invert = ""
+        if (!andOp) invert = "!"
+        s.code += "    KuNum " + slot(guarded-1) + " = " + slot(j-1) + ";\n"
+        s.code += "    if (" + invert + "ku_n_truth(" + slot(j-1) + ")) {\n"
+    }
+    opening = s.sites[i].enter
+    if (opening != 0) {
+        if (j <= start || s.types[i-1] != "bool") fail "expected boolean branch condition"
+        s.sites[opening-1-start].enclosing = s.scope
+        s.sites[opening-1-start].alreadyReturned = s.done
+        if (s.facts.len() > 1) {
+            before = s.facts.clone()
+            alternative = conditioned(ops,j-1,false,start,s.columns,s.facts.clone())?
+            work = s.facts
+            s.facts = conditioned(ops,j-1,true,start,s.columns,work)?
+            s.sites[opening-1-start].branch = s.branches.len()+1
+            s.branches = s.branches.push(BranchFacts {before:before,alternate:alternative,first:[]})
+        }
+        s.scope = j
+        s.done = false
+        s.code += "    if (ku_n_truth(" + slot(j-1) + ")) {\n"
+    }
+    return ok(s)
+}
+
+fn NumericAlternate(initial:NumericState,start:int,second:int):NumericState {
+    s=initial
+    s.sites[second-1-start].returned = s.done
+    position = s.sites[second-1-start].branch
+    if (position > 0) {
+        s.branches[position-1].first = s.facts.clone()
+        s.facts = s.branches[position-1].alternate.clone()
+    } else {
+        s.facts = [0]
+    }
+    s.done = false
+    s.code += "    } else {\n"
+    return s
+}
+
+fn NumericClose(initial:NumericState,start:int,i:int,hasElse:bool):NumericState! {
+    s=initial
+    j=start+i
+    statement=s.sites[i].statement
+    if (s.scope == start || !statement) fail "invalid branch region"
+    if (s.sites[i].enclosing<0) fail "missing object key: "+str(j)
+    s.scope = s.sites[i].enclosing
+    // If one arm returns, only the other arm reaches this point.
+    // An absent else still carries the negated guard.
+    position = s.sites[i].branch
+    if (position > 0) {
+        size = s.branches[position-1].alternate.len()
+        prior = s.branches[position-1].alternate.clone()
+        priorStops = false
+        if (hasElse) {
+            prior = s.branches[position-1].first.clone()
+            priorStops = s.sites[i].returned
+        }
+        merged: [int] = []
+        for k in size {
+            state = s.facts[k]
+            if (s.done && priorStops) state = s.branches[position-1].before[k]
+            else if (!priorStops) {
+                if (s.done) state = prior[k]
+                else if (prior[k] == 3 || state == 3) state = 3
+                else if (state != prior[k]) state = 0
+            }
+            merged = merged.push(state)
+        }
+        s.facts = merged
+    } else {
+        s.facts = [0]
+    }
+    s.code += "    }\n"
+    s.done = s.sites[i].alreadyReturned || (s.done && s.sites[i].returned)
+    return ok(s)
+}
+
+fn NumericFinish(initial:NumericState,&kind:str,start:int,i:int):NumericState {
+    s=initial
+    j=start+i
+    if ((kind == "Parameter" || kind == "VarDecl" || kind == "Assign") && s.ty.ends_with("|null")) {
+        s.sites[i].track = s.facts.len()
+        s.facts = s.facts.push(0)
+    }
+    if ((kind == "Parameter" || kind == "VarDecl" || kind == "Assign") && s.ty.contains("str")) {
+        // Ownership and nullable refinement are independent columns.
+        s.sites[i].moved = s.facts.len()
+        s.facts = s.facts.push(0)
+    }
+    output=s.output
+    s.output=""
+    if (output != "") {
+        s.code += "    KuNum " + slot(j) + " = " + output + ";\n    (void)" + slot(j) + ";\n"
+    }
+    ty=s.ty
+    s.ty=""
+    s.columns=s.columns.push(s.tested)
+    s.types=s.types.push(ty)
+    s.refs=s.refs.push(s.ref)
+    s.tested=0
+    s.ref=0
+    return s
+}

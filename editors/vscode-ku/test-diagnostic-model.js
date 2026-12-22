@@ -4,7 +4,8 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { parseDiagnostics, loadDiagnosticSources } = require("./out/language");
-const { scalarColumnToUtf16, sourceLine, readDiagnosticSource,
+const { localImportTarget, resolveImportUri } = require("./out/imports");
+const { scalarColumnToUtf16, sourceLine, readDiagnosticSource, suggestedFieldReplacement,
   MAX_DIAGNOSTIC_SOURCE_BYTES, MAX_DIAGNOSTIC_SOURCE_FILES } = require("./out/diagnosticModel");
 
 const key = (file) => process.platform === "win32" ? path.resolve(file).toLowerCase() : path.resolve(file);
@@ -15,6 +16,17 @@ const record = (file, line, column, endLine, endColumn) => JSON.stringify({
 });
 
 async function run() {
+  const message = "struct 'Report' has no field 'due_data'\nhelp: did you mean field 'due_date' of struct 'Report'?";
+  const suggestion = { expected: "due_data", replacement: "due_date" };
+  assert.deepStrictEqual(suggestedFieldReplacement("E0303", message, "due_data"), suggestion);
+  assert.deepStrictEqual(suggestedFieldReplacement("E0600", message, "row.due_data"), suggestion);
+  assert.deepStrictEqual(suggestedFieldReplacement("E0001", message, "row?.due_data"), suggestion);
+  assert.strictEqual(suggestedFieldReplacement("E0303", message, "old_due_data"), undefined);
+  assert.strictEqual(suggestedFieldReplacement("E0303", message, "due_date"), undefined);
+  assert.strictEqual(suggestedFieldReplacement("E0303", message + "\nhelp: did you mean something else?", "due_data"), undefined);
+  assert.strictEqual(suggestedFieldReplacement("E0303", message.replace("of struct 'Report'", "of struct 'Other'"), "due_data"), undefined);
+  assert.strictEqual(suggestedFieldReplacement("E0303", message.replace("due_date", "x()"), "due_data"), undefined);
+  assert.strictEqual(suggestedFieldReplacement("E0301", message, "due_data"), undefined);
   assert.strictEqual(scalarColumnToUtf16("中😀x", 3), 3);
   assert.strictEqual(scalarColumnToUtf16("😀😀x", 3), 4);
   assert.strictEqual(scalarColumnToUtf16("e\u0301x", 3), 2);
@@ -109,6 +121,28 @@ async function run() {
     for (const file of files) fs.unlinkSync(file);
     fs.rmdirSync(directory);
   }
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "ku-editor-import-"));
+  try {
+    const root = path.join(project, "源文件");
+    const nested = path.join(root, "nested");
+    fs.mkdirSync(nested, { recursive: true });
+    fs.writeFileSync(path.join(project, "ku.mod"), 'name = "example"\nroot = "源文件"\n');
+    const main = uri(path.join(nested, "main.ku"));
+    const atRoot = path.join(root, "models.ku");
+    const sibling = path.join(nested, "models.ku");
+    for (const file of [atRoot, sibling, main.fsPath, path.join(project, "outside.ku")]) fs.writeFileSync(file, "");
+    assert.strictEqual(localImportTarget(main.fsPath, "", true).target, fs.realpathSync(root));
+    assert.strictEqual(localImportTarget(main.fsPath, "./", true).target, fs.realpathSync(nested));
+    assert.strictEqual(resolveImportUri(main, "models").fsPath, fs.realpathSync(atRoot));
+    assert.strictEqual(resolveImportUri(main, "./models").fsPath, fs.realpathSync(sibling));
+    assert.strictEqual(resolveImportUri(main, "../models.ku").fsPath, fs.realpathSync(atRoot));
+    assert.strictEqual(resolveImportUri(main, "../../outside"), undefined);
+    assert.strictEqual(resolveImportUri(main, atRoot), undefined);
+    if (process.platform !== "win32") {
+      fs.symlinkSync(project, path.join(root, "external"));
+      assert.strictEqual(resolveImportUri(main, "external/outside"), undefined);
+    }
+  } finally { fs.rmSync(project, { recursive: true, force: true }); }
   console.log("ku diagnostic Unicode, imported-source and bounded-read contracts ok");
 }
 

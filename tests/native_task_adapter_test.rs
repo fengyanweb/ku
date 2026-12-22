@@ -4353,3 +4353,309 @@ int main(void) {
   puts("net-job-owners-ok");return 0;
 }
 "#;
+
+#[test]
+fn dev02_row_owners_remain_charged_and_unwind_partial_clones() {
+    let source = r#"
+async fn Rows():int! {
+    rows:[[str]]=[["a"+"b"],["c"+"d"]]
+    print("gate")
+    copy=rows.clone()
+    return ok(copy.len()+rows.len())
+}
+async fn main():null! { return ok(null) }
+"#;
+    check_array_failure_edges(
+        source,
+        "2u*sizeof(KuArray_str)+2u*sizeof(KuString)+4u",
+        5, // outer vector, first row and leaf, second row and leaf
+        "native-task-owned-rows",
+    );
+}
+
+#[test]
+fn dev02_local_layers_charge_all_levels_and_release_partial_construction() {
+    let source = r#"
+async fn Layers():int! {
+    first:[[[str]]]=[[["a"+"b"],["c"+"d"]],[["e"+"f"]]]
+    print("gate")
+    second:[[[str]]]=[[["a"+"b"],["c"+"d"]],[["e"+"f"]]]
+    return ok(first.len()+second.len())
+}
+async fn main():null! { return ok(null) }
+"#;
+    check_array_failure_edges(
+        source,
+        "2u*sizeof(KuArray_array_str)+3u*sizeof(KuArray_str)+3u*sizeof(KuString)+6u",
+        9, // three strings, three rows, two row sets, one outer vector
+        "native-task-owned-layers",
+    );
+}
+
+fn check_array_failure_edges(source: &str, charge: &str, allocations: usize, label: &str) {
+    let declarations = r#"
+static size_t rows_write(const void*,size_t,size_t,FILE*);
+#define fwrite rows_write
+#undef malloc
+static unsigned rows_fail;
+static void* rows_malloc(size_t n) {
+  fixture_alloc_lock();
+  int fail=rows_fail && !--rows_fail;
+  fixture_alloc_unlock();
+  return fail ? NULL : fixture_malloc(n);
+}
+#define malloc rows_malloc
+"#;
+    let mut generated = finally_adapter_generated(source, declarations);
+    generated.push_str(&format!(
+        "#define EXPECTED_CHARGE ({charge})\n#define ALLOCATIONS {allocations}u\n"
+    ));
+    generated.push_str(r#"
+#undef fwrite
+static KuTestEvent rows_ready,rows_resume;
+static size_t rows_write(const void* bytes,size_t size,size_t count,FILE* stream) {
+  CHECK(stream==stdout && size==1u && count==4u && !memcmp(bytes,"gate",4u));
+  CHECK(ku_test_event_set(&rows_ready));
+  CHECK(ku_test_event_wait(&rows_resume,3000));
+  return count;
+}
+static void rows_case(uint32_t cancellation, unsigned fail, int limited) {
+  CHECK(ku_test_event_init(&rows_ready)); CHECK(ku_test_event_init(&rows_resume));
+  KuTaskDriverV1 driver={0}; KuTaskDriverSlotV1 slots[2]={0}; size_t ring[2]={0};
+  uint64_t deadline=ku_task_driver_now_ms()+5000u;
+  size_t charge=EXPECTED_CHARGE;
+  size_t budget=ku_task_driver_fixed_storage_bytes(2u)+sizeof(KuTaskInstance_0)+2u*charge-(limited?1u:0u);
+  CHECK(ku_task_driver_init(&driver,sizeof(driver),KU_TASK_DRIVER_ABI_VERSION,slots,2u,ring,2u,budget,1u,deadline)==KU_TASK_DRIVER_OK);
+  KuTaskValueV1 task={0};
+  CHECK(ku_task_0_start_value(&driver,&task)==KU_TASK_DRIVER_OK && task.tag==KU_TASK_VALUE_LIVE);
+  CHECK(ku_test_event_wait(&rows_ready,3000));
+  KuTaskDriverSnapshotV1 snapshot={0};
+  CHECK(ku_task_driver_snapshot(&driver,&snapshot)==KU_TASK_DRIVER_OK);
+  CHECK(snapshot.reserved_bytes==sizeof(KuTaskInstance_0)+charge);
+  CHECK(fixture_ledger().bytes==driver.binding_cells*sizeof(*driver.binding_keys)+snapshot.reserved_bytes);
+  if(cancellation) CHECK(ku_task_driver_request_cancel(&task.ticket,&task.owner.lease,cancellation,deadline)==KU_TASK_CONTROL_OK);
+  fixture_alloc_lock(); rows_fail=fail; fixture_alloc_unlock();
+  CHECK(ku_test_event_set(&rows_resume));
+  CHECK(ku_task_driver_wait_result(&task.ticket,&task.owner.lease,deadline)==KU_TASK_DRIVER_WAIT_READY);
+  CHECK(ku_task_driver_wait_idle(&driver,deadline)==KU_TASK_DRIVER_OK);
+  KuTaskAdapterOutcomeV1 outcome={0}; uint32_t taken=ku_task_value_take(&task,NULL,&outcome);
+  if(cancellation) CHECK(taken==cancellation && ku_task_outcome_empty(&outcome,1u));
+  else {
+    CHECK(taken==KU_TASK_CONTROL_OK && outcome.result_kind==1u);
+    if(fail || limited) {
+      CHECK(!outcome.value.integer.ok && outcome.exit_class==KU_TASK_EXIT_RUNTIME_FAILURE);
+      KuString code=outcome.value.integer.error.code;
+      const char* expected=limited?"memory_limit":"out_of_memory";
+      CHECK(code.len==strlen(expected)&&!memcmp(code.ptr,expected,code.len));
+    } else CHECK(outcome.value.integer.ok && outcome.value.integer.value==4);
+  }
+  ku_task_outcome_drop(&outcome);
+  CHECK(ku_task_value_drop(&task,deadline)==KU_TASK_DRIVER_OK);
+  CHECK(ku_task_driver_wait_idle(&driver,deadline)==KU_TASK_DRIVER_OK);
+  CHECK(ku_task_driver_snapshot(&driver,&snapshot)==KU_TASK_DRIVER_OK);
+  CHECK(!snapshot.resident && !snapshot.reserved_bytes && !snapshot.fault);
+  CHECK(ku_task_driver_shutdown(&driver,deadline)==KU_TASK_DRIVER_OK);
+  CHECK(ku_task_driver_join(&driver,deadline)==KU_TASK_DRIVER_OK);
+  CHECK(ku_task_driver_destroy(&driver)==KU_TASK_DRIVER_OK);
+  CHECK(ku_test_event_destroy(&rows_ready)); CHECK(ku_test_event_destroy(&rows_resume));
+  CHECK(!fixture_ledger().allocations && !fixture_ledger().bytes && !fixture_ledger().overflow);
+}
+int main(void) {
+  rows_case(0,0,0);
+  rows_case(KU_TASK_CONTROL_CANCELLED,0,0);
+  rows_case(KU_TASK_CONTROL_TIMED_OUT,0,0);
+  rows_case(0,0,1);
+  for(unsigned fail=1;fail<=ALLOCATIONS;fail++) rows_case(0,fail,0);
+  puts("row-owners-ok"); return 0;
+}
+"#);
+    run_finally_adapter_generated(generated, label, "row-owners-ok\n");
+}
+
+#[test]
+fn dev02_scalar_sum_host_rejects_invalid_tag_without_consuming_owned_text() {
+    let source = r#"
+async fn Sink(value:int|str):int! {return ok(9)}
+async fn main():null! {return ok(null)}
+"#;
+    let mut generated = finally_adapter_generated(source, "");
+    generated.push_str(r#"
+int main(void) {
+  KuTaskDriverV1 driver={0}; KuTaskDriverSlotV1 slots[2]={0}; size_t ring[2]={0};
+  uint64_t deadline=ku_task_driver_now_ms()+5000u;
+  size_t budget=ku_task_driver_fixed_storage_bytes(2u)+sizeof(KuTaskInstance_0)+3u;
+  CHECK(ku_task_driver_init(&driver,sizeof(driver),KU_TASK_DRIVER_ABI_VERSION,slots,2u,ring,2u,budget,1u,deadline)==KU_TASK_DRIVER_OK);
+  KuTaskValueV1 task={0};
+  KuStruct___ku_task_record__scalar_5 input={0};
+  uint8_t* data=(uint8_t*)malloc(3u);
+  CHECK(data);
+  memcpy(data,"abc",3u);
+  input.text=(KuString){data,3u,3u,KU_STRING_OWNED};
+  /* Unknown tag and hidden ownership on an inactive arm must both fail. */
+  input.tag=2;
+  CHECK(ku_task_0_start_value(&driver,&input,&task)==KU_TASK_DRIVER_INVALID_ARGUMENT);
+  CHECK(input.text.ptr==data && !task.tag);
+  input.tag=1;
+  CHECK(ku_task_0_start_value(&driver,&input,&task)==KU_TASK_DRIVER_INVALID_ARGUMENT);
+  CHECK(input.text.ptr==data && !task.tag);
+  input.tag=4;
+  CHECK(ku_task_0_start_value(&driver,&input,&task)==KU_TASK_DRIVER_OK);
+  CHECK(!input.text.ptr && task.tag==KU_TASK_VALUE_LIVE);
+  CHECK(ku_task_driver_wait_result(&task.ticket,&task.owner.lease,deadline)==KU_TASK_DRIVER_WAIT_READY);
+  KuTaskAdapterOutcomeV1 output={0};
+  CHECK(ku_task_value_take(&task,NULL,&output)==KU_TASK_CONTROL_OK);
+  CHECK(output.value.integer.ok && output.value.integer.value==9);
+  ku_task_outcome_drop(&output);
+  CHECK(ku_task_value_drop(&task,deadline)==KU_TASK_DRIVER_OK);
+  CHECK(ku_task_driver_wait_idle(&driver,deadline)==KU_TASK_DRIVER_OK);
+  KuTaskDriverSnapshotV1 snapshot={0};
+  CHECK(ku_task_driver_snapshot(&driver,&snapshot)==KU_TASK_DRIVER_OK);
+  CHECK(snapshot.peak_reserved_bytes==sizeof(KuTaskInstance_0)+3u);
+  CHECK(!snapshot.resident && !snapshot.reserved_bytes && !snapshot.fault);
+  CHECK(ku_task_driver_shutdown(&driver,deadline)==KU_TASK_DRIVER_OK);
+  CHECK(ku_task_driver_join(&driver,deadline)==KU_TASK_DRIVER_OK);
+  CHECK(ku_task_driver_destroy(&driver)==KU_TASK_DRIVER_OK);
+  CHECK(!fixture_ledger().allocations && !fixture_ledger().bytes && !fixture_ledger().overflow);
+  puts("sum-owner-ok"); return 0;
+}
+"#);
+    run_finally_adapter_generated(generated, "native-task-sum-owner", "sum-owner-ok\n");
+}
+
+#[test]
+fn dev02_nested_rows_guard_all_owners_before_moving_and_refund_failed_scratch() {
+    let source = r#"
+async fn Pass(xs:[[str]]):[[str]]! { return ok(xs) }
+async fn main():null! { return ok(null) }
+"#;
+    let declarations = r#"
+#undef malloc
+static int rows_refuse_scratch;
+static void* rows_allocate(size_t bytes) {
+  fixture_alloc_lock();
+  int fail=rows_refuse_scratch;
+  rows_refuse_scratch=0;
+  fixture_alloc_unlock();
+  return fail ? NULL : fixture_malloc(bytes);
+}
+#define malloc rows_allocate
+"#;
+    let mut generated = finally_adapter_generated(source, declarations);
+    generated.push_str(r#"
+int main(void) {
+  KuTaskDriverV1 driver={0}; KuTaskDriverSlotV1 slots[2]={0}; size_t ring[2]={0};
+  uint64_t deadline=ku_task_driver_now_ms()+5000u;
+  size_t budget=ku_task_driver_fixed_storage_bytes(2u)+sizeof(KuTaskInstance_0)+32768u;
+  CHECK(ku_task_driver_init(&driver,sizeof(driver),KU_TASK_DRIVER_ABI_VERSION,slots,2u,ring,2u,budget,1u,deadline)==KU_TASK_DRIVER_OK);
+  KuTaskValueV1 task={0};
+  KuArray_str* outer=(KuArray_str*)malloc(2u*sizeof(*outer));
+  KuString* left=(KuString*)malloc(sizeof(*left));
+  KuString* right=(KuString*)malloc(sizeof(*right));
+  uint8_t* text=(uint8_t*)malloc(3u);
+  CHECK(outer && left && right && text);
+  memcpy(text,"abc",3u);
+  *left=(KuString){text,3u,3u,KU_STRING_OWNED};
+  *right=(KuString){0};
+  KuArray_array_str input={2u,outer,2u};
+  outer[0]=(KuArray_str){1u,left,1u};
+  outer[1]=outer[0];
+  CHECK(ku_task_0_start_value(&driver,&input,&task)==KU_TASK_DRIVER_INVALID_ARGUMENT);
+  outer[1]=(KuArray_str){2u,right,1u};
+  CHECK(ku_task_0_start_value(&driver,&input,&task)==KU_TASK_DRIVER_INVALID_ARGUMENT);
+  outer[1].len=1u;
+  *right=*left;
+  CHECK(ku_task_0_start_value(&driver,&input,&task)==KU_TASK_DRIVER_INVALID_ARGUMENT);
+  *right=(KuString){(uint8_t*)left,1u,1u,KU_STRING_OWNED};
+  CHECK(ku_task_0_start_value(&driver,&input,&task)==KU_TASK_DRIVER_INVALID_ARGUMENT);
+  *right=(KuString){0};
+  CHECK(input.data==outer && left->ptr==text && !task.tag);
+  KuTaskDriverSnapshotV1 snapshot={0};
+  CHECK(ku_task_driver_snapshot(&driver,&snapshot)==KU_TASK_DRIVER_OK);
+  CHECK(!snapshot.resident && !snapshot.reserved_bytes && !snapshot.fault);
+
+  /* A checked header is not a transfer. The original owner survives both
+   * a failed scratch allocation and a subsequent successful validation. */
+  KuString strings[65]={{0}};
+  KuArray_str wide={65u,strings,65u};
+  KuArray_array_str wide_input={1u,&wide,1u};
+  size_t bytes=123;
+  fixture_alloc_lock(); rows_refuse_scratch=1; fixture_alloc_unlock();
+  CHECK(ku_task_0_inputs(&driver,NULL,0,1,&wide_input,&bytes)==KU_TASK_ADAPTER_OUT_OF_MEMORY);
+  CHECK(bytes==123 && wide_input.data==&wide);
+  CHECK(ku_task_driver_snapshot(&driver,&snapshot)==KU_TASK_DRIVER_OK);
+  CHECK(!snapshot.reserved_bytes && !snapshot.fault);
+  CHECK(ku_task_0_inputs(&driver,NULL,0,1,&wide_input,&bytes)==KU_TASK_DRIVER_OK);
+  CHECK(bytes==sizeof(wide)+sizeof(strings) && wide.data==strings);
+  CHECK(ku_task_driver_snapshot(&driver,&snapshot)==KU_TASK_DRIVER_OK);
+  CHECK(!snapshot.reserved_bytes && !snapshot.fault);
+
+  CHECK(ku_task_0_start_value(&driver,&input,&task)==KU_TASK_DRIVER_OK);
+  CHECK(!input.data && !input.len && !input.capacity && task.tag==KU_TASK_VALUE_LIVE);
+  CHECK(ku_task_driver_wait_result(&task.ticket,&task.owner.lease,deadline)==KU_TASK_DRIVER_WAIT_READY);
+  CHECK(ku_task_driver_snapshot(&driver,&snapshot)==KU_TASK_DRIVER_OK);
+  CHECK(snapshot.reserved_bytes==sizeof(KuTaskInstance_0)+2u*sizeof(*outer)+2u*sizeof(*left)+3u);
+  KuTaskAdapterOutcomeV1 output={0};
+  CHECK(ku_task_value_take(&task,NULL,&output)==KU_TASK_CONTROL_OK);
+  CHECK(output.result_kind==KU_TASK_OUTCOME_KIND_rows_str && output.value.rows_str.ok);
+  CHECK(output.value.rows_str.value.data==outer && outer[0].data==left && outer[1].data==right);
+  CHECK(left->ptr==text && !memcmp(text,"abc",3u));
+  ku_task_outcome_drop(&output);
+  CHECK(ku_task_value_drop(&task,deadline)==KU_TASK_DRIVER_OK);
+  CHECK(ku_task_driver_wait_idle(&driver,deadline)==KU_TASK_DRIVER_OK);
+  CHECK(ku_task_driver_snapshot(&driver,&snapshot)==KU_TASK_DRIVER_OK);
+  CHECK(!snapshot.resident && !snapshot.reserved_bytes && !snapshot.fault);
+  CHECK(ku_task_driver_shutdown(&driver,deadline)==KU_TASK_DRIVER_OK);
+  CHECK(ku_task_driver_join(&driver,deadline)==KU_TASK_DRIVER_OK);
+  CHECK(ku_task_driver_destroy(&driver)==KU_TASK_DRIVER_OK);
+  CHECK(!fixture_ledger().allocations && !fixture_ledger().bytes && !fixture_ledger().overflow);
+  puts("row-move-ok"); return 0;
+}
+"#);
+    run_finally_adapter_generated(generated, "native-task-row-transfer", "row-move-ok\n");
+}
+
+#[test]
+fn dev03_float_outcome_moves_once_without_losing_signed_zero_or_precision() {
+    let source = r#"
+async fn Deliver(value:float):float! {return ok(value)}
+async fn main():null! {return ok(null)}
+"#;
+    let mut generated = finally_adapter_generated(source, "");
+    generated.push_str(r#"
+int main(void) {
+  KuTaskDriverV1 driver={0}; KuTaskDriverSlotV1 slots[2]={0}; size_t ring[2]={0};
+  uint64_t deadline=ku_task_driver_now_ms()+5000u;
+  size_t budget=ku_task_driver_fixed_storage_bytes(2u)+sizeof(KuTaskInstance_0);
+  CHECK(ku_task_driver_init(&driver,sizeof(driver),KU_TASK_DRIVER_ABI_VERSION,slots,2u,ring,2u,budget,1u,deadline)==KU_TASK_DRIVER_OK);
+  double values[]={0.0,-0.0,0x1.0000000000001p0,0x1p-1022,0x1.fffffffffffffp1023};
+  for(size_t i=0;i<sizeof(values)/sizeof(values[0]);i++){
+    double input=values[i];
+    KuTaskHandle_0 handle={0};
+    CHECK(ku_task_0_try_start(&driver,&input,&handle)==KU_TASK_DRIVER_OK);
+    CHECK(ku_task_driver_wait_result(&handle.ticket,&handle.owner.lease,deadline)==KU_TASK_DRIVER_WAIT_READY);
+    KuTaskAdapterOutcomeV1 output={0}, again={0};
+    CHECK(ku_task_0_take(&handle,&output)==KU_TASK_CONTROL_OK);
+    CHECK(output.result_kind==KU_TASK_OUTCOME_KIND_FLOAT && output.value.floating.ok);
+    CHECK(!memcmp(&output.value.floating.value,&values[i],sizeof(double)));
+    CHECK(ku_task_0_take(&handle,&again)==KU_TASK_CONTROL_RESULT_TAKEN);
+    ku_task_outcome_drop(&output);
+    CHECK(ku_task_0_drop(&handle,deadline)==KU_TASK_DRIVER_OK);
+    CHECK(ku_task_driver_wait_idle(&driver,deadline)==KU_TASK_DRIVER_OK);
+  }
+  KuTaskDriverSnapshotV1 snapshot={0};
+  CHECK(ku_task_driver_snapshot(&driver,&snapshot)==KU_TASK_DRIVER_OK);
+  CHECK(snapshot.peak_reserved_bytes==sizeof(KuTaskInstance_0));
+  CHECK(!snapshot.resident && !snapshot.reserved_bytes && !snapshot.fault);
+  CHECK(ku_task_driver_shutdown(&driver,deadline)==KU_TASK_DRIVER_OK);
+  CHECK(ku_task_driver_join(&driver,deadline)==KU_TASK_DRIVER_OK);
+  CHECK(ku_task_driver_destroy(&driver)==KU_TASK_DRIVER_OK);
+  CHECK(!fixture_ledger().allocations && !fixture_ledger().bytes && !fixture_ledger().overflow);
+  puts("float-transfer-ok"); return 0;
+}
+"#);
+    run_finally_adapter_generated(
+        generated,
+        "native-task-float-transfer",
+        "float-transfer-ok\n",
+    );
+}

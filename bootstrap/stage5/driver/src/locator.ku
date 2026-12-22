@@ -1,0 +1,50 @@
+// Match the installed compiler's executable-relative file lookup.
+// The core itself and emit-c retain their working-directory contract.
+import { fs, bytes } from "std"
+import { Parent, Split } from "./common.ku"
+
+fn locator(&entry: str, &output: str): str! {
+    source = Parent(entry)?
+    target = Parent(output)?
+    if (!source.starts_with("/") || !target.starts_with("/")) fail "expected resolved build paths"
+    src = Split(source, "/")
+    dst = Split(target, "/")
+    n = 0
+    while (n < src.len() && n < dst.len() && src[n] == dst[n]) n += 1
+    relative = ""
+    for i in dst.len() {
+        if (i < n || dst[i] == "") continue
+        if (relative != "") relative += "/"
+        relative += ".."
+    }
+    for i in src.len() {
+        if (i < n || src[i] == "") continue
+        if (relative != "") relative += "/"
+        relative += src[i].clone()
+    }
+    if (relative == "") relative = "."
+    if (relative.byte_len() > 32768) fail "relative file locator exceeds 32 KiB"
+    return ok(relative)
+}
+
+fn BindFileBase(&dest: str, &runtime: str, &entry: str, &output: str): null! {
+    file = dest.clone() + "/include/c_fs_current_directory.c"
+
+    // Never interpolate a host path into a C string literal.
+    data = bytes.from_str(locator(entry,output)?)?
+    code = "#if defined(__APPLE__)\n#include <mach-o/dyld.h>\n#endif\n#if !defined(_WIN32)\n#include <unistd.h>\n#endif\n"
+    code += "static KuString ku_fs_base_locator(void) { static const uint8_t data[] = {"
+    for i in data.len() {
+        code += str(data.get(i)?) + ","
+    }
+    code += "0}; return ku_string_static(data,sizeof(data)-1); }\n"
+    code += fs.read(runtime.clone() + "/relative_fs.h")?
+    return fs.write(file, code)
+}
+
+fn EnableFileHeaders(&unit: str): null! {
+    // The feature macros precede every system header, only in this unit.
+    target = unit.clone() + "/unit.c"
+    prefix = "#if defined(__linux__)\n#define _POSIX_C_SOURCE 200809L\n#define _XOPEN_SOURCE 700\n#endif\n"
+    return fs.write(target.clone(),prefix + fs.read(target)?)
+}

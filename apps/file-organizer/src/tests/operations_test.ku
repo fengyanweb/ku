@@ -1,0 +1,50 @@
+import { fs } from "std"
+import { Parse, Preview, Apply, SplitName } from "organize"
+
+// Exercise a real conflict between planning and publication. The first
+// operation must be undone and the second destination must retain its owner.
+fn collision(copy: bool): null! {
+    base = fs.temp_dir(fs.cwd()?)?
+    source = base + "/src"
+    dest = base + "/dst"
+    fs.mkdir(source)?
+    fs.mkdir(dest)?
+    a = source + "/a.txt"
+    b = source + "/b.txt"
+    fs.write_new(a, "one")?
+    fs.write_new(b, "two")?
+    args = ["rename", source.clone(), "--prefix", "new-", "--apply"]
+    if (copy) args = ["copy", source.clone(), dest.clone(), "--apply"]
+    opt = Parse(args)?
+    plan = Preview(opt)?
+    if (plan.conflicts != 0 || plan.files.len() != 2 || plan.bytes != 6) fail "unexpected plan"
+    taken = plan.files[1].target.clone()
+    fs.write_new(taken, "other owner")?
+    caught = false
+    try {
+        Apply(plan, copy)?
+    } catch (e) {
+        if (!e.message.contains("rolled back 1")) fail e.message
+        caught = true
+    }
+    if (!caught || fs.exists(plan.files[0].target)) fail "missing rollback"
+    if (fs.read(taken)? != "other owner" || fs.read(a)? != "one" || fs.read(b)? != "two") fail "data loss"
+    fs.remove_file(taken)?
+    fs.remove_file(a)?
+    fs.remove_file(b)?
+    fs.remove_empty_dir(source)?
+    fs.remove_empty_dir(dest)?
+    fs.remove_empty_dir(base)?
+    return ok(null)
+}
+
+fn main(): null! {
+    a = SplitName("D:\\资料\\多点.tar.GZ", true)?
+    b = SplitName("/a/.hidden", false)?
+    c = SplitName("/b/.local.yml", false)?
+    if (a.directory != "D:\\资料\\" || a.extension != "gz" || b.extension != "" || c.extension != "yml") fail "name handling"
+    collision(false)?
+    collision(true)?
+    println("organizer rollback ok")
+    return ok(null)
+}

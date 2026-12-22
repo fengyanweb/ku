@@ -1,0 +1,105 @@
+// A manifest has at most 64 distinct paths. Keep its breadth-first module
+// ordinals intact, sorting only the indices written to the JSON ledger.
+import { bytes } from "std"
+import { LinkPlanJsonControls, LinkPlanJsonText } from "./interop_record.ku"
+
+fn ManifestIndex(&paths: [str], &item: str): int! {
+    index = 0
+    while (index < paths.len()) {
+        if (paths[index] == item) { return ok(index) }
+        index = index + 1
+    }
+    fail "unexpected compiler import: " + item.clone()
+}
+
+fn manifestSelection(&paths: [str], &items: [str]): [int]! {
+    selected: [int] = []
+    i = 0
+    while (i < items.len()) {
+        if (items[i] != "") {
+            index = ManifestIndex(paths, items[i])?
+            if (selected.len() == 64) { fail "unexpected compiler import: " + items[i].clone() }
+            j = 0
+            while (j < selected.len()) {
+                if (selected[j] == index) { fail "unexpected compiler import: " + items[i].clone() }
+                j = j + 1
+            }
+            selected = selected.push(index)
+        }
+        i = i + 1
+    }
+    return ok(selected)
+}
+
+// Compare unescaped UTF-8 keys, including the common-prefix case.
+fn earlierPath(&left: str, &right: str): bool! {
+    a = bytes.from_str(left.clone())?
+    b = bytes.from_str(right.clone())?
+    n = left.byte_len()
+    other = right.byte_len()
+    i = 0
+    while (i < n) {
+        if (i >= other) { return ok(false) }
+        x = a.get(i)?
+        y = b.get(i)?
+        if (x != y) { return ok(x < y) }
+        i = i + 1
+    }
+    return ok(n < other)
+}
+
+fn sortedSelection(&paths: [str], &items: [str]): [int]! {
+    order = manifestSelection(paths, items)?
+    n = order.len()
+    i = 0
+    while (i < n) {
+        first = i
+        j = i + 1
+        while (j < n) {
+            if (earlierPath(paths[order[j]], paths[order[first]])?) { first = j }
+            j = j + 1
+        }
+        if (first != i) {
+            old = order[i]
+            order[i] = order[first]
+            order[first] = old
+        }
+        i = i + 1
+    }
+    return ok(order)
+}
+
+fn appendJson(prefix: str, tail: str): str! {
+    if (prefix.byte_len() > 1000000 - tail.byte_len()) {
+        fail { domain: "json", code: "stringify_error", message: "json.stringify output is too large" }
+    }
+    return ok(prefix + tail)
+}
+
+fn ManifestSources(&paths: [str], &hashes: [str], &items: [str]): str! {
+    if (paths.len() != hashes.len()) { fail "invalid frozen compiler hashes" }
+    order = sortedSelection(paths, items)?
+    controls = LinkPlanJsonControls()?
+    text = "{"
+    i = 0
+    while (i < order.len()) {
+        at = order[i]
+        if (i != 0) { text = appendJson(text, ",")? }
+        text = appendJson(text, LinkPlanJsonText(paths[at].clone(), controls)?)?
+        text = appendJson(text, ":" + LinkPlanJsonText(hashes[at].clone(), controls)?)?
+        i = i + 1
+    }
+    return appendJson(text, "}")
+}
+
+// Same sorted field names and escaping as json.encode on the identity record.
+fn CompilerIdentity(&commit: str, &digest: str, &producer: str, &ledger: str, &compiler: str, &target: str): str! {
+    controls = LinkPlanJsonControls()?
+    text = appendJson("{\"c_compiler\":", LinkPlanJsonText(compiler.clone(), controls)?)?
+    text = appendJson(text, ",\"c_target\":" + LinkPlanJsonText(target.clone(), controls)?)?
+    text = appendJson(text, ",\"commit\":" + LinkPlanJsonText(commit.clone(), controls)?)?
+    text = appendJson(text, ",\"ledger_sha256\":" + LinkPlanJsonText(ledger.clone(), controls)?)?
+    text = appendJson(text, ",\"producer_sha256\":" + LinkPlanJsonText(producer.clone(), controls)?)?
+    text = appendJson(text, ",\"sha256\":" + LinkPlanJsonText(digest.clone(), controls)?)?
+    return appendJson(text, "}")
+}

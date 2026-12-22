@@ -1,3 +1,6 @@
+#[cfg(not(target_arch = "wasm32"))]
+mod operations;
+mod publish;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -26,6 +29,14 @@ pub fn eval(
     base_dir: &Path,
 ) -> KuResult<Option<Value>> {
     match function {
+        #[cfg(not(target_arch = "wasm32"))]
+        "size" | "modified_unix" | "is_dir" | "temp_dir" | "temp_file" | "remove_file"
+        | "remove_empty_dir" | "copy_new" | "move_new" => {
+            operations::eval(function, args, span, base_dir).map(Some)
+        }
+        "cwd" | "mkdir" | "is_file" | "write_new" | "write_pair" => {
+            publish::eval(function, args, span, base_dir).map(Some)
+        }
         "read" => read(args, span, base_dir).map(Some),
         "try_read" => try_read(args, span, base_dir).map(Some),
         "write" => write(args, span, base_dir).map(Some),

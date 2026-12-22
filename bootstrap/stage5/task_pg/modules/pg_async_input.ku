@@ -1,0 +1,31 @@
+// The driver owns two distinct inputs. Only the request has dynamic byte
+// charges. The capture came through retain/acquire and is moved exactly once.
+import { PortInput } from "./port_inputs.ku"
+
+fn header(&a:str,&ty:str):str {
+    mem=a.clone()+",sizeof(*"+a.clone()+")"
+    size="KU_TASK_FRAME_ALIGNOF("+ty.clone()+")"
+    code="  if (!ku_task_frame_storage_valid("+mem.clone()+",sizeof(*"+a.clone()+"),"+size.clone()+") || "
+    code+="(driver && !ku_task_driver_external_storage(driver,"+mem.clone()+","+size+"))) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n"
+    code+="  for (size_t i=0;i<count;i++) if (extra[i].bytes && ku_task_frame_ranges_overlap("
+    return code+mem+",extra[i].pointer,extra[i].bytes)) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n"
+}
+
+fn PgAsyncInputs(&id:str):PortInput {
+    decl=", KuStruct___ku_http_request *arg_0, KuTaskPgCapture *arg_1"
+    guard="static uint32_t ku_stage_inputs_"+id.clone()+"(KuTaskDriverV1 *driver,const KuTaskAdapterBufferV1 *extra,size_t count,size_t *charge"+decl.clone()+") {\n"
+    guard+=header("arg_0","KuStruct___ku_http_request")+header("arg_1","KuTaskPgCapture")
+    code="  if (ku_task_frame_ranges_overlap(arg_0,sizeof(*arg_0),arg_1,sizeof(*arg_1)) ||\n      !arg_1->client || !arg_1->env || !arg_1->deadline) return KU_TASK_DRIVER_INVALID_ARGUMENT;\n  KuTaskAdapterBufferV1 headers[2]={{arg_0,sizeof(*arg_0),0},{arg_1,sizeof(*arg_1),0}};\n  KuTaskAdapterBufferV1 base[3]={0};\n  KuObject *maps[3]={0};\n  KuObject *objects[3]={arg_0->params,arg_0->query,arg_0->headers};\n  KuString strings[3]={arg_0->method,arg_0->path,arg_0->body};\n  size_t n=0,m=0;\n  for (size_t i=0;i<3u;i++) {\n    if (objects[i]) maps[m++]=objects[i];\n    uint32_t r=ku_task_adapter_string_charge(strings[i],charge);\n    if (r) return r;\n    if (!strings[i].ptr) continue;\n    base[n]=ku_task_adapter_string_buffer(strings[i]);\n    r=ku_task_adapter_buffer_excludes(base[n],headers,2u,extra,count,driver);\n    if (r) return r;\n    ++n;\n  }\n  uint32_t r=ku_task_adapter_ranges_disjoint(base,n);\n  if (r) return r;\n  /* The first hosted pass excludes known extents before reading leaves.\n     The pass with a parent ticket checks the leaves against every header. */\n  int deep=driver || count!=3u;\n  return ku_task_adapter_http_ranges(driver,maps,m,base,n,NULL,0,headers,2u,extra,count,deep,charge);\n}\n"
+    guard+=code
+    init="  frame->s_0=ku_move_struct___ku_http_request(arg_0);\n  frame->s_1=ku_task_pg_capture_move(arg_1);\n  frame->header.initialized=UINT64_C(3);\n"
+    restore="  *arg_0=ku_move_struct___ku_http_request(&instance->frame.s_0);\n  *arg_1=ku_task_pg_capture_move(&instance->frame.s_1);\n  instance->frame.header.initialized=0;\n"
+    rejected="  ku_drop_struct___ku_http_request(arg_0);\n  ku_task_pg_capture_drop(arg_1);"
+    return PortInput{decl:decl,args:", arg_0, arg_1",init:init,restore:restore,rejected:rejected,guard:guard}
+}
+
+// These operate on the active outcome only. On take, first exclude the
+// request itself, then its destination and optional parent receipt.
+fn PgAsyncGuards():str {
+    code="static inline uint32_t ku_stage_pg_http_charge(const KuResult_struct___ku_http_response *p,size_t *n) {\n  uint32_t r;\n  if (p->ok) {\n    r=ku_task_adapter_string_charge(p->value.content_type,n);\n    if (!r) r=ku_task_adapter_string_charge(p->value.body,n);\n    if (!r) r=ku_task_adapter_string_charge(p->value.location,n);\n    if (!r) r=ku_task_adapter_http_map_charge(p->value.headers,n);\n  } else {\n    r=ku_task_adapter_string_charge(p->error.domain,n);\n    if (!r) r=ku_task_adapter_string_charge(p->error.code,n);\n    if (!r) r=ku_task_adapter_string_charge(p->error.message,n);\n  }\n  return r;\n}\nstatic inline bool ku_stage_pg_result_empty(const KuResult_struct___ku_http_response *p) {\n  return !p->ok && !p->value.status && !p->value.headers &&\n    ku_stage_pg_blank(p->value.content_type) && ku_stage_pg_blank(p->value.body) &&\n    ku_stage_pg_blank(p->value.location) && ku_stage_pg_blank(p->error.domain) &&\n    ku_stage_pg_blank(p->error.code) && ku_stage_pg_blank(p->error.message);\n}\nstatic inline bool ku_stage_pg_excludes(const KuResult_struct___ku_http_response *p,KuTaskDriverV1 *driver,\n    const KuTaskAdapterBufferV1 *extra,size_t count) {\n  KuString strings[3]={0};\n  if (p->ok) {\n    strings[0]=p->value.content_type;\n    strings[1]=p->value.body;\n    strings[2]=p->value.location;\n  } else {\n    strings[0]=p->error.domain;\n    strings[1]=p->error.code;\n    strings[2]=p->error.message;\n  }\n  KuTaskAdapterBufferV1 base[3];\n  for (size_t i=0;i<3u;i++) {\n    base[i]=ku_task_adapter_string_buffer(strings[i]);\n    if (ku_task_adapter_buffer_excludes(base[i],NULL,0,extra,count,driver)) return false;\n  }\n  if (p->ok && p->value.headers) {\n    size_t ignored=0;\n    KuObject *map=p->value.headers;\n    if (ku_task_adapter_http_ranges(driver,&map,1u,base,3u,NULL,0,NULL,0,extra,count,1,&ignored))\n      return false;\n  }\n  return true;\n}\n"
+    return code
+}

@@ -1,0 +1,54 @@
+--- a/bootstrap/semantics/linked_null_c.ku
++++ b/bootstrap/semantics/linked_null_c.ku
+@@ -295,7 +295,7 @@
+                 } else {
+                     next = LowerLinkedOwnerRebind(project, next, statement)?
+                 }
+-            } else if (statement.kind == "CompoundAssign" && statement.text == "+" && statement.edge_count == 2) {
++            } else if (statement.kind == "CompoundAssign" && (statement.text == "+" || statement.text == "-") && statement.edge_count == 2) {
+                 target = LinkedNullNode(project, 1, LinkedNullChild(project, 1, statement, 0))
+                 if (target.kind == "Variable") {
+                     slot = LinkedNullBinding(next.slots, target.text)
+--- a/bootstrap/semantics/linked_null_read_c.ku
++++ b/bootstrap/semantics/linked_null_read_c.ku
+@@ -278,13 +278,21 @@
+ fn EmitLinkedAddition(&project: LinkedNullProject, state: LinkedNullState, &left: LinkedNullValue,
+                       &right: LinkedNullValue, id: int, &at: Span): LinkedNullExpression! {
+     CheckLinkedAddition(state, left, right, at)?
++    // Shared checked integer emission for binary and compound assignments.
++    operation = LinkedNullNode(project, 1, id)
+     if (left.ty.name == "int") {
+         scalar = state
+         out = "t" + str(id)
+-        scalar.uses_add = true
+-        scalar.code += EmitCheckedScalarArithmetic("add", left.text, right.text, out)
++        if (operation.text == "-") {
++            scalar.uses_sub = true
++            scalar.code += EmitCheckedScalarArithmetic("sub", left.text, right.text, out)
++        } else {
++            scalar.uses_add = true
++            scalar.code += EmitCheckedScalarArithmetic("add", left.text, right.text, out)
++        }
+         return ok(LinkedReadonlyExpression(scalar, LinkedBuiltin("int", at.clone()), out))
+     }
++    if (operation.text == "-") RejectLayout("linked_binary_type", "subtraction requires int", at.clone())?
+     output = AddLinkedNullSlot(project, state, "", "t" + str(id), left.ty.clone(), false)?
+     output.state.uses_concat = true
+     output.state.code += EmitScalarStringPair(left.text, right.text, output.value.text)
+@@ -339,15 +347,9 @@
+         if (op == "!=") compare = "!" + compare
+         return ok(LinkedReadonlyExpression(right.state, LinkedBuiltin("bool", DeclarationSpan(node)), compare))
+     }
+-    if ((left.value.ty.name == "str" || left.value.ty.name == "int") && op == "+") {
++    if (op == "+" || op == "-") {
+         value = right.value
+         return EmitLinkedAddition(project, right.state, left.value, value, id, DeclarationSpan(node))
+-    }
+-    if (left.value.ty.name == "int" && op == "-") {
+-        right.state.uses_sub = true
+-        out = "t" + str(id)
+-        right.state.code += EmitCheckedScalarArithmetic("sub", left.value.text, right.value.text, out)
+-        return ok(LinkedReadonlyExpression(right.state, LinkedBuiltin("int", DeclarationSpan(node)), out))
+     }
+     if (left.value.ty.name == "int" && (op == "*" || op == "/" || op == "%")) {
+         operand = right.value

@@ -364,7 +364,7 @@ fn show(value: str | int): str {
 }
 ```
 
-当前联合类型主要用于参数、变量和返回值的静态检查。`str | int` 表示值可以是 `str` 或 `int`；传入 `bool` 会在 `ku check` 阶段报类型错误。IR/native 暂时把 union 降成 `unknown`，不承诺 native ABI。
+当前联合类型主要用于参数、变量和返回值的静态检查。`str | int` 表示值可以是 `str` 或 `int`；传入 `bool` 会在 `ku check` 阶段报类型错误。[DEV-02 开发版](dev02.md#同步-native-的值与函数) 的同步 native 支持上面的写法，也支持泛型特化后可表示的联合。含 `null` 的单一可空值、标量联合和带结构体的联合采用不同内部表示，不承诺跨版本的外部 ABI。
 
 ## 5. 变量和赋值
 
@@ -621,7 +621,7 @@ fn main() {
 
 函数类型写 `fn(&User): str`，普通 owning 槽位写 `fn(User): str`。两种函数类型精确区分，不做隐式 adapter，也不依据函数体推断参数模式。`async fn(fn(&User): str): null!` 中的 callback 是一个 owned 同步函数值，内部的借用参数不会使外层 async 参数变成 borrowed。
 
-native 支持调用函数数组元素，并保留其参数模式。struct 函数字段目前仅在 IR 中保留类型与模式，C backend 尚不支持该字段布局；两者是不同的存储路径。
+native 支持调用函数数组元素，并保留其参数模式。[DEV-02 开发版](dev02.md#同步-native-的值与函数) 也能调用结构体中的同步函数字段，例如 `fn(&User): str` 和 `fn([int]): int`。字段与数组元素的布局限制不同，异步函数字段仍不在支持范围内。
 
 借用遵循这些边界：
 
@@ -735,7 +735,9 @@ Task 清理采用当前所有权作用域规则：合法 move 会转移清理责
 
 上述规则是语言合同，各执行层的范围与证据分别记录。v0.0.18 开发分支已从 AST 经 Task IR 生成 native Start/Move/Await、函数级多 child scope drain 及 If 分支的正常 scope drain。既有检查点证据与本次源码 If、Owned/Pending 专项分开记录；专项不能替代本次完整 workspace/native 全集或精确提交三系统 CI/sanitizer 验收，实际结果与历史失败/修复见工作日志，不是正式发布。M:N、通用 Task 网络等待/netpoll、完整阻塞 I/O 覆盖、完整 RSS 预算及性能/soak 尚未完成；解释器与 native HTTP 已接入各自的单 I/O 线程。
 
-当前 native C 子集要求 import 展开后的函数全部是顶层非泛型 async 函数，入口为无参数 `async fn main(): null!`；普通值参数限 `int/bool/null/str`、owned 平面 `[int]/[bool]/[str]` 及各自单层 Result，另支持接收相同值类型的顶层无捕获 async 函数值参数；返回为显式 primitive 或平面数组 `T!`，无捕获函数值也可返回数组结果。函数体支持可恢复错误的 try/catch/finally、Error 字段读取/重抛、顶层 async 函数值的绑定/move/clone/调用、局部绑定、已有 int/bool/null、字符串、平面数组、单层 Result/Error 局部的普通赋值、源码 `if` / `else` / `while`、整数 `for` 及词法作用域、循环内的 `break` / `continue`、已知 async 调用、Task move、Await、ok、?、primitive print/println、显式 return 和字符串常量 fail；Copy 表达式支持 checked int 的一元 `-`、`+ - * / %` 和 `== != < <= > >=`，bool 的 `!`、`== !=` 及 `&& ||` 短路。普通二元式左值先求值并保存，右侧 Await 不会丢失该快照；未选中的逻辑右侧或 If 分支不执行其调用、move 或 Await，但仍静态检查。溢出/除零保持不可恢复 runtime failure，不因 async 返回 `T!` 就改成普通 Err。字符串支持静态字面量、len()/byte_len()/clone() 与 +；len 计 Unicode 标量、byte_len 计 UTF-8 字节且不消费输入。拼接先快照左侧再求右侧，原峰值预算覆盖快照和新结果。另支持平面 `[int]/[bool]/[str]` 局部数组、只读 `try_get(index)` 和运行期 `for`，详见下述并发文档；嵌套数组、递归、Task/Callable 重赋值、复合赋值与自增/自减、跨词法作用域 Task move、捕获闭包、返回函数值、高阶 helper 的函数值绑定、同步用户函数调用、借用 async 参数、Task 参数/返回/容器/clone、未绑定 Task 临时、float/混合类型算术、str/null/Result/Task 比较和平面数组以外的动态堆表达式仍拒绝。finally 体首版不接受新 Task、Await、sleep、文件读写、循环或其中再嵌 finally；支持有限分支、局部 catch 和 primitive 操作。示例与完整边界见 [当前 native C 源码子集](concurrency.md#当前-native-c-源码子集)。`ku ir`、`--emit-ir` 和 LLVM 不通过这条 Task lowering 路径。
+以下保留早期 native C 子集的范围。当前开发版新增的受限泛型特化、记录与联合、二维数组移交、词法闭包和同步调用见 [DEV-02 的 Task 边界](dev02.md#native-task-的适用范围)。
+
+早期 native C 子集要求 import 展开后的函数全部是顶层非泛型 async 函数，入口为无参数 `async fn main(): null!`；普通值参数限 `int/bool/null/str`、owned 平面 `[int]/[bool]/[str]` 及各自单层 Result，另支持接收相同值类型的顶层无捕获 async 函数值参数；返回为显式 primitive 或平面数组 `T!`，无捕获函数值也可返回数组结果。函数体支持可恢复错误的 try/catch/finally、Error 字段读取/重抛、顶层 async 函数值的绑定/move/clone/调用、局部绑定、已有 int/bool/null、字符串、平面数组、单层 Result/Error 局部的普通赋值、源码 `if` / `else` / `while`、整数 `for` 及词法作用域、循环内的 `break` / `continue`、已知 async 调用、Task move、Await、ok、?、primitive print/println、显式 return 和字符串常量 fail；Copy 表达式支持 checked int 的一元 `-`、`+ - * / %` 和 `== != < <= > >=`，bool 的 `!`、`== !=` 及 `&& ||` 短路。普通二元式左值先求值并保存，右侧 Await 不会丢失该快照；未选中的逻辑右侧或 If 分支不执行其调用、move 或 Await，但仍静态检查。溢出/除零保持不可恢复 runtime failure，不因 async 返回 `T!` 就改成普通 Err。字符串支持静态字面量、len()/byte_len()/clone() 与 +；len 计 Unicode 标量、byte_len 计 UTF-8 字节且不消费输入。拼接先快照左侧再求右侧，原峰值预算覆盖快照和新结果。另支持平面 `[int]/[bool]/[str]` 局部数组、只读 `try_get(index)` 和运行期 `for`，详见下述并发文档；嵌套数组、递归、Task/Callable 重赋值、复合赋值与自增/自减、跨词法作用域 Task move、捕获闭包、返回函数值、高阶 helper 的函数值绑定、同步用户函数调用、借用 async 参数、Task 参数/返回/容器/clone、未绑定 Task 临时、float/混合类型算术、str/null/Result/Task 比较和平面数组以外的动态堆表达式仍拒绝。finally 体首版不接受新 Task、Await、sleep、文件读写、循环或其中再嵌 finally；支持有限分支、局部 catch 和 primitive 操作。示例与完整边界见 [当前 native C 源码子集](concurrency.md#当前-native-c-源码子集)。`ku ir`、`--emit-ir` 和 LLVM 不通过这条 Task lowering 路径。
 
 native Task 路径的 `std.fs.write(path, content)` 与兼容别名 `try_write` 保持 `null!` 返回，调用本身可挂起，无需增加 `await`。两个 View 参数从左到右求值一次，原字符串仍可继续使用；后台 job 独立持有原生路径与内容副本。沿用 32768 字节路径、1000000 字节 UTF-8 内容限制，复制分配先计入原 Task 字节预算，容量或分配失败在文件操作前返回明确错误。另接通 `fs.read/try_read(path): str!`，成功结果为可继续使用的 Owned 字符串；读取按实际容量渐进分配并计入原预算，保留 UTF-8 校验与 1000000 字节上限。另有 `fs.exists(path): bool` 通过同一池查询文件或目录，保留输入且无输出堆分配；缺失/非法路径/metadata 失败为 false，队列满、关闭或内存不足仍为 Task 运行错误。`fs.read_dir(path): [str]!` 也经同一池挂起，返回排序后的独立路径数组，沿用10000项和路径文本合计1000000字节上限；目录 vector、字符串叶子、平台临时区和分配记录在分配前计入原 Task 预算，扩容时按新旧容量的共同峰值预付。数组字面量仍最多64个元素，运行期目录数组可承载10000项。native Task 的局部 TCP 与 bytes 范围见[并发文档](concurrency.md#native-task-的局部-tcp-与-bytes)；finally 内提交文件/目录或 TCP 操作仍未支持；取消后的已运行系统写入不能强行中断，也不能撤回已经写入的内容。清理与限制见[并发文档](concurrency.md#native-文件与目录操作的固定后台池)。
 
@@ -1263,7 +1265,7 @@ Result.Ok(value) => str(value)
 
 Task 或含 Task 的模式绑定在 guard 求值时只是非 owning 的候选绑定，不能在 guard 中 move/await（E0805）；guard 为 false 时，不取消该候选 Task，也不消费后续 arm 所需的 payload。只有选中 arm 后才真正转移对应 payload，guard 自己创建并 await 的独立 Task 不受这条限制。
 
-匹配 Task 或含 Task 的值会消费原 scrutinee。选中 arm 返回的 Task 可以继续转移；arm 内未消费的 Task binding，以及 `_` 等模式留下的残余 Task，必须在 match 表达式返回前完成有界清理，并沿用该次退出的同一绝对清理截止时间。这是解释器 Task 合同，首片 native async 子集仍拒绝 match 和 Task 容器。
+匹配 Task 或含 Task 的值会消费原 scrutinee。选中 arm 返回的 Task 可以继续转移；arm 内未消费的 Task binding，以及 `_` 等模式留下的残余 Task，必须在 match 表达式返回前完成有界清理，并沿用该次退出的同一绝对清理截止时间。这是解释器 Task 合同。native async 支持部分枚举的 `match`，有载荷的枚举不接受 guard。它不支持把 Task 放入容器后再匹配移交。
 
 穷尽性规则：
 
@@ -1504,7 +1506,7 @@ json.parse(text:str): KuValue!
 json.try_parse(text:str): KuValue!
 ```
 
-`encode` 与 `stringify` 共用编码入口，`decode` 与 `parse/try_parse` 共用解析入口，旧名称保持兼容。当前底层恢复 Ku 原有的直接解析与编码实现。解释器、默认打包 runner 和同步 native C 路径支持这些接口；受限 native Task 子集与 LLVM 尚不支持 JSON。
+`encode` 与 `stringify` 共用编码入口，`decode` 与 `parse/try_parse` 共用解析入口，旧名称保持兼容。解释器、显式 Runner 和同步 native C 路径支持这些接口。native Task 可用 `decode` / `parse` 解析字符串、以 `encode` / `stringify` 编码受支持的对象字面量或动态 JSON 值。同步接口不能全部照搬到 Task 或 LLVM。
 
 编码默认紧凑输出，只读输入，不移动、修改或释放原对象；支持 str、bool、int、有限 float、null、嵌套数组、字符串键对象和可表示的 struct。中文、emoji、引号、反斜杠、换行和内嵌 NUL 按 JSON 转义规则处理。对象键按 UTF-8 字节序稳定排序，解码时重复键保留最后一个值。函数、Task、资源句柄、Result 和 enum 不能编码；循环引用明确拒绝，过深嵌套按预算返回错误，不会无限展开。
 
@@ -2217,16 +2219,17 @@ ku build --release -o dist/app.exe
 
 显式 `-o` 时，IR/C/LLVM 都增加输出路径哈希层，写入 `.ku/build/[<target>/]<profile>/{ir,c,llvm}/<output-path-sha256>/<binary-stem>.<ext>`；完整输出路径参与 SHA-256，仅用于隔离中间产物，不是安全签名。不同目录下的同名输出不会争用中间文件，也不会在用户输出目录旁创建或覆盖 `.c`。
 
-`--target` 第一阶段只接受 `host`、`x86_64-linux`、`x86_64-windows`、`aarch64-darwin`；包含路径分隔符、Windows drive prefix 或未知 target 会直接报错，避免输出路径逃逸。`--backend c` 会使用 native C 后端生成 C 后再调用 C 编译器。未设置 `KU_CC` 时，自动候选固定为 `zig cc`、`clang`、`cc`、`gcc`，失败后有界尝试下一个；一旦设置 `KU_CC`，它就是唯一且权威的 compiler，空值、不可执行或编译失败都会直接报错，不会静默换用另一套工具链。显式跨 target 时，Ku 自动给 Zig 传 `-target`、给 Clang 传 `--target`；普通 fallback `cc/gcc` 只用于 host，不会假装支持 cross。需要使用已配置好的交叉 GCC 时，通过 `KU_CC` 显式指定。链接成功后校验目标产物的 PE/ELF/Mach-O 格式和 CPU 架构；使用数据库时还解析最终动态依赖表并要求实际导入 libpq 以及本次选定的 MySQL/MariaDB family，静态、跨 family 或 host 回退都拒绝安装。数据库库文件从已打开句柄复制到私有临时目录后才交给 linker，不扫描或删除用户输出目录中的同名临时文件。默认 backend 仍保留解释器 wrapper 以兼容尚未进入 native lowering 的 async 程序；同步程序的 KuString、array、dynamic object、Result/Error 和 closure ABI 已实现明确列出的子集，不能从 ABI 存在推导为所有 payload、捕获形式和动态组合均已支持。
+`--target` 第一阶段只接受 `host`、`x86_64-linux`、`x86_64-windows`、`aarch64-darwin`；包含路径分隔符、Windows drive prefix 或未知 target 会直接报错，避免输出路径逃逸。`--backend c` 会使用 native C 后端生成 C 后再调用 C 编译器。未设置 `KU_CC` 时，自动候选固定为 `zig cc`、`clang`、`cc`、`gcc`，失败后有界尝试下一个；一旦设置 `KU_CC`，它就是唯一且权威的 compiler，空值、不可执行或编译失败都会直接报错，不会静默换用另一套工具链。显式跨 target 时，Ku 自动给 Zig 传 `-target`、给 Clang 传 `--target`；普通 fallback `cc/gcc` 只用于 host，不会假装支持 cross。需要使用已配置好的交叉 GCC 时，通过 `KU_CC` 显式指定。链接成功后校验目标产物的 PE/ELF/Mach-O 格式和 CPU 架构；使用数据库时还解析最终动态依赖表并要求实际导入 libpq 以及本次选定的 MySQL/MariaDB family，静态、跨 family 或 host 回退都拒绝安装。数据库库文件从已打开句柄复制到私有临时目录后才交给 linker，不扫描或删除用户输出目录中的同名临时文件。默认后端为 native C，遇到未支持的 async 程序不会自动改走 Runner。同步程序的 KuString、array、dynamic object、Result/Error 和 closure ABI 已实现明确列出的子集，不能从 ABI 存在推导为所有 payload、捕获形式和动态组合均已支持。
 
-默认 runner 当前仍生成“解释器打包型二进制”，只嵌入入口文件，带 import 的程序仍会按原路径读取依赖；这不是已经消失的历史限制。native C 路径在生成期展开完整 import graph，生成物不包含 runner 的 `run_source` / `const SOURCE`，移动原源码目录后仍能运行。有限 async 子集也使用该展开路径，但完整 async native lowering 和增量缓存仍未完成。
+从 0.0.20 升级时，原先的默认 runner 当前仍可通过 `ku build --backend runner` 选用。它生成解释器包装程序，普通入口嵌入源码，带 import 的项目应核对依赖是否仍需按原路径读取。native C 路径在生成期展开完整 import graph，生成物不包含 runner 的 `run_source` / `const SOURCE`，移动原源码目录后仍能运行。有限 async 子集也使用该展开路径，但完整 async native lowering 和增量缓存仍未完成。
 
 `ku build --native <file.ku>` 不带 `-o` 时是单文件兼容模式：在源码旁写出 `.c`，不调用 linker。带 `-o` 时进入完整 native 链接模式，使用上述 build 目录中的隔离中间产物并校验最终二进制。跨系统发布推荐使用 `ku build --backend c --target <target>`，因为“生成目标 C”本身不等于已生成该目标的可执行文件。
 
 native C 后端当前支持：
 
 ```txt
-int / bool / str
+int / bool / float / str / null
+DEV-02 支持的可空值、联合与同步回调见第 4.5、6.3 节
 非递归 struct layout / literal / field read / field write
 局部变量
 直接函数调用
@@ -2247,7 +2250,7 @@ unit / payload / nested enum match lowering
 系统 int main(void) wrapper
 ```
 
-native C 保留既有同步后端，并为第 6.5 节有限 async 子集增加独立 Task lowering；未支持的递归值和其余 async 语法仍在生成 C 前明确拒绝。同步所有权和错误流已闭环：Copy 类型是 `int/bool/float/null`；`str/array/object/struct/enum/Result/task` 在语言检查层按 Owned 处理，赋值和传参默认 move。`str/array/object/struct/enum/Result` 的复制必须显式 `.clone()`，`Task<T>` 是 move-only，不能 clone，`await` 会消费 task。checker 会拒绝 use-after-move、重复消费 Result、重复 await task、match 分支漏合并和循环回边重复 move。C 后端为 array、named value 和 Result 生成 move/clone/drop，赋值先物化 RHS 再 drop 旧值，解构交换先物化全部 RHS；嵌套 owned array 递归 clone/drop。
+native C 保留既有同步后端，并为第 6.5 节有限 async 子集增加独立 Task lowering；未支持的递归值和其余 async 语法仍在生成 C 前明确拒绝。基础 Copy 类型包括 `int/bool/float/null`；`str/array/object/struct/enum/Result/task` 在语言检查层按 Owned 处理，赋值和传参默认 move。`str/array/object/struct/enum/Result` 的复制必须显式 `.clone()`，`Task<T>` 是 move-only，不能 clone，`await` 会消费 task。checker 会拒绝 use-after-move、重复消费 Result、重复 await task、match 分支漏合并和循环回边重复 move。C 后端为 array、named value 和 Result 生成 move/clone/drop，赋值先物化 RHS 再 drop 旧值，解构交换先物化全部 RHS；嵌套 owned array 递归 clone/drop。
 
 `.clone()` 规则：
 
@@ -2262,7 +2265,7 @@ native C 保留既有同步后端，并为第 6.5 节有限 async 子集增加�
 - `Task<T>` 不允许 clone；`await task` 消费 task，普通 task 只能 await 一次。
 - 优化方向包括 Copy clone 消除、源值随后不再使用时的 clone-to-move、临时 clone 消除、return clone-to-move、static string clone 零分配、struct clone inline、array/object 预分配，以及不需要的 drop/clone 消除。
 
-native Error ABI 是 `KuError { domain, code, message }`。`?` 只传播 Error，不要求来源和目标 Result payload 相同；`try/catch/finally` 的普通完成、可恢复错误和 return 都经过对应 finally block，取消/超时及不可恢复错误仍按第 11.3 节区分。array 所有索引检查负数和 `index >= len`；enum 使用 `tag + union payload`。native `KuString`（owned `{ptr,len,cap,storage}`）、动态 object hash、closure/函数值 ABI（`{invoke, env*}` + 引用计数 env、按引用共享 cell、逃逸、clone、局部函数自递归、array.map、深度守卫）均已落地，对已实现子集进行 native 与解释器差分验证。递归值 struct/enum、闭包捕获 catch/match binding、local-function self、`for` 迭代变量、Task 捕获和 async 函数值，以及超出第 6.5 节有限子集的 async native lowering 仍明确拒绝（纯文本报错，不生成错误 C）；不能把已支持的 struct/enum/Result 参数捕获误写成所有对应类型都拒绝。
+native Error ABI 是 `KuError { domain, code, message }`。`?` 只传播 Error，不要求来源和目标 Result payload 相同；`try/catch/finally` 的普通完成、可恢复错误和 return 都经过对应 finally block，取消/超时及不可恢复错误仍按第 11.3 节区分。array 所有索引检查负数和 `index >= len`；enum 使用 `tag + union payload`。native `KuString`（owned `{ptr,len,cap,storage}`）、动态 object hash、closure/函数值 ABI（`{invoke, env*}` + 引用计数 env、按引用共享 cell、逃逸、clone、局部函数自递归、array.map、深度守卫）均已落地，对已实现子集进行 native 与解释器差分验证。递归值 struct/enum 仍有限制。同步捕获遵循词法绑定与所有权约束，不能从 struct/enum/Result 参数捕获推断任意模式绑定都可捕获。Task 中的局部闭包和顶层 async 函数值有各自的使用范围，见第 6.5 节及 [DEV-02](dev02.md#native-task-的适用范围)。
 
 ## 17. 资源保护
 

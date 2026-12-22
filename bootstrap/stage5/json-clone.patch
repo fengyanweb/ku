@@ -1,0 +1,78 @@
+--- a/bootstrap/semantics/linked_array_fields_c.ku
++++ b/bootstrap/semantics/linked_array_fields_c.ku
+@@ -137,13 +137,12 @@
+     source = LowerLinkedNullRead(project, state, subject_id, depth + 1)?
+     ty = source.value.ty.clone()
+-    if (LinkedStringResult(ty)) { return CloneLinkedStringSlot(project, source, "t" + str(id)) }
+-    if (LinkedIntArrayLayout(ty)) { return CloneLinkedIntArray(project, source, "t" + str(id)) }
+-    if (ty.name == "str" && (ty.declaration_kind == "OwnedStringArray" || ty.declaration_kind == "BuiltinArray")) {
++    if (LinkedStringResult(ty) || ty.declaration_kind == "LocalJson" || ty.declaration_kind == "BorrowedJson")
++        return CloneLinkedStringSlot(project, source, "t" + str(id))
++    if (LinkedIntArrayLayout(ty)) return CloneLinkedIntArray(project, source, "t" + str(id))
++    if (ty.name == "str" && (ty.declaration_kind == "OwnedStringArray" || ty.declaration_kind == "BuiltinArray"))
+         return CloneLinkedStringArray(project, source, id)
+-    }
+     if (LinkedNullOwnedArray(ty) ||
+-        (ty.declaration_kind == "StructArray" && source.value.borrowed && source.value.slot > 0)) {
++        (ty.declaration_kind == "StructArray" && source.value.borrowed && source.value.slot > 0))
+         return CloneLinkedRecordArray(project, source, id)
+-    }
+     if (field && ty.declaration_kind != "Struct") {
+         RejectLayout("unsupported_linked_clone", "field clone requires a bound str or finite struct", DeclarationSpan(subject))?
+--- a/bootstrap/semantics/linked_parameters_c.ku
++++ b/bootstrap/semantics/linked_parameters_c.ku
+@@ -125,5 +125,5 @@
+     }
+     if (index == 0) signature = "void"
+-    state.code = state.code + validation
++    state.code += validation
+     state = RegisterLinkedNullType(project, state, result.clone())?
+     return ok(LinkedNullParameters { state: state, signature: signature, body_start: index + 1, plan: plan, result: result })
+@@ -207,5 +207,5 @@
+     if (LinkedNullOwnedArray(result) || LinkedNullIntArrayOwner(result)) {
+         prefix = LinkedNullArrayPrefix(result)
+-    } else if (result.declaration_kind != "OwnedStringArray") { return next }
++    } else if (result.declaration_kind != "OwnedStringArray") return next
+     next = RequireLinkedArrayValidation(next, result.clone())
+     next.code += "    if (!" + prefix + "_valid(&" + payload.clone() + ") || (uintmax_t)"
+@@ -221,5 +221,5 @@
+         carrier.declaration_kind = "BuiltinArray"
+     }
+-    else if (carrier.declaration_kind != "BuiltinArray") { carrier.declaration_kind = "StructArray" }
++    else if (carrier.declaration_kind != "BuiltinArray") carrier.declaration_kind = "StructArray"
+     if (BoundArrayTypePosition(next.validated_arrays, carrier) == 0) {
+         next.validated_arrays = next.validated_arrays.push(carrier)
+@@ -282,7 +282,12 @@
+
+ fn CloneLinkedStringSlot(&project: LinkedNullProject, source: LinkedNullExpression, name: str): LinkedNullExpression! {
++    // String and JSON clones share the fallible (source, &out) convention.
++    // A copied view gets a fresh owner. A failed clone leaves it empty.
+     ty = source.value.ty.clone()
++    helper = "    if (!ku_linked_clone_string("
++    if (ty.declaration_kind == "BorrowedJson") ty.declaration_kind = "LocalJson"
++    if (ty.declaration_kind == "LocalJson") helper = "    if (!ku_lj_value_try_clone("
+     output = AddLinkedNullSlot(project, source.state, "", name, ty, false)?
+-    output.state.code += "    if (!ku_linked_clone_string(" + source.value.text + ", &" + output.value.text.clone()
++    output.state.code += helper + source.value.text + ", &" + output.value.text.clone()
+         + ")) { out_of_memory = true; goto cleanup; }\n"
+     output.state.uses_clone = true
+@@ -401,5 +406,5 @@
+     }
+     next = RegisterLinkedElementClone(next, layout)
+-    if (arrays) { next.uses_struct_view = true }
++    if (arrays) next.uses_struct_view = true
+     next.code += LinkedRecordCloneCall(layout, arrays, text, value.text)
+     return ok(LinkedNullExpression { state: next, value: value })
+--- a/bootstrap/semantics/struct_array_c.ku
++++ b/bootstrap/semantics/struct_array_c.ku
+@@ -387,5 +387,9 @@
+ fn EmitLinkedArrayBody(&body: LinkedNullState, header: str, result_header: str, &member_enums: [TypeNameBinding]): str! {
+     text = header
+-    text += EmitBoundStringOperations(body.uses_clone, body.uses_concat, body.uses_int_format, body.uses_prefix_suffix)
++    // uses_clone enables OOM cleanup for JSON too. Only emit the string
++    // helper for a string operation or the string array snapshot helper.
++    string_clone = body.uses_clone && (body.uses_str_snapshot || body.code.contains("ku_linked_clone_string(") ||
++        body.callback_helpers.contains("ku_linked_clone_string("))
++    text += EmitBoundStringOperations(string_clone, body.uses_concat, body.uses_int_format, body.uses_prefix_suffix)
+     definitions = EmitCombinedCLayouts(body.layouts, body.owning_layouts)?
+     if (definitions.array_types.len() > 0 && !text.contains("#include <stdlib.h>")) {

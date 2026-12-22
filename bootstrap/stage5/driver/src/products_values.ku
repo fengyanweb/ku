@@ -1,0 +1,345 @@
+// Scalar replacement of nonescaping aggregates. Values are immutable DAG
+// nodes in the compiler. A binding update changes a cell, not older reads.
+import { string } from "std"
+import { TextLiteral, Operation, BinaryType } from "./numeric.ku"
+import { CopyType, Require, Fits, Members } from "./products_types.ku"
+
+struct ValueTraceRow {
+    node:int
+    type_name:str
+    shape:str
+    inputs:[int]
+}
+
+struct Product {
+    ty:str
+    form:str
+    ids:[int]
+    keys:[str]
+    // Original field value IDs carry declared dot types, including
+    // after a subscript replaces the value. New keys use -1.
+    declared:[int]
+    expr:str
+    literal:str
+    fixed:bool
+    function:int
+}
+
+struct Place {
+    name:str
+    value:int
+    initial:int
+    moved:bool
+    partial:[str]
+    writable:bool
+    view:bool
+    readers:int
+}
+
+struct Scope {
+    locals:[int]
+    captured:[int]
+    symbol:str
+    actual:str
+    result:str
+}
+
+struct Lowering {
+    pool:[Product]
+    cells:[Place]
+    scope:Scope
+    last:int
+    returned:bool
+    checked:[bool]
+    stack:[int]
+    code:str
+    trace:str
+    steps:int
+    task:bool
+    resumes:int
+}
+
+fn Blank():Scope { return Scope{locals:[],captured:[],symbol:"",actual:"",result:""} }
+fn Fresh(&ty:str):Product {
+    return Product{ty:ty.clone(),form:ty.clone(),ids:[],keys:[],declared:[],expr:"",literal:"",fixed:false,function:-1}
+}
+
+fn Find(&s:Lowering,&name:str):int {
+    i=s.scope.locals.len()
+    while(i>0) {
+        i-=1
+        k=s.scope.locals[i]
+        if (s.cells[k].name==name) return k
+    }
+    i2=s.scope.captured.len()
+    while(i2>0) {
+        i2-=1
+        k=s.scope.captured[i2]
+        if (s.cells[k].name==name) return k
+    }
+    return -1
+}
+
+fn Put(s:Lowering,v:Product,site:int):Lowering! {
+    if (s.pool.len()>=4096 || s.code.byte_len()>960000 || s.trace.byte_len()>900000) fail "aggregate specialization exceeds output budget"
+    if (s.trace!="[") s.trace+=","
+    s.trace+=json.encode(ValueTraceRow{node:site+1, type_name:v.ty.clone(), shape:v.form.clone(), inputs:v.ids.clone()})?
+    s.last=s.pool.len()
+    s.pool=s.pool.push(v)
+    return ok(s)
+}
+
+fn Leaf(s:Lowering, v:Product, site:int):Lowering! {
+    if (v.expr=="") fail "missing scalar expression"
+    name="v"+str(s.pool.len())
+    if (s.task) {
+        name="f->values["+str(s.pool.len())+"]"
+        s.code+="    "+name.clone()+"="+v.expr.clone()+";\n"
+    } else s.code+="    KuNum "+name.clone()+"="+v.expr.clone()+"; (void)"+name.clone()+";\n"
+    v.expr=name
+    return Put(s,v,site)
+}
+
+fn Constant(s:Lowering, ty:str, expression:str, literal:str, site:int):Lowering! {
+    v=Fresh(ty)
+    v.expr=expression
+    v.fixed=true
+    v.literal=literal
+    return Leaf(s,v,site)
+}
+
+fn Text(s:Lowering,text:str,site:int):Lowering! {
+    if (text.byte_len()>65536) fail "text literal too large"
+    idx=s.pool.len()
+    s.code+=TextLiteral(idx,text)?
+    expression="ku_n_s(ku_const_"+str(idx)+","+str(text.byte_len())+")"
+    return Constant(s,"str",expression,text,site)
+}
+
+fn Take(s:Lowering,slot:int,transfer:bool):Lowering! {
+    if (slot<0 || s.cells[slot].moved) fail "use after move"
+    if (s.cells[slot].partial.len()!=0) fail "use after partial move"
+    value=s.cells[slot].value
+    if (transfer && !CopyType(s.pool[value].ty)) {
+        if (s.cells[slot].view || s.cells[slot].readers!=0) fail "cannot move borrowed value"
+        s.cells[slot].moved=true
+    }
+    s.last=value
+    return ok(s)
+}
+
+fn Bind(s:Lowering,name:str,writable:bool,view:bool):Lowering! {
+    if (s.cells.len()>=2048) fail "binding budget exceeded"
+    for at in s.scope.locals.clone() {
+        if (s.cells[at].name==name) fail "duplicate local "+name
+    }
+    s.scope.locals=s.scope.locals.push(s.cells.len())
+    s.cells=s.cells.push(Place{name:name,value:s.last,initial:s.last,moved:false,partial:[],writable:writable,view:view,readers:0})
+    return ok(s)
+}
+
+fn IndexOfKey(&v:Product,&name:str):int {
+    for i in v.keys.len() {
+        if (v.keys[i]==name) return i
+    }
+    return -1
+}
+
+fn Key(&v:Product,&name:str):int! {
+    // A known payload shape never grants its private fields to an
+    // opaque value, or to a result which has not been unwrapped.
+    if (v.ty=="KuValue" || v.ty.ends_with("!") || Members(v.ty).len()!=1) fail "receiver has no fields"
+    i=IndexOfKey(v,name)
+    if (i<0) fail "unknown field "+name.clone()
+    if (v.form=="object" && v.declared[i]<0) fail "object has no field '"+name.clone()+"'"
+    return ok(i)
+}
+
+// Moved paths belong to a binding, never to the shared product DAG.
+// Only struct identifiers enter a path. The trailing dot keeps a and ab
+// disjoint. Object keys and array indices do not name movable places.
+fn AddMove(paths:[str],path:str):[str] {
+    kept:[str]=[]
+    prefix=path.clone()
+    for old in paths {
+        if (prefix.starts_with(old.clone())) prefix=old.clone()
+        if (!old.starts_with(path.clone())) kept=kept.push(old)
+    }
+    if (prefix==path) kept=kept.push(path)
+    return kept
+}
+
+fn RestoreFields(s:Lowering,slot:int,&path:str):Lowering! {
+    if (s.cells[slot].partial.len()==0) return ok(s)
+    kept:[str]=[]
+    for old in s.cells[slot].partial.clone() {
+        if (old.starts_with(path.clone())) continue
+        if (path.starts_with(old.clone())) fail "assignment through moved field"
+        kept=kept.push(old)
+    }
+    s.cells[slot].partial=kept
+    return ok(s)
+}
+
+fn FieldPlace(s:Lowering,slot:int,&names:[str],transfer:bool):Lowering! {
+    if (s.cells[slot].moved) fail "use after move"
+    value=s.cells[slot].value
+    path=""
+    movable=true
+    for i in names.len() {
+        name=names[names.len()-1-i].clone()
+        if (s.pool[value].form=="object") movable=false
+        if (s.pool[value].form=="array" || s.pool[value].function>=0) fail "expected record"
+        index=Key(s.pool[value],name)?
+        value=s.pool[value].ids[index]
+        path+=name+"."
+    }
+    for old in s.cells[slot].partial.clone() {
+        if (old.starts_with(path.clone()) || path.starts_with(old.clone())) fail "use of moved field"
+    }
+    if (transfer && movable && !CopyType(s.pool[value].ty)) {
+        if (s.cells[slot].view || s.cells[slot].readers!=0) fail "cannot move borrowed value"
+        s.cells[slot].partial=AddMove(s.cells[slot].partial.clone(),path)
+    }
+    s.last=value
+    return ok(s)
+}
+
+fn ViewAs(s:Lowering,expected:str,site:int):Lowering! {
+    if (expected=="" || expected==s.pool[s.last].ty) return ok(s)
+    v=s.pool[s.last].clone()
+    Require(expected,v.ty)?
+    v.ty=expected
+    return Put(s,v,site)
+}
+
+// Source strings are emitted as byte arrays. Never splice field names into
+// C strings, even when they came from a checked identifier.
+fn segment(seed:Lowering,text:str,site:int):Lowering! {
+    s=seed
+    if (text=="") return ok(s)
+    s=Text(s,text,site)?
+    s.code+="    ku_n_print("+s.pool[s.last].expr.clone()+",false);\n"
+    return ok(s)
+}
+
+fn render(seed:Lowering,id:int,site:int,depth:int):Lowering! {
+    s=seed
+    if (depth>32) fail "display nesting limit exceeded"
+    v=s.pool[id].clone()
+    if (v.form=="json") fail "JSON display requires the general renderer"
+    if (v.form=="fail" || v.form=="err") fail "cannot render this result"
+    if (v.form=="checked-error") {
+        // checkedFailure stores one message id. Read it before moving the prefix.
+        messageId=v.ids[0]
+        s=segment(s,v.literal,site)?
+        s=render(s,messageId,site,depth+1)?
+        return segment(s," })",site)
+    }
+    if (v.ty.ends_with("!")) {
+        v.ty=string.slice(v.ty.clone(),0,v.ty.len()-1)?
+        s=segment(s,"Ok(",site)?
+        s=Put(s,v,site)?
+        inner=s.last
+        s=render(s,inner,site,depth+1)?
+        return segment(s,")",site)
+    }
+    if (v.form=="enum") {
+        s=segment(s,v.literal.clone(),site)?
+        if (v.ids.len()==0) return ok(s)
+        s=segment(s,"(",site)?
+        for k in v.ids.len() {
+            if (k!=0) s=segment(s,", ",site)?
+            s=render(s,v.ids[k],site,depth+1)?
+        }
+        return segment(s,")",site)
+    }
+    if (v.function>=0) fail "cannot display a callback"
+    if (v.expr!="") {
+        s.code+="    ku_n_print("+v.expr+",false);\n"
+        return ok(s)
+    }
+    if (v.form=="display") {
+        for part in v.ids {
+            s=render(s,part,site,depth+1)?
+        }
+        return ok(s)
+    }
+    list=v.form=="array"
+    if (list) s=segment(s,"[",site)?
+    else {
+        head="{ "
+        if (v.form!="object") head=v.form.clone()+" { "
+        s=segment(s,head,site)?
+    }
+    for i in v.ids.len() {
+        if (i!=0) s=segment(s,", ",site)?
+        if (!list) s=segment(s,v.keys[i].clone()+": ",site)?
+        s=render(s,v.ids[i],site,depth+1)?
+    }
+    if (list) s=segment(s,"]",site)?
+    else s=segment(s," }",site)?
+    return ok(s)
+}
+
+fn PrintValue(seed:Lowering,id:int,site:int,nl:bool):Lowering! {
+    s=seed
+    s=render(s,id,site,0)?
+    if (nl) s.code+="    if (fputc('\\n',stdout)==EOF || fflush(stdout)==EOF) ku_n_fail(\"output write failed\");\n"
+    return Constant(s,"null","ku_n_null()","null",site)
+}
+
+fn same(&s:Lowering,left:int,right:int,depth:int):str! {
+    if (depth>32) fail "comparison nesting limit exceeded"
+    x=s.pool[left].clone()
+    y=s.pool[right].clone()
+    if (x.function>=0 || y.function>=0 || x.form=="display" || y.form=="display") fail "unsupported equality"
+    if (x.form=="json" || y.form=="json") fail "JSON equality needs structural comparison"
+    if (x.form=="enum" && (y.form!="enum" || x.literal!=y.literal)) return ok("false")
+    if (x.expr!="" && y.expr!="") return ok("ku_n_truth(ku_n_eq("+x.expr+","+y.expr+"))")
+    if (x.form!=y.form || x.ids.len()!=y.ids.len()) return ok("false")
+    if (x.keys.len()!=y.keys.len()) return ok("false")
+    for k in x.keys.len() { if (x.keys[k]!=y.keys[k]) return ok("false") }
+    expr="true"
+    for i in x.ids.len() {
+        expr+=" && "+same(s,x.ids[i],y.ids[i],depth+1)?
+        if (expr.byte_len()>65536) fail "comparison too large"
+    }
+    return ok("("+expr+")")
+}
+
+fn Combine(s:Lowering,left:int,right:int,op:str,site:int):Lowering! {
+    x=s.pool[left].clone()
+    y=s.pool[right].clone()
+    if (op=="==" || op=="!=") {
+        eq=same(s,left,right,0)?
+        negate=""
+        if (op=="!=") negate="!"
+        result=Fresh("bool")
+        result.expr="ku_n_b("+negate+"("+eq+"))"
+        if (x.form=="null" || y.form=="null") {
+            result.fixed=true
+            result.literal=str((x.form==y.form)==(op=="=="))
+        } else if (x.form=="int" && y.form=="int" && x.fixed && y.fixed &&
+        (x.ty=="int" || x.ty=="KuValue") && (y.ty=="int" || y.ty=="KuValue")) {
+            // Integer leaf spellings are canonical. Keep both operands
+            // and the equality operation in C, even for a known branch.
+            result.fixed=true
+            result.literal=str((x.literal==y.literal)==(op=="=="))
+        }
+        return Leaf(s,result,site)
+    }
+    if (op=="+" && x.ty=="str" && y.ty=="str" && x.fixed && y.fixed) return Text(s,x.literal+y.literal,site)
+    if (op=="+" && x.ty=="str" && y.ty=="str") {
+        text=Fresh("str")
+        text.form="display"
+        text.ids=[left,right]
+        return Put(s,text,site)
+    }
+    if (x.expr=="" || y.expr=="") fail "expected scalar operands"
+    for a in [x.ty.clone(),y.ty.clone()] { if (!Fits("int|float",a)) fail "non-numeric operand" }
+    ty=BinaryType(op,x.ty,y.ty)?
+    v=Fresh(ty)
+    v.expr="ku_n_"+Operation(op)?+"("+x.expr+","+y.expr+")"
+    return Leaf(s,v,site)
+}

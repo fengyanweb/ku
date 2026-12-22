@@ -1,0 +1,26 @@
+// Isolated checked factory image for the external-loop test. No service
+// listener or application main is produced here.
+import { ProductTree } from "./products_read.ku"
+import { PgServiceFacts } from "./pg_service.ku"
+import { PgParents } from "./pg_tree.ku"
+import { ServiceRoutePlan } from "./service_routes.ku"
+import { PgHost, PgDispatch, PgBridge } from "./pg_host.ku"
+import { PortRecords } from "./port_layout.ku"
+import { PgAsyncCode } from "./pg_async.ku"
+
+fn main():null! {
+    ops=ProductTree("declared.ir",true,true)?
+    up=PgParents(ops)?
+    facts=PgServiceFacts(ops)?
+    if (facts.len()==0 || facts[0].action!="client") fail "missing client for PG test"
+    plan=ServiceRoutePlan(ops,up,facts[0].procedure,facts[0].binding)?
+    image=PgAsyncCode(ops)?
+    code="#include <pg-base.h>\n"+PortRecords(ops)?
+    code+=PgHost(ops,image.task,image.prototypes)?
+    code+="\n#include <http-adapter.h>\n#include <contains.h>\n"
+    code+=image.code.clone()
+    code+=PgDispatch(image.cases)?
+    code+=PgBridge(plan.handlers,plan.masks)?
+    print(code)
+    return ok(null)
+}

@@ -27,9 +27,66 @@ fn enum_name(ty: &IrType) -> Option<&str> {
     })
 }
 
+// Register a distinct tagged payload only when a Task actually returns
+// an optional leaf. Its value and error are moved by the existing typed
+// Result operations, including active string ownership.
+fn nullable_name(ty: &IrType) -> Option<&'static str> {
+    let inner = match ty {
+        IrType::Result(inner) => inner.as_ref(),
+        ty => ty,
+    };
+    let IrType::Nullable(leaf) = inner else {
+        return None;
+    };
+    match leaf.as_ref() {
+        IrType::Int => Some("optional_int"),
+        IrType::Str => Some("optional_str"),
+        IrType::Bool => Some("optional_bool"),
+        IrType::Null => Some("optional_null"),
+        _ => None,
+    }
+}
+
+fn row_name(ty: &IrType) -> Option<Cow<'static, str>> {
+    let ty = match ty {
+        IrType::Result(inner) => inner.as_ref(),
+        _ => ty,
+    };
+    if crate::ir::task::local_layers(ty) || crate::ir::task::float_array(ty) {
+        return super::super::c_type_suffix(ty).ok().map(Cow::Owned);
+    }
+    let IrType::Array(row) = ty else {
+        return None;
+    };
+    let IrType::Array(leaf) = row.as_ref() else {
+        return None;
+    };
+    match leaf.as_ref() {
+        IrType::Int => Some(Cow::Borrowed("rows_int")),
+        IrType::Bool => Some(Cow::Borrowed("rows_bool")),
+        IrType::Str => Some(Cow::Borrowed("rows_str")),
+        _ => None,
+    }
+}
+
+// No fixed ABI addition: the double lives in the existing result union only
+// when the program has a producer. Its kind follows all prior outcome kinds.
+fn floating(ty: &IrType) -> bool {
+    matches!(ty, IrType::Result(t) if **t == IrType::Float) || *ty == IrType::Float
+}
+
 pub(super) fn nominal_kind_symbol(ty: &IrType) -> Option<String> {
+    if floating(ty) {
+        return Some("KU_TASK_OUTCOME_KIND_FLOAT".into());
+    }
     if let Some(name) = record_name(ty) {
         return Some(format!("KU_TASK_OUTCOME_KIND_{}", c_ident(name)));
+    }
+    if let Some(name) = nullable_name(ty)
+        .map(Cow::Borrowed)
+        .or_else(|| row_name(ty))
+    {
+        return Some(format!("KU_TASK_OUTCOME_KIND_{name}"));
     }
     enum_name(ty).map(|name| format!("KU_TASK_OUTCOME_KIND_ENUM_{}", c_ident(name)))
 }
@@ -41,8 +98,15 @@ pub(super) fn field(ty: &IrType) -> KuResult<Cow<'static, str>> {
     if let Some(name) = enum_name(ty) {
         return Ok(Cow::Owned(format!("enum_{}", c_ident(name))));
     }
+    if let Some(name) = nullable_name(ty)
+        .map(Cow::Borrowed)
+        .or_else(|| row_name(ty))
+    {
+        return Ok(name);
+    }
     let primitive = match ty {
         IrType::Result(inner) => return field(inner),
+        IrType::Float => "floating",
         IrType::Int => "integer",
         IrType::Bool => "boolean",
         IrType::Null => "null_value",
@@ -70,8 +134,18 @@ impl<'a> OutcomeKinds<'a> {
         // function precedes a record-returning function.
         let declarations = tasks.functions.iter().map(|function| &function.result);
         let records = declarations.clone().filter(|ty| record_name(ty).is_some());
-        let enums = declarations.filter(|ty| enum_name(ty).is_some());
-        for result in records.chain(enums) {
+        let enums = declarations.clone().filter(|ty| enum_name(ty).is_some());
+        let optionals = declarations
+            .clone()
+            .filter(|ty| nullable_name(ty).is_some());
+        let doubles = declarations.clone().filter(|ty| floating(ty));
+        let rows = declarations.filter(|ty| row_name(ty).is_some());
+        for result in records
+            .chain(enums)
+            .chain(optionals)
+            .chain(rows)
+            .chain(doubles)
+        {
             if !results.contains(&result) {
                 results.push(result);
             }
@@ -84,7 +158,12 @@ impl<'a> OutcomeKinds<'a> {
     }
 
     pub(super) fn kind(&self, ty: &IrType) -> KuResult<u32> {
-        if record_name(ty).is_some() || enum_name(ty).is_some() {
+        if floating(ty)
+            || record_name(ty).is_some()
+            || enum_name(ty).is_some()
+            || nullable_name(ty).is_some()
+            || row_name(ty).is_some()
+        {
             let index = self
                 .results
                 .iter()
@@ -112,7 +191,11 @@ impl<'a> OutcomeKinds<'a> {
         let mut empty = String::new();
         let mut drop = String::new();
         let mut failure = String::new();
-        let has_records = self.results.iter().any(|ty| record_name(ty).is_some());
+        // Option<str> may also exceed the fixed scalar outcome size.
+        let has_records = self
+            .results
+            .iter()
+            .any(|ty| record_name(ty).is_some() || nullable_name(ty).is_some());
         if has_records {
             out.push_str("#define KU_TASK_RECORD_OUTCOMES 1\n");
         }
@@ -261,6 +344,7 @@ pub(super) fn empty_expr(layouts: &IrLayoutTable, ty: &IrType, place: &str) -> K
         ty => ty,
     };
     if record_name(ty).is_some()
+        || nullable_name(ty).is_some()
         || crate::ir::task::enum_int_layout(layouts, payload).is_some()
         || crate::ir::task::enum_str_layout(layouts, payload).is_some()
     {

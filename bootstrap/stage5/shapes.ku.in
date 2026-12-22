@@ -1,0 +1,543 @@
+
+// Closed object literals in straight-line code become local, compiler-named
+// structs. Keep the source tree and its move / explicit clone sites intact.
+// A positive tag is a representative ObjectLiteral NodeId; negative tags
+// denote scalar fields. Zero means no statically known shape.
+fn RejectClosedObject(code: str, message: str): null! {
+    return rejectParseOutput(code, message)
+}
+
+fn ClosedNode(&source: Node, kind: str, text: str, first: int, count: int): Node {
+    return Node { kind: kind, text: text, int_value: source.int_value,
+        line: source.line, column: source.column, offset: source.offset,
+        end_line: source.end_line, end_column: source.end_column, end_offset: source.end_offset,
+        first_edge: first, edge_count: count }
+}
+
+fn ClosedName(tag: int): str {
+    if (tag == 0 - 1) { return "int" }
+    if (tag == 0 - 2) { return "bool" }
+    if (tag == 0 - 3) { return "str" }
+    return "KuShape" + str(tag)
+}
+
+fn ClosedCandidate(&nodes: [Node], i: int): bool {
+    // Fail takes the existing Error record. Its object and field nodes must
+    // still be recognized by the dedicated error initializer.
+    return nodes[i].kind == "ObjectLiteral" && i + 1 < nodes.len() && nodes[i + 1].kind != "Fail"
+        && nodes[i + 1].kind != "ObjectDestructureAssign"
+}
+
+fn closedIndex(&names: [str], start: int, &name: str): int {
+    found = 0
+    i = 0
+    while (i < names.len()) {
+        if (i >= start && names[i] == name) { found = i + 1 }
+        i = i + 1
+    }
+    return found
+}
+
+fn closedField(&nodes: [Node], &edges: [int], &tags: [int], id: int, &key: str): int! {
+    base = nodes[id - 1].first_edge
+    end = nodes[id - 1].edge_count
+    i = 0
+    while (i < end) {
+        field = nodes[edges[base + i] - 1].clone()
+        if (field.text == key) { return ok(tags[edges[field.first_edge] - 1]) }
+        i = i + 1
+    }
+    RejectClosedObject("shape_member", "unknown closed object field")?
+    return ok(0)
+}
+
+fn closedKey(&nodes: [Node], &edges: [int], &tags: [int], &node: Node): str! {
+    signature = ""
+    seen: [str] = []
+    base = node.first_edge
+    end = node.edge_count
+    i = 0
+    if (i == end) { RejectClosedObject("shape_empty", "empty object has no fixed layout")? }
+    while (i < end) {
+        field = nodes[edges[base + i] - 1].clone()
+        if (field.kind != "ObjectLiteralField" || field.edge_count != 1 || field.text == "clone" ||
+            closedIndex(seen, 0, field.text) != 0) {
+            RejectClosedObject("shape_key", "expected distinct static object keys")?
+        }
+        child = edges[field.first_edge] - 1
+        tag = tags[child]
+        if (tag == 0 || (tag > 0 && nodes[child].kind != "ObjectLiteral")) {
+            RejectClosedObject("shape_value", "object field must be a scalar or nested literal")?
+        }
+        name = field.text.clone()
+        signature += str(name.byte_len()) + ":" + name + ":" + str(tag) + ";"
+        seen = seen.push(field.text)
+        i = i + 1
+    }
+    return ok(signature)
+}
+
+// Return the outermost index of an assignment place. A read, including
+// any checked read, is not a place and must retain its lookup semantics.
+fn ClosedWrite(&nodes: [Node], &edges: [int], index: int): int {
+    place = index
+    i = 0
+    while (i < nodes.len()) {
+        if (i >= index && nodes[i].edge_count == 2 && edges[nodes[i].first_edge] == place) {
+            if (nodes[i].kind == "AssignTarget") { return place }
+            if (nodes[i].kind == "Index") { place = i + 1 }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// Only consume a literal or an unchanged, still-live literal binding.
+// Any intervening reference could have moved or modified that binding.
+fn ClosedLiteralKey(&nodes: [Node], &edges: [int], id: int): str! {
+    key = nodes[id - 1].clone()
+    if (key.kind == "String") { return ok(key.text) }
+    literal = 0
+    if (key.kind == "Variable") {
+        i = 0
+        end = id - 1
+        while (i < end) {
+            if (nodes[i].kind == "Function" || nodes[i].kind == "AsyncFunction") { literal = 0 }
+            if (nodes[i].text == key.text) {
+                literal = 0
+                if (nodes[i].kind == "Assign" && nodes[i].edge_count == 1) {
+                    child = edges[nodes[i].first_edge]
+                    if (nodes[child - 1].kind == "String") { literal = child }
+                }
+            }
+            i = i + 1
+        }
+    }
+    if (literal == 0) { RejectClosedObject("shape_key", "object index requires a proven literal key")? }
+    return ok(nodes[literal - 1].text.clone())
+}
+
+// A successful object lookup yields a KuValue, not a nominal struct.
+// A bound projection may only feed another checked lookup. In particular,
+// never make member syntax, assignment through the view, or a move legal.
+fn closedLookupUse(&nodes: [Node], &edges: [int], pos: int): bool {
+    if (pos + 3 >= nodes.len()) { return false }
+    return nodes[pos + 2].kind == "Index" && nodes[pos + 2].edge_count == 2 &&
+        edges[nodes[pos + 2].first_edge] == pos + 1 && nodes[pos + 3].kind == "TryUnwrap"
+}
+
+// The key was proven present by closedField. The projection is total only
+// for the exact int tag, or a value-copy chain of single int members whose
+// *every* use is checked below. Reject rather than erase any fallible cast,
+// missing key, other error expression or use outside a result function.
+fn closedRead(&nodes: [Node], &edges: [int], &tags: [int], pos: int, tag: int): int! {
+    if (pos + 1 >= nodes.len() || nodes[pos + 1].kind != "TryUnwrap" || nodes[pos + 1].edge_count != 1) {
+        RejectClosedObject("shape_read", "object lookup needs checked dynamic semantics")?
+    }
+    end = pos + 4
+    variable = ""
+    if (tag > 0) {
+        shape = tag
+        depth = 0
+        while (depth < nodes.len() && shape > 0) {
+            if (nodes[shape - 1].edge_count != 1) {
+                RejectClosedObject("shape_owner", "object lookup would need a managed value")?
+            }
+            field = edges[nodes[shape - 1].first_edge] - 1
+            shape = tags[edges[nodes[field].first_edge] - 1]
+            depth = depth + 1
+        }
+        if (shape != 0 - 1 || pos + 2 >= nodes.len()) {
+            RejectClosedObject("shape_read", "object lookup requires known int storage")?
+        }
+        if (nodes[pos + 2].kind == "Assign" && nodes[pos + 2].edge_count == 1) {
+            variable = nodes[pos + 2].text.clone()
+        } else if (!closedLookupUse(nodes, edges, pos + 1)) {
+            RejectClosedObject("shape_view", "KuValue may only feed another checked lookup")?
+        }
+        end = pos + 1
+    } else if (tag != 0 - 1 || end >= nodes.len() ||
+               nodes[pos + 2].kind != "Field" || nodes[pos + 2].text != "as_int" || nodes[pos + 2].edge_count != 1 ||
+               nodes[pos + 3].kind != "Call" || nodes[pos + 3].edge_count != 1 ||
+               nodes[end].kind != "TryUnwrap" || nodes[end].edge_count != 1) {
+        RejectClosedObject("shape_cast", "object lookup requires a proven checked int conversion")?
+    }
+    result = false
+    i = 0
+    while (i < nodes.len()) {
+        if (i > end) {
+            if (nodes[i].kind == "AsyncFunction" || nodes[i].kind == "FunctionExpr") {
+                RejectClosedObject("shape_context", "checked lookup cannot cross a suspension or capture")?
+            }
+            if (nodes[i].kind == "Function") {
+                if (FirstSubtreeNode(nodes, edges, i + 1) > pos + 1) {
+                    RejectClosedObject("shape_context", "checked lookup crosses a nested function")?
+                }
+                result = CheckedResultNode(nodes, edges, i)
+                if (!result) { RejectClosedObject("shape_context", "checked lookup requires a result function")? }
+                return ok(end - pos)
+            }
+            if (variable != "" && i > pos + 2 && nodes[i].text == variable) {
+                if (nodes[i].kind == "Assign" || (nodes[i].kind == "Variable" && !closedLookupUse(nodes, edges, i))) {
+                    RejectClosedObject("shape_view", "KuValue may only feed another checked lookup")?
+                }
+            }
+        }
+        i = i + 1
+    }
+    RejectClosedObject("shape_context", "no synchronous result function for checked lookup")?
+    return ok(0)
+}
+
+// Keep user-visible objects out of dynamic indexing, reflection, calls,
+// captures, cross-scope state and return values. The typed backend still
+// validates the original expressions and owns every move and destructor.
+fn ClosedTags(&nodes: [Node], &edges: [int]): [int]! {
+    tags: [int] = []
+    shapes: [str] = []
+    ids: [int] = []
+    symbols: [str] = []
+    bindings: [int] = []
+    start = 0
+    complex = false
+    active = false
+    checked = 0
+    checked_type = 0
+    i = 0
+    while (i < nodes.len()) {
+        node = nodes[i].clone()
+        kind = node.kind.clone()
+        if (node.text.starts_with("KuShape") && kind != "String") {
+            RejectClosedObject("shape_conflict", "object type would conflict with a source name")?
+        }
+        first = node.first_edge
+        count = node.edge_count
+        source = 0
+        if (count > 0) { source = tags[edges[first] - 1] }
+        tag = 0
+        if (checked > 0) {
+            tag = checked_type
+            checked = checked - 1
+        } else if (kind == "Int") { tag = 0 - 1 }
+        else if (kind == "Bool") { tag = 0 - 2 }
+        else if (kind == "String") { tag = 0 - 3 }
+        else if (count > 0 && ClosedCandidate(nodes, i)) {
+            active = true
+            key = closedKey(nodes, edges, tags, node)?
+            found = closedIndex(shapes, 0, key)
+            if (found > 0) { tag = ids[found - 1] }
+            else {
+                tag = i + 1
+                shapes = shapes.push(key)
+                ids = ids.push(tag)
+            }
+        } else if (kind == "Variable") {
+            found = closedIndex(symbols, start, node.text)
+            if (found > 0) { tag = bindings[found - 1] }
+            if (tag == 0 - 4) { RejectClosedObject("shape_moved", "use of moved object")? }
+        } else if (kind == "Assign" && count == 1) {
+            found = closedIndex(symbols, start, node.text)
+            if (found > 0 && (source > 0 || bindings[found - 1] > 0) && bindings[found - 1] != source) {
+                RejectClosedObject("shape_change", "object assignment changes its static layout")?
+            }
+            // Even a record containing only Copy fields was an owned
+            // object before lowering. The struct backend cannot infer this.
+            if (source > 0 && nodes[edges[first] - 1].kind == "Variable") {
+                symbols = symbols.push(nodes[edges[first] - 1].text.clone())
+                bindings = bindings.push(0 - 4)
+            }
+            symbols = symbols.push(node.text.clone())
+            bindings = bindings.push(source)
+        } else if (kind == "Index" && count == 2 && source > 0) {
+            key = ClosedLiteralKey(nodes, edges, edges[first + 1])?
+            tag = closedField(nodes, edges, tags, source, key)?
+            if (ClosedWrite(nodes, edges, i + 1) == 0) {
+                checked = closedRead(nodes, edges, tags, i, tag)?
+                checked_type = tag
+            }
+        } else if (kind == "AssignTarget" && count == 2 && source != 0 &&
+                   nodes[edges[first] - 1].kind == "Index") {
+            rhs = edges[first + 1] - 1
+            if (tags[rhs] != source || (source > 0 && nodes[rhs].kind != "ObjectLiteral")) {
+                RejectClosedObject("shape_change", "object write must preserve the field layout")?
+            }
+        } else if (kind == "Field" && count == 1 && source > 0) {
+            if (node.text == "clone" && i + 1 < nodes.len() && nodes[i + 1].kind == "Call" && nodes[i + 1].edge_count == 1) {
+                tag = source
+            } else {
+                tag = closedField(nodes, edges, tags, source, node.text)?
+            }
+        } else if (kind == "Call" && count == 1 && source > 0 &&
+                   nodes[edges[first] - 1].kind == "Field" && nodes[edges[first] - 1].text == "clone") {
+            tag = source
+        } else if (kind == "Function" || kind == "AsyncFunction") {
+            if (active && complex) { RejectClosedObject("shape_scope", "object crosses unsupported control flow")? }
+            active = false
+            complex = false
+            start = symbols.len()
+        } else if (kind != "ObjectLiteralField") {
+            if (kind == "FunctionExpr" || kind == "If" || kind == "While" || kind == "For" ||
+                kind == "Try" || kind == "Match" || kind == "ObjectDestructureAssign" || kind == "VarDecl") {
+                complex = true
+            }
+            j = 0
+            while (j < count) {
+                if (tags[edges[first + j] - 1] > 0) {
+                    RejectClosedObject("shape_escape", "object needs dynamic operations or escapes its local scope")?
+                }
+                j = j + 1
+            }
+        }
+        tags = tags.push(tag)
+        i = i + 1
+    }
+    return ok(tags)
+}
+
+fn CheckedResultNode(&nodes: [Node], &edges: [int], index: int): bool {
+    count = nodes[index].edge_count
+    for j in count {
+        if (nodes[edges[nodes[index].first_edge + j] - 1].kind == "TypeResult") { return true }
+    }
+    return false
+}
+
+// The parent table is built only for modules containing an empty object.
+// All child IDs were already validated as a bounded postorder tree.
+fn DictionaryParents(&nodes: [Node], &edges: [int]): [int] {
+    parents: [int] = []
+    i = 0
+    while (i < nodes.len()) {
+        parents = parents.push(0)
+        limit = nodes[i].edge_count
+        first = nodes[i].first_edge
+        j = 0
+        while (j < limit) {
+            parents[edges[first + j] - 1] = i
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return parents
+}
+
+fn LowerClosedObjects(input: ParseOutput): ParseOutput! {
+    checked = ValidateParseOutput(input)?
+    arena = checked.arena
+    nodes = arena.nodes
+    edges = arena.edges
+    root = nodes.len() - 1
+    active = false
+    parents: [int] = []
+    budget = 0
+    scan = 0
+    while (scan < root) {
+        if (ClosedCandidate(nodes, scan)) {
+            if (nodes[scan].edge_count > 0) { active = true }
+            else {
+                if (parents.len() == 0) { parents = DictionaryParents(nodes, edges) }
+                budget = budget + parents[parents[scan]] - scan
+                if (budget > 16384 || !dictionaryCandidate(nodes, edges, parents, scan)) {
+                    RejectClosedObject("shape_empty", "empty object has no fixed layout")?
+                }
+            }
+        }
+        scan = scan + 1
+    }
+    if (!active) {
+        return ok(ParseOutput { arena: Arena { nodes: nodes, edges: edges }, root: root + 1 })
+    }
+    tags = ClosedTags(nodes, edges)?
+    output: [Node] = []
+    links: [int] = []
+    declarations: [int] = []
+    fields: [int] = []
+    i = 0
+    while (i < root) {
+        if (nodes[i].edge_count > 0 && ClosedCandidate(nodes, i)) {
+            literal = nodes[i].clone()
+            make = tags[i] == i + 1
+            if (make && output.len() + 2 * literal.edge_count + 1 > 4096 - nodes.len()) {
+                RejectClosedObject("shape_limit", "object declarations exceed the AST budget")?
+            }
+            j = 0
+            while (j < literal.edge_count) {
+                id = edges[literal.first_edge + j]
+                fields = fields.push(id)
+                if (make) {
+                    field = nodes[id - 1].clone()
+                    // An owned record would consume a string projection on
+                    // a by-value call. Dynamic fields remain readable.
+                    if (tags[edges[field.first_edge] - 1] == 0 - 3) {
+                        return ok(ParseOutput { arena: Arena { nodes: nodes, edges: edges }, root: root + 1 })
+                    }
+                    ty = ClosedName(tags[edges[field.first_edge] - 1])
+                    output = output.push(ClosedNode(field, "TypeName", ty, links.len(), 0))
+                    output = output.push(ClosedNode(field, "StructField", field.text.clone(), links.len(), 1))
+                    links = links.push(output.len() - 1)
+                }
+                j = j + 1
+            }
+            if (make) {
+                output = output.push(ClosedNode(literal, "Struct", ClosedName(i + 1), links.len(), j))
+                declarations = declarations.push(output.len())
+                k = 0
+                while (k < literal.edge_count) {
+                    links = links.push(output.len() - 2 * (j - k) + 1)
+                    k = k + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    remap: [int] = []
+    wrappers = 0
+    proven = 0
+    pos = 0
+    while (pos < nodes.len()) {
+        node = nodes[pos].clone()
+        skip = pos < root && nodes[pos + 1].kind == "Index" && tags[pos + 1] != 0
+        if (proven > 0) {
+            proven = proven - 1
+            skip = true
+        }
+        if (wrappers > 0 && (node.kind == "ObjectLiteralField" || node.kind == "ObjectLiteral")) {
+            wrappers = wrappers - 1
+            skip = true
+        }
+        if (!skip) {
+            kind = node.kind.clone()
+            text = node.text.clone()
+            if (node.edge_count > 0 && ClosedCandidate(nodes, pos)) { kind = "StructLiteral" text = ClosedName(tags[pos]) }
+            if (kind == "ObjectLiteralField") {
+                k = 0
+                while (k < fields.len()) {
+                    if (fields[k] == pos + 1) { kind = "StructLiteralField" }
+                    k = k + 1
+                }
+            }
+            count = node.edge_count
+            indexed = kind == "Index" && tags[pos] != 0
+            if (indexed) {
+                kind = "Field"
+                text = ClosedLiteralKey(nodes, edges, edges[node.first_edge + 1])?
+                count = 1
+            }
+            first = links.len()
+            if (pos == root) {
+                d = 0
+                while (d < declarations.len()) { links = links.push(declarations[d]) d = d + 1 }
+            }
+            j = 0
+            while (j < count) {
+                links = links.push(remap[edges[node.first_edge + j] - 1])
+                j = j + 1
+            }
+            output = output.push(ClosedNode(node, kind, text, first, links.len() - first))
+            // Replacing a same-shape chain of singleton records with a
+            // literal scalar leaf has exactly one observable store. There
+            // are no owned fields to destroy, calls or fallible RHS steps.
+            place = 0
+            if (indexed) { place = ClosedWrite(nodes, edges, pos + 1) }
+            if (indexed && place == 0) {
+                // Only the exact postfix nodes proven total by closedRead.
+                proven = 1
+                if (tags[pos] < 0) { proven = 4 }
+            } else if (indexed && tags[pos] > 0 && place == pos + 1) {
+                shape = tags[pos]
+                depth = 0
+                while (depth < nodes.len() && shape > 0) {
+                    if (nodes[shape - 1].edge_count != 1) {
+                        RejectClosedObject("shape_owner", "record replacement requires a single scalar leaf")?
+                    }
+                    field = nodes[edges[nodes[shape - 1].first_edge] - 1].clone()
+                    old = output.len()
+                    output = output.push(ClosedNode(node, "Field", field.text.clone(), links.len(), 1))
+                    links = links.push(old)
+                    shape = tags[edges[field.first_edge] - 1]
+                    depth = depth + 1
+                }
+                if ((shape != 0 - 1 && shape != 0 - 2) ||
+                    (nodes[pos + 1].kind != "Int" && nodes[pos + 1].kind != "Bool")) {
+                    RejectClosedObject("shape_owner", "record replacement requires a literal int or bool")?
+                }
+                wrappers = 2 * depth
+            }
+        }
+        remap = remap.push(output.len())
+        pos = pos + 1
+    }
+    final_root = output.len()
+    return ValidateParseOutput(ParseOutput { arena: Arena { nodes: output, edges: links }, root: final_root })
+}
+
+// This is only a candidate filter. The linked pass must still prove the
+// key and value types, liveness, scope, mutability and owner identity.
+fn dictionaryCandidate(&nodes: [Node], &edges: [int], &parents: [int], literal: int): bool {
+    binding = parents[literal]
+    if (nodes[binding].kind != "Assign" || nodes[binding].edge_count != 1) { return false }
+    end = parents[binding]
+    // Keep the use scan lexical. Only cross statement regions when
+    // proving that the containing function can report allocation errors.
+    owner = end
+    for level in 32 {
+        if (nodes[owner].kind != "If" && nodes[owner].kind != "For" && nodes[owner].kind != "While") { break }
+        owner = parents[owner]
+    }
+    // A runtime table can fail to grow. Keep plain helpers on the
+    // existing closed-value proof, which needs no runtime storage.
+    if (nodes[owner].kind != "Function" || !CheckedResultNode(nodes, edges, owner)) { return false }
+    name = nodes[binding].text.clone()
+    read = false
+    written = false
+    i = binding + 1
+    while (i < end) {
+        n = nodes[i].clone()
+        if (n.kind == "Function" || n.kind == "FunctionExpr" || n.kind == "AsyncFunction") { return false }
+        if (n.text == name && (n.kind == "Assign" || n.kind == "VarDecl" || n.kind == "For")) { return false }
+        if (n.kind == "Variable" && n.text == name) {
+            p = parents[i]
+            q = parents[p]
+            if (nodes[p].kind == "Index" && nodes[p].edge_count == 2 && edges[nodes[p].first_edge] == i + 1
+                && nodes[q].kind == "AssignTarget" && nodes[q].edge_count == 2 && edges[nodes[q].first_edge] == p + 1) {
+                rhs = nodes[edges[nodes[q].first_edge + 1] - 1].clone()
+                // Linked lowering checks the exact method receiver, type and liveness.
+                if (rhs.kind != "Int" && rhs.kind != "Variable" &&
+                    (rhs.kind != "Call" || rhs.edge_count != 1 || nodes[edges[rhs.first_edge] - 1].text != "len")) { return false }
+                written = true
+            } else {
+                if (nodes[p].kind != "Field" || nodes[p].text != "get_or" || nodes[q].kind != "Call"
+                    || nodes[q].edge_count != 3 || edges[nodes[q].first_edge] != p + 1) { return false }
+                value = q
+                method = parents[q]
+                if (nodes[method].kind == "Field") {
+                    call = parents[method]
+                    value = parents[call]
+                    if (nodes[method].text != "as_int" || nodes[method].edge_count != 1 ||
+                        nodes[call].kind != "Call" || nodes[call].edge_count != 1 ||
+                        nodes[value].kind != "TryUnwrap" || nodes[value].edge_count != 1) { return false }
+                }
+                binary = parents[value]
+                if (q == value || nodes[binary].kind != "Assign" || nodes[binary].edge_count != 1) {
+                    if (nodes[binary].kind != "Binary" || edges[nodes[binary].first_edge] != value + 1 ||
+                        (nodes[binary].text != "==" && nodes[binary].text != "!=")) { return false }
+                    // Follow only short-circuit boolean edges to this if's condition.
+                    // Do not admit lookups inside calls, branches or stored bools.
+                    guard = parents[binary]
+                    steps = 0
+                    while (steps < 32) {
+                        if (nodes[guard].kind != "Binary") { break }
+                        if (nodes[guard].text != "&&" && nodes[guard].text != "||") { return false }
+                        binary = guard
+                        guard = parents[binary]
+                        steps = steps + 1
+                    }
+                    if (nodes[guard].kind != "If" || edges[nodes[guard].first_edge] != binary + 1) { return false }
+                }
+                read = true
+            }
+        }
+        i = i + 1
+    }
+    return read && written
+}

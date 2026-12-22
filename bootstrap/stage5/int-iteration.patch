@@ -1,0 +1,82 @@
+--- a/bootstrap/semantics/linked_owner_assignment_c.ku
++++ b/bootstrap/semantics/linked_owner_assignment_c.ku
+@@ -1,5 +1,5 @@
+ import { RangeStride } from "./scalar_int_c.ku"
+ import { CheckLinkedLocalInitializer, LinkedLocalCaptures, ReadLinkedParameterCaptures, RetainLinkedField } from "./linked_nullable_reader_c.ku"
+-import { RejectLocalCapture, RequireLinkedMutableBinding } from "./call_contracts.ku"
++import { RejectLocalCapture } from "./call_contracts.ku"
+ import { ContainsIndex } from "./struct_projection_c.ku"
+ import { TypeNameBinding } from "./type_names.ku"
+@@ -16,5 +16,5 @@
+ import { FinishLinkedFunctionC } from "./guarded_struct_c.ku"
+ import { ReadOwnedArrayPushArgument } from "./struct_array_c.ku"
+-import { CloneLinkedStringArray } from "./struct_string_calls.ku"
++import { CloneLinkedIntArray, CloneLinkedStringArray } from "./struct_string_calls.ku"
+ import { CloneLinkedRecordArray } from "./linked_null_read_c.ku"
+ import { LowerLinkedExpectedValue, LowerLinkedNullValue } from "./linked_null_values_c.ku"
+@@ -116,7 +116,8 @@
+     owner = input.value.clone()
+     strings = owner.ty.declaration_kind == "OwnedStringArray"
+-    if ((!LinkedNullOwnedArray(owner.ty) && !strings) || owner.borrowed || owner.slot == 0 ||
++    integers = LinkedNullIntArrayOwner(owner.ty)
++    if ((!LinkedNullOwnedArray(owner.ty) && !strings && !integers) || owner.borrowed || owner.slot == 0 ||
+         LinkedMemberUnavailable(input.state, owner, true)) {
+-        RejectLayout("linked_record_for_source", "expected a live owned record or string array", at)?
++        RejectLayout("linked_record_for_source", "expected a live owned record, integer or string array", at)?
+     }
+     if (owner.slot <= before || owner.member_path != "" || input.state.slots[owner.slot - 1].binding != "") {
+@@ -124,4 +125,5 @@
+         // elements out of its independent snapshot, as for a fresh result.
+         if (strings) { input = CloneLinkedStringArray(project, input, id)? }
++        else if (integers) { input = CloneLinkedIntArray(project, input, "a" + str(id))? }
+         else { input = CloneLinkedRecordArray(project, input, id)? }
+         owner = input.value.clone()
+@@ -141,5 +143,6 @@
+         + owner.text + ".len; ++" + index + ") {\n"
+         + "    " + item.value.text + " = " + element.clone() + ";\n"
+-        + "    " + element + " = (" + LinkedNullCType(ty)? + "){0};\n"
++    // Integer items are Copy. Only owning elements need their source cleared.
++    if (!integers) { item.state.code += "    " + element + " = (" + LinkedNullCType(ty)? + "){0};\n" }
+     return ok(LinkedForLoop { state: item.state, outer: outer, before: before, direct_break: true })
+ }
+@@ -379,8 +382,4 @@
+ }
+
+-fn RequireCursor(&state: LinkedNullState, i: int, &step: Node): null! {
+-    return RequireLinkedMutableBinding(state.slots[i].binding, state.slots[i].source_parameter, DeclarationSpan(step))
+-}
+-
+ struct LinkedCursor {
+     index: int
+--- a/bootstrap/semantics/project_manifest.ku
++++ b/bootstrap/semantics/project_manifest.ku
+@@ -3,5 +3,5 @@
+ import { DeclarationSpan } from "./names.ku"
+ import { LinkedChildKindIs } from "./link_plan_json_c.ku"
+-import { RequireLinkedMutableName } from "./call_contracts.ku"
++import { RequireLinkedMutableBinding, RequireLinkedMutableName } from "./call_contracts.ku"
+ import { LinkedNullBinding, LinkedNullIntArrayOwner, LinkedNullOwnedArray, LinkedNullExpression, LinkedNullState, LinkedReadonlyExpression } from "./link_plan_c.ku"
+ import { LinkedBuiltin, LinkedIntResult, LinkedNullChild, LinkedNullNode, LinkedNullProject, LinkedStringResult } from "./linked_null_types_c.ku"
+@@ -307,4 +307,8 @@
+ }
+
++fn RequireCursor(&state: LinkedNullState, i: int, &step: Node): null! {
++    return RequireLinkedMutableBinding(state.slots[i].binding, state.slots[i].source_parameter, DeclarationSpan(step))
++}
++
+ fn ArrayOwnerAt(&state: LinkedNullState, slot: int): bool {
+     return LinkedNullIntArrayOwner(state.slots[slot - 1].value.ty)
+--- a/bootstrap/semantics/linked_null_c.ku
++++ b/bootstrap/semantics/linked_null_c.ku
+@@ -1,3 +1,3 @@
+-import { ArrayOwnerAt, BindDictionaryLocal, DictionaryPredicate, SetDictionaryTarget } from "./project_manifest.ku"
++import { ArrayOwnerAt, RequireCursor, BindDictionaryLocal, DictionaryPredicate, SetDictionaryTarget } from "./project_manifest.ku"
+ import { LinkedSlotPrefix } from "./scalar_project_c.ku"
+ import { FinishLinkedOwnedReader, LinkedRetainedViewPlan, PlanLinkedRetainedView, ReadLinkedOwnedReader } from "./linked_nullable_reader_c.ku"
+@@ -18,5 +18,5 @@
+ import { LinkedChildKindIs } from "./link_plan_json_c.ku"
+ import { LowerLinkedNullRead } from "./linked_null_read_c.ku"
+-import { RequireCursor, ResolveLinkedCursor, FinishLinkedAppendThunk, IsLinkedAppendThunk, LowerLinkedArrayAppend, LowerLinkedLocal, LowerLinkedOwnerRebind, LowerLinkedTypedArrayLocal, ReadLinkedAppendThunk } from "./linked_owner_assignment_c.ku"
++import { ResolveLinkedCursor, FinishLinkedAppendThunk, IsLinkedAppendThunk, LowerLinkedArrayAppend, LowerLinkedLocal, LowerLinkedOwnerRebind, LowerLinkedTypedArrayLocal, ReadLinkedAppendThunk } from "./linked_owner_assignment_c.ku"
+ import { ReadLinkedCatchParts } from "./scalar_result_null.ku"
+ import { CountedScope, CheckLinkedFinallyContext, EnterLinkedCatchBeforeFinally, FinishLinkedFinally, LeaveLinkedProtectedScope, LowerLinkedFailure, LowerLinkedStatementCall, OpenLinkedNamedCatch, ReadLinkedWhileCondition, LinkedCountedBreak, IsLinkedDirectBreak, LowerLinkedDirectBreak, LowerLinkedRetainedPair } from "./linked_statement_c.ku"

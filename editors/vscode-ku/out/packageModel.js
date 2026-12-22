@@ -35,6 +35,7 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.MAX_INVENTORY_ENTRIES = exports.MAX_MODULE_BYTES = void 0;
 exports.readPackageText = readPackageText;
+exports.portableRelative = portableRelative;
 exports.discoverProject = discoverProject;
 exports.listProjectDependencies = listProjectDependencies;
 exports.safePackagePath = safePackagePath;

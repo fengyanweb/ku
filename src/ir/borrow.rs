@@ -24,7 +24,7 @@ fn children(expr: &IrExpr) -> Vec<&IrExpr> {
     }
 }
 
-fn check_type(ty: &IrType) -> KuResult<()> {
+pub(super) fn check_type(ty: &IrType) -> KuResult<()> {
     let mut pending = vec![(ty, 0)];
     while let Some((ty, depth)) = pending.pop() {
         if depth > 128 {

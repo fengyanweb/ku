@@ -1,0 +1,68 @@
+--- a/bootstrap/tools/link_c.py
++++ b/bootstrap/tools/link_c.py
+@@ -23,6 +23,7 @@
+ SHA256 = re.compile(r"[a-f0-9]{64}\Z")
+ BOOTSTRAP_STRING_TYPES = {"KuProjectionString", "KuBootstrapString", "KuScalarString"}
+ CALLBACK_TYPES = {
++    "RecordViewVisitor": ("record_view_visitor", "KuBootstrapRecordVisitor_"),
+     "IntPairResultCallback": ("int_pair_result_callback", "KuBootstrapIntPairCallback_"),
+     "IntArrayResultCallback": ("int_array_result_callback", "KuBootstrapIntArrayCallback_"),
+     "IntResultAppendCallback": ("int_result_append_callback", "KuBootstrapIntAppendCallback_"),
+@@ -39,6 +40,7 @@
+     "IntResultAppendCallback": ("KuProjectionString", "KuProjectionString", "int64_t", 0, "KuArrayInt", 1),
+     "IntResultArenaCallback": (0, 1, "bool"),
+ }
++PAIR_CALLBACKS = set(CHECKED_INT_CALLBACK_PARAMETERS) | {"RecordViewVisitor"}
+ CHECKED_INT_CALLBACK_ABI = {CALLBACK_TYPES[kind][0]: parameters
+                            for kind, parameters in CHECKED_INT_CALLBACK_PARAMETERS.items()}
+
+@@ -125,7 +127,7 @@
+     def read(value, where, checked_result=False):
+         fields = "kind source_name source_path node c_type passing"
+         candidate_kind = value.get("kind") if isinstance(value, dict) else None
+-        if (isinstance(candidate_kind, str) and candidate_kind in CHECKED_INT_CALLBACK_PARAMETERS
++        if (isinstance(candidate_kind, str) and candidate_kind in PAIR_CALLBACKS
+                 or candidate_kind == "Struct" and "nominals" in value):
+             fields += " nominals"
+         ref = record(value, fields, where)
+@@ -202,7 +204,7 @@
+             path = module_path(ref["source_path"], f"{where}.source_path")
+             node = node_id(ref["node"], f"{where}.node")
+             kind, prefix = CALLBACK_TYPES[kind_name]
+-            if kind_name in CHECKED_INT_CALLBACK_PARAMETERS:
++            if kind_name in PAIR_CALLBACKS:
+                 if (passing != "value" or checked_result or
+                         not re.fullmatch(rf"{prefix}m[1-9][0-9]*_{node}", c_type)):
+                     raise LinkError(f"{where} requires the typed carrier for {kind_name}")
+@@ -474,7 +476,7 @@
+                 stable = enum(carrier, path, node)
+                 if carrier != ref.c_type:
+                     bind(ref.c_type, CHECKED_RESULT_PREFIX + stable)
+-            elif kind in CHECKED_INT_CALLBACK_ABI:
++            elif kind in CHECKED_INT_CALLBACK_ABI or kind == "record_view_visitor":
+                 for local, (path, node) in zip(ref.callback_nominals, identity):
+                     nominal(local, path, node)
+             elif kind in CALLBACK_PREFIXES:
+@@ -545,7 +547,7 @@
+         lines.extend(check_carrier_layout("KuBootstrapOptionalInt", "ku_bootstrap_optional_int_layout",
+                                          (("is_null", "bool"), ("value", "int64_t")),
+                                          "link-plan C nullable int has a different carrier"))
+-    if any(kind not in {"int_pair_result_callback", "nullable_record_view_reader"} for kind, _, _ in callbacks):
++    if any(kind not in {"int_pair_result_callback", "nullable_record_view_reader", "record_view_visitor"} for kind, _, _ in callbacks):
+         lines.extend(check_carrier_layout("KuLocalAppendFailure", "ku_bootstrap_callback_failure_layout", (
+             ("append_status", "int"), ("out_of_memory", "bool"), ("overflow", "bool"), ("index_failed", "bool"),
+             ("array_error", "const char *"), ("index", "int64_t"), ("length", "size_t"),
+@@ -553,6 +555,13 @@
+     for i, (kind, carrier, nominals) in enumerate(callbacks):
+         entry = f"ku_bootstrap_callback_entry_{i}"
+         expected = f"ku_bootstrap_callback_layout_{i}"
++        if kind == "record_view_visitor":
++            state, element = nominals
++            lines.append(f"typedef KuBootstrapResult_{state} (*{entry})({state}, const KuArray_{element}*, "
++                         f"int64_t, bool, KuProjectionString);")
++            lines.append(f'_Static_assert(_Generic(({carrier})0, {entry}: 1, default: 0), '
++                         f'"link-plan C visitor has a different signature");')
++            continue
+         fields = [("entry", entry), ("environment", "void *")]
+         if kind == "nullable_record_view_reader":
+             nominal = carrier.removeprefix(CALLBACK_TYPES["NullableRecordViewReader"][1])

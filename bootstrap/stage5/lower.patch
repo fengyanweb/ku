@@ -1,0 +1,94 @@
+--- a/bootstrap/semantics/type_names.ku
++++ b/bootstrap/semantics/type_names.ku
+@@ -392,6 +392,9 @@
+ }
+
+ fn ProjectionBuiltinLinkFor(id: int): ProjectionBuiltinLink {
++    if (id == 15) {
++        return ProjectionBuiltinLink { name: "lower", namespace: "string", path: "std/string.ku", symbol: "ku_linked_dep_string_lower" }
++    }
+     if (id == 14) {
+         return ProjectionBuiltinLink { name: "read_dir", namespace: "fs", path: "std/fs.ku", symbol: "ku_linked_dep_fs_read_dir" }
+     }
+--- a/bootstrap/semantics/struct_projection_c.ku
++++ b/bootstrap/semantics/struct_projection_c.ku
+@@ -307,6 +307,7 @@
+ fn ProjectionBuiltinLinkId(&name: str, checked: bool): int {
+     if (!checked) {
+         if (name == "trim") { return 5 }
++        if (name == "lower") { return 15 }
+         return 0
+     }
+     if (name == "read" || name == "try_read") { return 1 }
+--- a/bootstrap/semantics/linked_null_types_c.ku
++++ b/bootstrap/semantics/linked_null_types_c.ku
+@@ -299,7 +299,7 @@
+     binding = LinkedBuiltin(ProjectionBuiltinResultName(id), at)
+     if (id == 8 || id == 14) { binding.declaration_kind = "OwnedStringArray" }
+     return ok(LinkedNullFunction { unit: 0, node: id, symbol: operation.symbol,
+-        parameters: parameters, result: binding, returns_result: id != 5 })
++        parameters: parameters, result: binding, returns_result: id != 5 && id != 15 })
+ }
+
+ fn LinkedNullDependency(&project: LinkedNullProject, from_unit: int, &target: Node, checked: bool): LinkedNullFunction! {
+--- a/bootstrap/semantics/linked_null_read_c.ku
++++ b/bootstrap/semantics/linked_null_read_c.ku
+@@ -1,7 +1,7 @@
+ import { FinishLinkedEnumComparison, HoldLinkedEnumTag, RequireLinkedReadonlyCall } from "./scalar_project_c.ku"
+ import { ResolveLinkedCall } from "./scalar_result_null.ku"
+ import { IsLinkedBuiltinLenCall } from "./link_plan_json_c.ku"
+-import { FinishLinkedLength, FinishLinkedTrim, IsStdArrayQuery, ReadArraySize, ReadArrayItem } from "./scalar_program_c.ku"
++import { FinishLinkedLength, FinishLinkedStringTransform, IsStdArrayQuery, ReadArraySize, ReadArrayItem } from "./scalar_program_c.ku"
+ import { EmitLinkedLogicalBranch } from "./guarded_string_parts.ku"
+ import { AddLinkedNullSlot, CloneLinkedRecord, ReadLinkedUnitEnum, RegisterLinkedNullType, RequireLinkedArrayValidation } from "./linked_parameters_c.ku"
+ import { CheckLinkedAddition, EmitLinkedMultiplyDivide, LinkedMemberPath, LinkedMemberUnavailable, LinkedViewArgument } from "./linked_member_ownership.ku"
+@@ -128,9 +128,11 @@
+         value = LowerLinkedNullRead(project, next, LinkedNullChild(project, 1, target, 0), depth + 1)?
+         if (target.text == "len") { return FinishLinkedLength(value, call, id, true) }
+         if (LinkedStringResult(value.value.ty)) {
+-            if (target.text == "trim") {
++            if (target.text == "trim" || target.text == "lower") {
++                provider = 5
++                if (target.text == "lower") { provider = 15 }
+                 output = AddLinkedNullSlot(project, value.state, "", "t" + str(id), value.value.ty.clone(), false)?
+-                return FinishLinkedTrim(project, output, value.value)
++                return FinishLinkedStringTransform(project, output, value.value, provider)
+             }
+             if (target.text == "byte_len") {
+                 return ok(LinkedReadonlyExpression(value.state, LinkedBuiltin("int", at), "(int64_t)(" + value.value.text + ").len"))
+--- a/bootstrap/semantics/scalar_program_c.ku
++++ b/bootstrap/semantics/scalar_program_c.ku
+@@ -252,18 +252,18 @@
+     if (call.edge_count == 1 && target.text == "len") { return true }
+     if (IsStdArrayQuery(project, state, call, target)) { return true }
+     predicate = target.text == "starts_with" || target.text == "ends_with" || target.text == "contains"
+-    if (!(call.edge_count == 1 && (target.text == "byte_len" || target.text == "trim")) && !(call.edge_count == 2 && predicate)) {
++    if (!(call.edge_count == 1 && (target.text == "byte_len" || target.text == "trim" || target.text == "lower")) && !(call.edge_count == 2 && predicate)) {
+         return false
+     }
+     receiver = LinkedNullNode(project, 1, LinkedNullChild(project, 1, target, 0))
+     return receiver.kind != "Variable" || LinkedNullBinding(state.slots, receiver.text) > 0
+ }
+
+-// A method trim reads its operand through the same synchronous str view as
+-// string.trim. Its returned string has a distinct cleanup slot. A loop guard
+-// can revisit the slot before leaving its enclosing scope.
+-fn FinishLinkedTrim(&project: LinkedNullProject, output: LinkedNullExpression, &value: LinkedNullValue): LinkedNullExpression! {
+-    operation = ProjectionBuiltinLinkFor(5)
++// A transform borrows its input and owns a distinct result. A loop guard
++// can revisit the result slot before leaving its enclosing scope.
++fn FinishLinkedStringTransform(&project: LinkedNullProject, output: LinkedNullExpression, &value: LinkedNullValue,
++                               provider: int): LinkedNullExpression! {
++    operation = ProjectionBuiltinLinkFor(provider)
+     index = 0
+     while (index < project.supplied.len()) {
+         if (project.supplied[index].path == operation.path) {
+@@ -274,7 +274,7 @@
+     parameter = RetagTypeNameBinding(output.value.ty.clone(), "StringView")
+     input = LinkedViewArgument(parameter, value)?
+     name = output.value.text.clone()
+-    callee = LinkedNullFunction { unit: 0, node: 5, symbol: operation.symbol.clone(),
++    callee = LinkedNullFunction { unit: 0, node: provider, symbol: operation.symbol.clone(),
+         parameters: [parameter], result: output.value.ty.clone(), returns_result: false }
+     next = output
+     next.state.links = RememberLinkedCall(next.state.links, callee)

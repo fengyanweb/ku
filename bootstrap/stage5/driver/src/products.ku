@@ -1,0 +1,253 @@
+import { ArraySite } from "./products_arrays.ku"
+// Bounded specialization for modules with closed aggregate construction
+// and fully resolved callees. Keep the general linked path for all other IR.
+import { fs } from "std"
+import { Run, Publish } from "./host.ku"
+import { Parent } from "./common.ku"
+import { ImportProducts } from "./products_imports.ku"
+import { JsonSource, ClockSource } from "./products_json.ku"
+import { ProductTree } from "./products_read.ku"
+import { TemplateTree, ExpandTemplates } from "./products_format.ku"
+import { Op } from "./numeric.ku"
+import { TypeAt, Primitive, Lookup, ParamIds, TypeVar, SignatureResult } from "./products_types.ku"
+import { Lowering, Blank, Fresh, Put, Bind } from "./products_values.ku"
+import { HasLoop, ScalarLoops, CounterGuard } from "./products_loops.ku"
+import { CheckEnum } from "./products_enum.ku"
+import { ClosedProgram } from "./products_tasks.ku"
+import { HasTimer, TimedProgram } from "./products_timer.ku"
+import { ParseUnit, Unit } from "./plan.ku"
+import { CheckedMapUnits } from "./objects.ku"
+import { ProductExpr } from "./products_expr.ku"
+import { ProductBody } from "./products_statements.ku"
+
+// Check an uncalled module function against its declared scalar inputs.
+// Its synthetic values, ownership state, trace and code never enter main.
+fn checkInactive(&ops:[Op],i:int,checked:[bool]):null! {
+    s=Lowering{pool:[],cells:[],scope:Blank(),last:-1,returned:false,checked:checked,stack:[i],code:"",trace:"[",steps:0,task:false,resumes:0}
+    s.scope.result=SignatureResult(ops,i,"","")?
+    if (!Primitive(s.scope.result)) fail "unspecialized result "+ops[i].text.clone()
+    for param in ParamIds(ops,i) {
+        ty=TypeAt(ops,ops[param].args[0],"","")?
+        if (!Primitive(ty)) fail "unspecialized parameter "+ops[param].text.clone()
+        v=Fresh(ty)
+        v.expr="arg"+str(param)
+        s=Put(s,v,param)?
+        s=Bind(s,ops[param].text.clone(),false,ops[param].value==1)?
+    }
+    s=ProductBody(s,ops,i,ProductExpr)?
+    return ok(null)
+}
+
+fn validateFields(&ops:[Op],k:int):null! {
+    names={}
+    for field in ops[k].args.clone() {
+        name=ops[field].text.clone()
+        if (ops[field].kind!="StructField") fail "invalid field declaration"
+        if (names.get_or(name,0)!=0) fail "invalid field declaration"
+        names[name]=1
+        TypeAt(ops,ops[field].args[0],"","")?
+    }
+    return ok(null)
+}
+
+fn lower(&ops:[Op],&path:str,&runtime:str,&work:str):Unit! {
+    root=Lookup(ops,"main")
+    if (root<0 || (ops[root].kind!="Function" && ops[root].kind!="AsyncFunction") || ParamIds(ops,root).len()!=0) fail "expected entry function"
+    flags:[bool]=[]
+    for i in ops.len() {
+        flags=flags.push(false)
+        if ((ops[i].kind=="Variable" || ops[i].kind=="Function" || ops[i].kind=="Parameter" ||
+        ops[i].kind=="Assign" || ops[i].kind=="VarDecl") && ops[i].text.starts_with("__ku_")) fail "reserved identifier"
+    }
+    for k in ops[ops.len()-1].args.clone() {
+        if (ops[k].kind=="Import" && (JsonSource(ops) || ClockSource(ops))) continue
+        if (Lookup(ops,ops[k].text)!=k) fail "duplicate declaration"
+        if (ops[k].kind=="Enum") CheckEnum(ops,k)?
+        else if (ops[k].kind=="Struct") {
+            validateFields(ops,k)?
+        } else if (ops[k].kind!="Function" && ops[k].kind!="AsyncFunction") fail "invalid module declaration"
+    }
+    s=Lowering{pool:[],cells:[],scope:Blank(),last:-1,returned:false,checked:flags,stack:[root],code:"",trace:"[",steps:0,task:ops[root].kind=="AsyncFunction",resumes:0}
+    s.scope.result=SignatureResult(ops,root,"","")?
+    if (TypeVar(ops,root)?!="" || (s.scope.result!="" && s.scope.result!="null" && s.scope.result!="null!")) fail "invalid main signature"
+    if (s.task && s.scope.result!="null!") fail "async main requires null!"
+    if (HasLoop(ops)) s=ScalarLoops(s,ops,root)?
+    else s=ProductBody(s,ops,root,ProductExpr)?
+    if (s.pool[s.last].form=="fail" || s.pool[s.last].form=="err") fail "missing error exit lowering"
+    if (s.pool[s.last].ty!="null" && s.pool[s.last].ty!="null!") fail "unexpected main result"
+    for j in ops.len() {
+        if ((ops[j].kind=="Function" || ops[j].kind=="AsyncFunction" || ops[j].kind=="FunctionExpr") && !s.checked[j]) {
+            symbol=TypeVar(ops,j)?
+            params=ParamIds(ops,j)
+            if (symbol=="" && ops[j].kind=="Function" && Lookup(ops,ops[j].text)==j) {
+                checkInactive(ops,j,s.checked.clone())?
+                continue
+            }
+            if (symbol=="" || params.len()!=1 || ops[j].body.len()!=1) fail "unspecialized body "+ops[j].text.clone()
+            // A parametric identity body can be checked with an opaque,
+            // non-copyable type, even without any call sites.
+            par=ops[params[0]].clone()
+            out=ops[ops[j].body[0]].clone()
+            if (par.value!=0 || TypeAt(ops,par.args[0],symbol,symbol)?!=symbol ||
+            SignatureResult(ops,j,symbol,symbol)?!=symbol || out.kind!="Return" || out.args.len()!=1 ||
+            ops[out.args[0]].kind!="Variable" || ops[out.args[0]].text!=par.text) fail "unverified generic body"
+        }
+    }
+    code="#define KU_NUM_TEXT 1\n#include \"numeric.h\"\nstatic uint8_t ku_product_module(void) {\n"+s.code+"    return 0;\n}\n"
+    if (s.task && HasTimer(s)) code=TimedProgram(s,ops)?
+    else if (s.task) code="#define KU_NUM_TEXT 1\n#include \"numeric.h\"\n"+ClosedProgram(s)
+    plan="{\"schema\":\"ku-bootstrap-link-plan-v1\",\"mode\":\"products\",\"export\":{\"source_path\":"
+    +json.encode(path.clone())?+",\"node\":"+str(root+1)+",\"source_name\":\"main\",\"symbol\":\"ku_product_module\","
+    +"\"signature\":{\"parameters\":[],\"result\":{\"kind\":\"Builtin\",\"source_name\":\"null\","
+    +"\"source_path\":null,\"node\":0,\"c_type\":\"uint8_t\",\"passing\":\"value\"},\"returns_result\":false}},\"dependencies\":[]}"
+    unit=ParseUnit(plan,code)?
+    unit.headers=[runtime.clone()+"/numeric.h",runtime.clone()+"/checked_int.h",runtime.clone()+"/dtoa.h"]
+    if (s.task) unit.headers=unit.headers.push(runtime.clone()+"/closed_tasks.h")
+    fs.write_new(work.clone()+"/products-ir",s.trace+"]")?
+    return ok(unit)
+}
+
+fn JsonProducts(&bin:str,&core:str,&source:str,&path:str,&work:str,receiverOnly:bool):[Unit]! {
+    none:[Unit]=[]
+    text=fs.read(source.clone()+"/"+path.clone())?
+    // This is only a cheap prefilter. JsonSource checks the import,
+    // lexical bindings and actual callee in the declared tree.
+    timed=text.contains("time") && text.contains("sleep")
+    if (!timed && (!text.contains("std") || !text.contains("json") ||
+    (!text.contains("decode") && (receiverOnly ||
+    (!text.contains("encode") && !text.contains("stringify")))))) return ok(none)
+    scratch=work.clone()+"/json-products"
+    fs.mkdir(scratch.clone())?
+    fs.write_new(scratch.clone()+"/mode","declared")?
+    fs.write_new(scratch.clone()+"/module.ku",text)?
+    file=work.clone()+"/json-products-flow"
+    Run([bin.clone()+"/ku-flow"],scratch,file,60)?
+    ops=ProductTree(file,true,false)?
+    clock=ClockSource(ops)
+    if (!clock && !JsonSource(ops)) return ok(none)
+    if (receiverOnly && !clock) {
+        hasMethod=false
+        for i in ops.len() {
+            if (ops[i].kind!="Call" || ops[i].args.len()==0) continue
+            f=ops[ops[i].args[0]].clone()
+            if (f.kind!="Field" || f.args.len()!=1) continue
+            if ((f.text=="take" && ops[i].args.len()==2) ||
+            ((f.text=="as_int" || f.text=="as_str") && ops[i].args.len()==1)) hasMethod=true
+        }
+        if (!hasMethod) return ok(none)
+    }
+    // The plan verifier binds products-ir to this exact declaration tree.
+    // Publish only after selection so a declined candidate cannot shadow it.
+    Publish(file,work.clone()+"/products-flow")?
+    unit=lower(ops,path,Parent(core)?+"/runtime",work)?
+    return ok([unit])
+}
+
+fn ProductsModule(&bin:str,&core:str,&source:str,&path:str,&work:str,requireClosure:bool,requireAdvance:bool,requireEnum:bool,&arraySite:str):[Unit]! {
+    none:[Unit]=[]
+    text=fs.read(source.clone()+"/"+path.clone())?
+    template=text.contains("`")
+    scratch=work.clone()+"/products"
+    fs.mkdir(scratch.clone())?
+    fs.write_new(scratch.clone()+"/mode","declared")?
+    fs.write_new(scratch.clone()+"/module.ku",text)?
+    file=work.clone()+"/products-flow"
+    Run([bin.clone()+"/ku-flow"],scratch,file,60)?
+    // Helpers may construct empty dictionaries. The product pass accepts
+    // only keys it can prove and continues to reject opaque runtime keys.
+    ops=ProductTree(file,false,true)?
+    if (template && ops.len()==0) ops=TemplateTree(file)?
+    if (ops.len()==0) return ok(none)
+    if (arraySite!="" && !ArraySite(ops,arraySite)) return ok(none)
+    if (requireEnum) {
+        foundEnum=false
+        for item in ops.len() {
+            if (ops[item].kind=="Enum") foundEnum=true
+        }
+        if (!foundEnum) return ok(none)
+    }
+    if (template) ops=ExpandTemplates(ops,bin,work)?
+    if (requireAdvance) {
+        found=false
+        for item in ops.len() {
+            if (ops[item].kind=="While") {
+                if (!CounterGuard(ops,item)) return ok(none)
+                found=true
+            }
+        }
+        if (!found) return ok(none)
+    }
+    if (requireClosure) {
+        found=false
+        for item in ops.len() {
+            if (ops[item].kind=="FunctionExpr" && ParamIds(ops,item).len()==0) found=true
+        }
+        if (!found) return ok(none)
+    }
+    runtime=Parent(core)?+"/runtime"
+    try {
+        unit=lower(ops,path,runtime,work)?
+        return ok([unit])
+    } catch (problem) {
+        // Let a checked lookup carry the real missing_key error to main.
+        // The map lowerer independently checks every operand and move.
+        if (!problem.message.starts_with("missing object key: ")) fail problem.message
+        return CheckedMapUnits(ops,path,runtime,work)
+    }
+}
+
+fn NamespaceUnits(&bin:str,&core:str,&source:str,&paths:[str],&work:str,growth:bool):[Unit]! {
+    none:[Unit]=[]
+    ops=ImportProducts(bin,source,paths,work,growth)?
+    if (ops.len()==0) return ok(none)
+    if (growth) {
+        literal=false
+        write=false
+        for j in ops.len() {
+            if (ops[j].kind=="ObjectLiteral") literal=true
+            if (ops[j].kind=="AssignTarget" && ops[j].args.len()==2 && ops[ops[j].args[0]].kind=="Index") write=true
+        }
+        if (!literal || !write) return ok(none)
+    }
+    unit=lower(ops,paths[0],Parent(core)?+"/runtime",work)?
+    return ok([unit])
+}
+
+// Retry only documented layout and expression gaps, never general type errors.
+fn ProductGap(&msg:str):bool {
+    for reason in ["|unsupported_linked_loop|","|linked_array_local|","|unsupported_layout_type|","|unknown_linked_null_entry|","|undefined_type|",
+    "|unsupported_linked_operand|","|unsupported_linked_read|","|undefined_linked_dependency|",
+    "|linked_int_array_literal|","|unavailable_linked_binding|","expected scalar result",
+    "unknown closed object field","object index requires a proven literal key",
+    "object needs dynamic operations","object write must preserve","object crosses unsupported",
+    "KuValue may only feed","object field must be","checked lookup cannot cross",
+    "object lookup needs checked dynamic semantics","empty object has no fixed layout",
+    "|unsupported_expression|","|unsupported_statement|","|trailing_token|"] {
+        if (msg.contains(reason)) return true
+    }
+    return false
+}
+
+// A layout rejection may be a checked JSON projection or an array method.
+// Keep the exact exception sites narrow, including the original import scope.
+fn MethodGap(&msg:str):bool {
+    return msg.contains("|bootstrap.semantics.structs|shadowed_linked_dependency|") ||
+        msg.contains("|bootstrap.semantics.structs|linked_owned_array_type|") ||
+        // A linked take can expose an unsupported aggregate field type.
+        // Still require an unshadowed JSON import and a checked method.
+        msg.contains("|bootstrap.semantics.structs|unsupported_linked_type|") ||
+        msg.contains("|bootstrap.semantics.structs|unsupported_linked_try|") ||
+        msg.contains("|bootstrap.semantics.structs|unsupported_linked_statement|")
+}
+
+fn ClosedMethods(&bin:str,&core:str,&source:str,&path:str,&work:str,&msg:str):[Unit]! {
+    closed=JsonProducts(bin,core,source,path,work,true)?
+    if (closed.len()!=0) return ok(closed)
+    scope=path.clone()+": error|bootstrap.semantics.structs|"
+    method=msg.starts_with(scope.clone()+"shadowed_linked_dependency|<source>|")
+    sequence=msg.starts_with(scope+"linked_owned_array_type|<source>|expected a bound struct element|")
+    if ((method || sequence) && !fs.is_file(source.clone()+"/.ku-interop.json")) {
+        return ProductsModule(bin,core,source,path,work,false,false,false,msg)
+    }
+    return ok(closed)
+}

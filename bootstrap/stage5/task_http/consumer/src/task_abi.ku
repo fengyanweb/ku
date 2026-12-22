@@ -1,0 +1,191 @@
+// Task frame contracts used by an existing verified hosted adapter. No
+// source-provided identifier, C expression or fragment enters this API.
+// A place encodes a physical slot 0..63. +64 denotes local storage and
+// +128 denotes a cached Copy scalar. The poll owner is always persistent.
+import { Op } from "./numeric.ku"
+import { Lookup, CopyType } from "./products_types.ku"
+import { ClientFact, ClientType, ClientResult } from "./http_async_types.ku"
+
+struct TaskFrameSite {
+    owner:int
+    state:int
+    ready:int
+    cleanup:int
+    input:int
+    output:int
+    started:int
+    args:[int]
+    cached:[int]
+    regions:bool
+    value:int
+    error:int
+    success:int
+    failure:int
+}
+
+struct TaskOutcome {
+    kind:str
+    member:str
+    suffix:str
+}
+
+struct TaskCode {
+    node:int
+    handler:int
+    owner:int
+    child:int
+    action:str
+    state:int
+    start:str
+    poll:str
+    branch:str
+}
+
+fn TaskOrdinal(&ops:[Op],id:int):int! {
+    number=0
+    for n in ops[ops.len()-1].args.clone() {
+        if (ops[n].kind!="AsyncFunction") continue
+        if (number>=64) fail "task ABI function limit"
+        if (n==id) return ok(number)
+        number+=1
+    }
+    fail "task ABI missing function"
+}
+
+fn TaskTarget(&ops:[Op],&fact:ClientFact):int! {
+    call=fact.source
+    if (fact.action!="await" || ops[fact.node].kind!="Await" || ops[call].kind!="Call" ||
+        ops[call].args.len()==0 || ops[fact.node].args[0]!=call) fail "task ABI invalid child call"
+    name=ops[call].args[0]
+    target=Lookup(ops,ops[name].text)
+    if (target<0 || target>=fact.task || ops[target].kind!="AsyncFunction" ||
+        ops[target].args.len()!=ops[call].args.len() || ClientResult(ops,target)?+"!"!=fact.type_name)
+        fail "task ABI child type"
+    return ok(target)
+}
+
+// c_task_host.rs primitive_kind and nominal_kind_symbol. The nominal C
+// name is synthesized only for unqualified, unescaped ASCII record names.
+fn TaskOutput(&ops:[Op],child:int):TaskOutcome! {
+    ty=ClientResult(ops,child)?
+    if (ty=="int") return ok(TaskOutcome{kind:"1u",member:"integer",suffix:"int"})
+    if (ty=="bool") return ok(TaskOutcome{kind:"2u",member:"boolean",suffix:"bool"})
+    if (ty=="null") return ok(TaskOutcome{kind:"3u",member:"null_value",suffix:"null"})
+    if (ty=="str") return ok(TaskOutcome{kind:"4u",member:"string",suffix:"str"})
+    id=Lookup(ops,ty)
+    if (id<0 || ops[id].kind!="Struct" || ty.byte_len()>128) fail "task ABI unsupported result"
+    for ch in ty.clone().chars() {
+        if (!"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_0123456789".contains(ch))
+            fail "task ABI escaped record"
+    }
+    carrier="__ku_task_record_"+ty
+    return ok(TaskOutcome{kind:"KU_TASK_OUTCOME_KIND_"+carrier.clone(),
+        member:"record_"+carrier.clone(),suffix:"struct_"+carrier})
+}
+
+fn TaskPlace(place:int):str! {
+    if (place<0 || place>=192) fail "task ABI invalid slot"
+    if (place<64) return ok("frame->s_"+str(place))
+    if (place<128) return ok("slot_"+str(place-64))
+    return ok("cached_"+str(place-128))
+}
+
+fn TaskBit(place:int):str {
+    return "(UINT64_C(1) << "+str(place%64)+")"
+}
+
+fn TaskMask(place:int):str {
+    if (place>=64 && place<128) return "local_initialized"
+    return "frame->header.initialized"
+}
+
+fn TaskInvalid():str {
+    return "{ frame->header.running=0; KU_STAGE_TASK_RETURN(KU_TASK_FRAME_INVALID_STATE); }\n"
+}
+
+// These are the return paths of the existing cooperative frame ABI. The
+// caller still owns the quantum, reservation ledger and scalar spill cache.
+fn TaskReturnMacro(&site:TaskFrameSite):str! {
+    prefix="ku_task_frame_"+str(site.owner)
+    call=prefix.clone()+"_report_compute_return("
+    if (site.cached.len()>0) call=prefix+"_spill_scalars(frame,"
+    call+="clock,cleanup,__ku_dispatch_budget,(__ku_reservation_mode ? __ku_reservation_base+__ku_reservation_limit-__ku_dispatch_budget : 0u),__ku_reservation_ops,__ku_reservation_mode"
+    previous=-1
+    for n in site.cached.clone() {
+        if (n<=previous || n>=64) fail "task ABI invalid scalar cache"
+        call+=",cached_"+str(n)
+        previous=n
+    }
+    if (previous>=0) call+=",__ku_copy_initialized,__ku_copy_init_active"
+    return ok("#define KU_STAGE_TASK_RETURN(code) return "+call+",(code))\n")
+}
+
+fn validCache(&site:TaskFrameSite,place:int):bool {
+    for c in site.cached.clone() {
+        if (place%64==c) return place>=128
+    }
+    return place<128
+}
+
+fn TaskCheckLayout(&ops:[Op],&fact:ClientFact,&site:TaskFrameSite):null! {
+    if (TaskOrdinal(ops,fact.task)?!=site.owner || site.state<0 || site.ready<0 || site.cleanup<0 ||
+        site.state>=4096 || site.ready>=4096 || site.cleanup>=4096 || site.state==site.ready ||
+        site.ready==site.cleanup || site.state==site.cleanup) fail "task ABI invalid state"
+    if (site.input<0 || site.input>=192 || site.output<0 || site.output>=64 ||
+        site.input%64==site.output%64) fail "task ABI input and output slots"
+    if (site.success<0 || site.success>=4096 || site.failure<0 || site.failure>=4096 ||
+        site.success==site.failure || site.success==site.ready || site.failure==site.ready ||
+        site.success==site.state || site.failure==site.state || site.success==site.cleanup ||
+        site.failure==site.cleanup) fail "task ABI checked exit states"
+    if (site.value<0 || site.value>=192 || site.error<0 || site.error>=64 ||
+        site.value%64==site.error%64 || site.value%64==site.output%64 ||
+        site.error%64==site.output%64) fail "task ABI checked exit slots"
+    if (fact.action=="await") {
+        if (site.input>=64 || site.started<0 || site.started>=64 || !validCache(site,site.started))
+            fail "task ABI expected persistent owner"
+    } else if (site.started!=-1 || site.args.len()!=0 || (site.input>=64 &&
+        (site.input<128 || fact.action!="time.sleep"))) {
+        fail "task ABI invalid builtin slots"
+    }
+    if (!validCache(site,site.input) || !validCache(site,site.output) ||
+        !validCache(site,site.value) || !validCache(site,site.error)) fail "task ABI cache mismatch"
+    if (site.value>=64 && fact.type_name!="int!" && fact.type_name!="bool!" && fact.type_name!="null!")
+        fail "task ABI nonpersistent owned payload"
+    return ok(null)
+}
+
+// The actual call and owner installation occur once, in the predecessor
+// state. The temporary is then moved into the persistent polling slot.
+fn TaskStartCode(&ops:[Op],child:int,&site:TaskFrameSite):str! {
+    id=TaskOrdinal(ops,child)?
+    if (site.args.len()+1!=ops[child].args.len()) fail "task ABI start arity"
+    call="ku_task_"+str(id)+"_start_hosted((const KuTaskAdapterHostV1*)clock->host"
+    retired=""
+    for k in site.args.len() {
+        slot=site.args[k]
+        if (!validCache(site,slot) || slot%64==site.started || slot%64==site.input)
+            fail "task ABI overlapping start slots"
+        for j in k {
+            if (site.args[j]%64==slot%64) fail "task ABI aliased inputs"
+        }
+        param=ops[child].args[k]
+        ty=ClientType(ops,ops[param].args[0],child)?
+        call+=", &"+TaskPlace(slot)?
+        if (!CopyType(ty)) {
+            if (slot>=128 || ty.contains("|")) fail "task ABI unsupported owning argument"
+            retired+="  "+TaskMask(slot)+" &= ~"+TaskBit(slot)+";\n"
+        }
+    }
+    call+=", &"+TaskPlace(site.started)?+")"
+    code=TaskReturnMacro(site)?+"  {\n  if ("+TaskMask(site.started)+" & "+TaskBit(site.started)+") "+TaskInvalid()
+    code+="  uint32_t admitted="+call+";\n  if (admitted!=KU_TASK_DRIVER_OK) "+TaskInvalid()
+    // The host consumed all owning inputs even for inline rejections.
+    // On non-OK status their bits remain set for the frame destructor.
+    code+=retired+"  "+TaskMask(site.started)+" |= "+TaskBit(site.started)+";\n"
+    if (site.started!=site.input) {
+        code+="  if (ku_task_value_move(&"+TaskPlace(site.input)?+", &"+TaskPlace(site.started)?+")!=KU_TASK_DRIVER_OK) "+TaskInvalid()
+        code+="  "+TaskMask(site.started)+" &= ~"+TaskBit(site.started)+";\n"
+        code+="  frame->header.initialized |= "+TaskBit(site.input)+";\n"
+    }
+    return ok(code+"  }\n#undef KU_STAGE_TASK_RETURN\n")
+}

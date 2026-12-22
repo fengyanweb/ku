@@ -169,7 +169,9 @@ impl<'a> JsonParser<'a> {
     }
 
     fn string(&mut self) -> KuResult<String> {
-        self.consume('"')?;
+        if !self.matches('"') {
+            return Err(self.error("expected json string"));
+        }
         let mut output = String::new();
         while let Some(ch) = self.advance() {
             match ch {
@@ -203,9 +205,13 @@ impl<'a> JsonParser<'a> {
     fn unicode_escape(&mut self) -> KuResult<char> {
         let high = self.unicode_code_unit()?;
         let scalar = if (0xD800..=0xDBFF).contains(&high) {
-            if self.advance() != Some('\\') || self.advance() != Some('u') {
+            let rest = &self.chars[self.current..];
+            if !rest.starts_with(&['\\', 'u'])
+                || rest.iter().take(6).map(|c| c.len_utf8()).sum::<usize>() < 6
+            {
                 return Err(self.error("high surrogate must be followed by a low surrogate"));
             }
+            self.current += 2;
             let low = self.unicode_code_unit()?;
             if !(0xDC00..=0xDFFF).contains(&low) {
                 return Err(self.error("high surrogate must be followed by a low surrogate"));
@@ -264,7 +270,7 @@ impl<'a> JsonParser<'a> {
         } else {
             text.parse::<i64>()
                 .map(Value::Int)
-                .map_err(|_| self.error("invalid json number: integer is outside int64 range"))
+                .map_err(|_| self.error("invalid json number"))
         }
     }
 
@@ -290,9 +296,17 @@ impl<'a> JsonParser<'a> {
     }
 
     fn literal(&mut self, literal: &str) -> KuResult<()> {
-        for expected in literal.chars() {
-            self.consume(expected)?;
+        // The JSON literals true, false and null are ASCII. Report the
+        // position of the token itself, even when its prefix is well formed.
+        if !self.chars[self.current..]
+            .iter()
+            .take(literal.len())
+            .copied()
+            .eq(literal.chars())
+        {
+            return Err(self.error("invalid json literal"));
         }
+        self.current += literal.len();
         Ok(())
     }
 
@@ -342,7 +356,7 @@ impl<'a> JsonParser<'a> {
             .sum();
         let position = Position::new(self.span.start.line, self.span.start.column, byte);
         KuError::runtime(
-            format!("json parse failed: {} at byte {byte}", message.into()),
+            format!("{} at byte {byte}", message.into()),
             Span::point(position),
         )
     }

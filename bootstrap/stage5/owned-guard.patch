@@ -1,0 +1,48 @@
+--- a/bootstrap/semantics/linked_char_iter_c.ku
++++ b/bootstrap/semantics/linked_char_iter_c.ku
+@@ -223,7 +223,7 @@
+     }
+     before = state.slots.len()
+     iterable = LinkedNullChild(project, 1, statement, 0)
+-    source = LinkedCharacterSource(project, state, iterable, false)
++    source = LinkedCharacterSource(project, state, iterable, true)
+     if (source == 0) { return OpenLinkedNumericFor(project, state, statement, iterable, id, depth) }
+     if (LinkedNullBinding(state.slots, statement.text) != 0) {
+         RejectLayout("linked_binding_shadowed", "character iteration requires a fresh local binding", at.clone())?
+@@ -245,7 +245,7 @@
+         + array + ".len; ++" + index + ") {\n"
+         + "    " + name + " = " + source_item.clone() + ";\n"
+         + "    " + source_item + " = (KuProjectionString){0};\n"
+-    return ok(LinkedForLoop { state: item.state, outer: outer, before: before, direct_break: false })
++    return ok(LinkedForLoop { state: item.state, outer: outer, before: before, direct_break: true })
+ }
+
+ fn openLinkedIntLoop(&project: LinkedNullProject, state: LinkedNullState, &statement: Node,
+@@ -271,7 +271,7 @@
+     item.state.code += "    for (size_t " + index.clone() + " = 0; " + index.clone() + " < "
+         + array.clone() + ".len; ++" + index.clone() + ") {\n"
+         + "    " + item.value.text + " = " + array + ".data[" + index + "];\n"
+-    return ok(LinkedForLoop { state: item.state, outer: outer, before: before, direct_break: false })
++    return ok(LinkedForLoop { state: item.state, outer: outer, before: before, direct_break: true })
+ }
+
+ fn OpenLinkedForLoop(&project: LinkedNullProject, state: LinkedNullState, &statement: Node, id: int, depth: int): LinkedForLoop! {
+--- a/bootstrap/semantics/linked_owner_assignment_c.ku
++++ b/bootstrap/semantics/linked_owner_assignment_c.ku
+@@ -97,6 +97,7 @@
+     state: LinkedNullState
+     outer: [LinkedNullSlot]
+     before: int
++    // True only for a finite C for with an increment in its back edge.
+     direct_break: bool
+ }
+
+@@ -136,7 +137,7 @@
+         + owner.text + ".len; ++" + index + ") {\n"
+         + "    " + item.value.text + " = " + element.clone() + ";\n"
+         + "    " + element + " = (" + LinkedNullCType(ty)? + "){0};\n"
+-    return ok(LinkedForLoop { state: item.state, outer: outer, before: before, direct_break: false })
++    return ok(LinkedForLoop { state: item.state, outer: outer, before: before, direct_break: true })
+ }
+
+ fn OpenLinkedBooleanWhile(state: LinkedNullState, &statement: Node, condition: str, depth: int): LinkedForLoop! {

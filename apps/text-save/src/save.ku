@@ -1,0 +1,18 @@
+fn saveText(&path: str, &text: str, mode: int): null! {
+    if (path.byte_len() == 0 || path.byte_len() > 32768) fail "expected an absolute file path"
+    if (text.byte_len() > 1000000) fail "text exceeds 1000000 bytes"
+    status = __ku_interop_int("self", "Store", path, text, mode)?
+    if (status == 1) fail "expected an existing writable regular file with one link"
+    if (status == 2) fail "could not stage a file in the destination directory"
+    if (status == 3) fail "file write or flush failed, check contents before retrying"
+    if (status != 0) fail "file changed or replacement failed"
+    return ok(null)
+}
+
+fn ReplaceText(&path: str, &text: str): null! {
+    return saveText(path, text, 0)
+}
+
+fn AppendText(&path: str, &text: str): null! {
+    return saveText(path, text, 1)
+}

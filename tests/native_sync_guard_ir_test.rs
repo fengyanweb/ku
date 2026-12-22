@@ -507,3 +507,29 @@ fn native_sync_guard_llvm_cleanup_placeholder_rejects_nonmaterialized_or_unsuppo
         );
     }
 }
+
+#[test]
+fn procedure_argument_failure_guards_before_next_argument_and_drops_both_roots() {
+    let program = lower(
+        r#"
+        fn Text():str {return "prefix" + "!"}
+        fn Fire(&word:str, n:int) {println(1/n) println(word)}
+        fn Next():int {println(842) return 3}
+        fn Consume(&prefix:str, unit:null, n:int) {println(840)}
+        fn main(){Consume(Text(), Fire(Text(),0), Next()) println(849)}
+        "#,
+    );
+    let main = function(&program, "main");
+    let fire = call_block(main, function(&program, "Fire").id);
+    let (pass, abort) = guard(fire);
+    let abandoned = drop_ids(block(main, abort));
+    assert_eq!(abandoned.len(), 2);
+    assert_ne!(abandoned[0], abandoned[1]);
+    assert_eq!(drop_ids(block(main, pass)), vec![abandoned[0]]);
+    let next = call_block(main, function(&program, "Next").id);
+    assert!(reachable(main, pass, next.id));
+    assert!(!reachable(main, abort, next.id));
+    let (_, next_abort) = guard(next);
+    assert_eq!(drop_ids(block(main, next_abort)), vec![abandoned[1]]);
+    ir::verify_borrow_contract(&ir::optimize_program(&program)).unwrap();
+}

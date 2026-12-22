@@ -1,0 +1,14 @@
+import { cli } from "std"
+import { AppendText, ReplaceText } from "@textsave/save"
+
+fn main(): null! {
+    args = cli.args()?
+    if (args.len() != 3) fail "expected mode, path and text"
+    if (args[0] == "append") return AppendText(args[1], args[2])
+    if (args[0] == "replace") return ReplaceText(args[1], args[2])
+    if (args[0] == "nul") {
+        bad = json.parse("\"\\u0000\"")?
+        return ReplaceText(args[1], args[2].clone() + bad.as_str()?)
+    }
+    fail "unknown operation"
+}

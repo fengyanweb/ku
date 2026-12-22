@@ -1,0 +1,125 @@
+import { string } from "std"
+import { Property } from "./manifest.ku"
+
+fn cppName(&name:str):null! {
+    if (name=="" || name.byte_len()>128 || "0123456789".contains(name.clone()[0])) fail "expected a C++ identifier"
+    for ch in name.clone().chars() {
+        if (!"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_".contains(ch)) fail "invalid C++ identifier"
+    }
+    return ok(null)
+}
+
+// The checked Ku ABI stays on the C side. Derive exact C prototypes for
+// the small class-member grammar, then validate the actual C++ calls with
+// the chosen C++ frontend before any provider can be linked.
+struct CppSpec {
+    properties: [Property]
+    side: str
+}
+
+struct CppMember {
+    result: str
+    params: str
+    body: str
+    loan: bool
+}
+
+fn cppMember(&selection:str):CppMember! {
+    if (selection.len()>300 || selection.contains(" ")) fail "invalid C++ member descriptor"
+    suffix = ""
+    for item in ["(cstr):int","():int","():null","():cstr"] {
+        if (selection.ends_with(item.clone())) suffix = item
+    }
+    if (suffix=="") fail "unsupported C++ member signature"
+    path = string.slice(selection.clone(),0,selection.len()-suffix.len())?
+    params = "int64_t id"
+    if (suffix=="():cstr") {
+        first = ""
+        second = ""
+        chained = false
+        for ch in path.replace("()->"," ").chars() {
+            if (ch==" ") {
+                if (chained) fail "unsupported C++ call chain"
+                chained = true
+            } else if (chained) second += ch
+            else first += ch
+        }
+        cppName(first)?
+        prefix = ""
+        expr = "object(id)."+first+"()"
+        if (chained) {
+            cppName(second)?
+            prefix = "auto *p="+expr+"; if(!p) throw std::runtime_error(\"null native member\"); "
+            expr = "p->"+second+"()"
+        }
+        body = prefix+"static_assert(std::is_same_v<decltype("+expr.clone()+"),const char *>); return snapshot("+expr+");"
+        return ok(CppMember { result:"const char *",params:params,body:body,loan:false })
+    }
+    cppName(path)?
+    invocation = "object(id)."+path+"("
+    if (suffix=="():null") {
+        expr = invocation+")"
+        body = "static_assert(std::is_void_v<decltype("+expr.clone()+")>); "+expr+";"
+        return ok(CppMember {result:"void",params:params,body:body,loan:false})
+    }
+    loan = suffix=="(cstr):int"
+    if (loan) {
+        params += ",const char *arg"
+        invocation += "arg"
+    }
+    return ok(CppMember {result:"int64_t",params:params,body:"return integer("+invocation+"));",loan:loan})
+}
+
+fn BuildCppSpec(&values:[Property],&header:str,ty:str,factory:str,close:str,&tag:str):CppSpec! {
+    cppName(ty)?
+    cppName(factory)?
+    cppName(close)?
+    props:[Property] = []
+    used = {}
+    decl = "#ifndef KU_CPP_BRIDGE_H\n#define KU_CPP_BRIDGE_H\n#include <stdint.h>\n#ifdef __cplusplus\nextern \"C\" {\n#endif\nconst char *ku_cpp_last_error(void);\n"
+    code = "#include \"ku_cpp_bridge.h\"\n#include <cstdint>\n#include <limits>\n#include <memory>\n#include <mutex>\n#include <stdexcept>\n#include <string>\n#include <type_traits>\n#include <unordered_map>\n#include <utility>\n#include \"@header@\"\n\nnamespace {\nusing Native = @class@;\nusing Token = std::int64_t;\nstatic_assert(std::is_nothrow_destructible_v<Native>, \"a C++ native destructor cannot throw\");\n\n// All operations for this package share one registry and a single lock.\n// Positive, monotone handles are retired on close, never recycled.\nstd::mutex registry_lock;\nstd::unordered_map<Token, std::unique_ptr<Native>> registry;\nToken issued = 0;\nthread_local std::string error_bytes;\nthread_local const char *failure = nullptr;\nthread_local std::string result_bytes;\n\nstd::size_t bounded_length(const char *value) {\n    if (!value) throw std::runtime_error(\"null native string\");\n    std::size_t n = 0;\n    while (n <= 1000000u && value[n]) ++n;\n    if (n > 1000000u) throw std::runtime_error(\"native text exceeds the byte limit\");\n    return n;\n}\n\n// Copy before releasing the lock. The C provider then makes its own Ku\n// copy before a subsequent call can replace this thread's scratch text.\nconst char *snapshot(const char *text) {\n    result_bytes.assign(text, bounded_length(text));\n    return result_bytes.c_str();\n}\n\ntemplate<class T> Token integer(T value) {\n    if constexpr (std::is_enum_v<T>) {\n        return integer(static_cast<std::underlying_type_t<T>>(value));\n    } else {\n        static_assert(std::is_integral_v<T> && !std::is_same_v<T, bool>\n                      && sizeof(T) <= sizeof(Token), \"expected an int or numeric enum\");\n        if constexpr (std::is_unsigned_v<T>) {\n            if (static_cast<std::uint64_t>(value) >\n                static_cast<std::uint64_t>(std::numeric_limits<Token>::max()))\n                throw std::range_error(\"native integer result exceeds Ku int range\");\n        }\n        return static_cast<Token>(value);\n    }\n}\n\nNative &object(Token handle) {\n    auto it = registry.find(handle);\n    if (it == registry.end()) throw std::runtime_error(\"invalid or closed native handle\");\n    return *it->second;\n}\n\ntemplate<class R, class F> R invoke(F call) noexcept {\n    failure = nullptr;\n    try {\n        std::lock_guard<std::mutex> lock(registry_lock);\n        return call();\n    } catch (const std::exception &e) {\n        try {\n            const char *what = e.what();\n            error_bytes.assign(what, bounded_length(what));\n            failure = error_bytes.c_str();\n        } catch (...) {\n            failure = \"could not copy native exception\";\n        }\n    } catch (...) {\n        failure = \"unknown native exception\";\n    }\n    if constexpr (!std::is_void_v<R>) return R{};\n}\n} // namespace\n\nextern \"C\" const char *ku_cpp_last_error(void) { return failure; }\n"
+    // Scope generated symbols before inserting any author-controlled
+    // identifiers or header paths. Never rewrite a user member name.
+    if (tag!="") {
+        getter = "ku_cpp_"+tag.clone()+"last_error("
+        decl = decl.replace("ku_cpp_last_error(",getter.clone()).replace("KU_CPP_BRIDGE_H","KU_CPP_"+tag.clone()+"BRIDGE_H")
+        code = code.replace("ku_cpp_last_error(",getter)
+    }
+    code = code.replace("@header@",header.clone()).replace("@class@",ty)
+    for item in values.clone() {
+        key = item.key
+        if (key=="kind" || key=="module" || key=="header" || key=="language"
+            || key.starts_with("source.") || key.starts_with("system.")) {
+            props = props.push(Property {key:key,value:item.value})
+            continue
+        }
+        if (key=="class") continue
+        api = ""
+        spec = CppMember {result:"int64_t",params:"void",body:"",loan:false}
+        if (key=="constructor") {
+            api = factory.clone()
+            spec.body = "if(issued==std::numeric_limits<Token>::max()) throw std::overflow_error(\"handle limit\"); auto owner=std::make_unique<Native>(); Token key=++issued; registry.emplace(key,std::move(owner)); return key;"
+        } else if (key=="destructor") {
+            api = close.clone()
+            spec.result = "void"
+            spec.params = "int64_t id"
+            spec.body = "if(!registry.erase(id)) throw std::runtime_error(\"invalid or closed native handle\");"
+        } else if (key.starts_with("method.")) {
+            api = string.slice(key.clone(),7,key.len())?
+            spec = cppMember(item.value)?
+        } else fail "unsupported C++ descriptor key"
+        cppName(api)?
+        if (used.get_or(api,0)!=0) fail "duplicate C++ export"
+        used[api.clone()]=1
+        target = "ku_cpp_"+tag.clone()+"op_"+api.clone()
+        props = props.push(Property {key:"export."+api.clone(),value:target.clone()})
+        if (spec.loan) props = props.push(Property {key:"borrow."+api.clone(),value:"cstr"})
+        if (spec.result=="const char *") props = props.push(Property {key:"return."+api.clone(),value:"borrowed_cstr"})
+        prototype = spec.result.clone()+" "+target+"("+spec.params+")"
+        decl += prototype.clone()+";\n"
+        code += "extern \"C\" "+prototype+" { return invoke<"+spec.result.clone()+">([&]() -> "+spec.result+" { "+spec.body+" }); }\n"
+    }
+    decl += "#ifdef __cplusplus\n}\n#endif\n#endif\n"
+    side = ",\"cpp\":{\"header\":"+json.encode(header.clone())?+",\"decl\":"+json.encode(decl)?+",\"code\":"+json.encode(code)?+"}"
+    return ok(CppSpec {properties:props,side:side})
+}

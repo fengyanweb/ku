@@ -1,0 +1,209 @@
+// A closed synchronous service is compiled only after validating every
+// declaration, registration and side effect in the original module tree.
+import { Op, TextLiteral } from "./numeric.ku"
+import { HttpLeafProvider } from "./http_service.ku"
+import { HttpServerInit } from "./http_config.ku"
+
+fn serviceReserved(&name:str):bool {
+    return name=="" || name=="http" || name=="time" || name=="println" || name=="ok" ||
+        name=="HttpRequest" || name=="HttpResponse" || name.starts_with("__ku_")
+}
+
+fn serviceImport(&ops:[Op],node:int):int! {
+    path=ops[node].text.clone()
+    bits=0
+    if (path=="std.http" && ops[node].args.len()==0) return ok(1)
+    if (path=="std.time" && ops[node].args.len()==0) return ok(2)
+    for k in ops[node].args.clone() {
+        name=ops[k].text.clone()
+        if (ops[k].args.len()!=0) fail "http service unsupported alias"
+        if (path=="std") {
+            if (ops[k].kind!="ImportName") fail "http service expected standard name"
+        } else if (path!="std."+name.clone() || ops[k].kind!="ImportNamespace" || ops[node].args.len()!=1) {
+            fail "http service unsupported namespace"
+        }
+        if (name=="http" && (bits==0 || bits==2)) bits+=1
+        else if (name=="time" && bits<2) bits+=2
+        else fail "http service duplicate or unchecked import"
+    }
+    if (bits==0) fail "http service no imported names"
+    return ok(bits)
+}
+
+fn serviceEntry(&ops:[Op]):int! {
+    if (ops.len()==0 || ops.len()>2048 || ops[ops.len()-1].kind!="Program")
+        fail "http service invalid declaration tree"
+    httpImport=false
+    timeImport=false
+    entry=-1
+    last=-1
+    for n in ops[ops.len()-1].args.clone() {
+        if (n<=last) fail "http service declaration order"
+        last=n
+        if (ops[n].kind=="Import") {
+            bits=serviceImport(ops,n)?
+            if (bits!=2) {
+                if (httpImport) fail "http service repeated http"
+                httpImport=true
+            }
+            if (bits!=1) {
+                if (timeImport) fail "http service repeated time"
+                timeImport=true
+            }
+        } else {
+            if (ops[n].kind!="Function" || serviceReserved(ops[n].text))
+                fail "http service unsupported declaration"
+            if (ops[n].text=="main") {
+                if (entry>=0) fail "http service duplicate main"
+                entry=n
+            }
+        }
+    }
+    if (!httpImport) fail "http service missing standard import"
+    if (entry<0 || ops[entry].args.len()!=1 || ops[entry].body.len()<3)
+        fail "http service expected main():null!"
+    result=ops[entry].args[0]
+    if (ops[result].kind!="TypeResult" || ops[result].args.len()!=1)
+        fail "http service expected result"
+    base=ops[result].args[0]
+    if (ops[base].kind!="TypeName" || ops[base].text!="null" || ops[base].args.len()!=0)
+        fail "http service expected null result"
+    clock=false
+    for i in ops.len() {
+        if (ops[i].kind=="Parameter" && serviceReserved(ops[i].text)) fail "http service shadowed name"
+        if (ops[i].kind=="Variable" && ops[i].text=="time") clock=true
+    }
+    if (clock!=timeImport) fail "http service missing or unused time"
+    return ok(entry)
+}
+
+fn serviceCall(&ops:[Op],call:int,&name:str):bool {
+    if (ops[call].kind!="Call" || ops[call].args.len()!=2) return false
+    target=ops[call].args[0]
+    return ops[target].kind=="Variable" && ops[target].text==name && ops[target].args.len()==0
+}
+
+fn listener(&ops:[Op],entry:int,&app:str):int! {
+    end=ops[entry].body.len()-1
+    last=ops[entry].body[end]
+    if (ops[last].kind!="Return" || ops[last].args.len()!=1) fail "http service expected final return"
+    call=ops[last].args[0]
+    if (serviceCall(ops,call,"ok")) {
+        if (ops[ops[call].args[1]].kind!="Null" || end<3) fail "http service expected ok(null)"
+        previous=ops[entry].body[end-1]
+        if (ops[previous].kind!="ExprStmt" || ops[previous].args.len()!=1) fail "http service missing listen"
+        attempt=ops[previous].args[0]
+        if (ops[attempt].kind!="TryUnwrap" || ops[attempt].args.len()!=1) fail "http service listen must propagate"
+        call=ops[attempt].args[0]
+    }
+    if (ops[call].kind!="Call" || ops[call].args.len()!=2) fail "http service invalid listener"
+    field=ops[call].args[0]
+    if (ops[field].kind!="Field" || ops[field].text!="listen" || ops[field].args.len()!=1)
+        fail "http service missing listen"
+    receiver=ops[field].args[0]
+    if (ops[receiver].kind!="Variable" || ops[receiver].text!=app) fail "http service wrong listener"
+    address=ops[call].args[1]
+    if (ops[address].kind!="String" || ops[address].text.byte_len()>8192)
+        fail "http service expected literal address"
+    return ok(address)
+}
+
+// Every named function must have been checked as a route provider. Anonymous
+// handlers are checked at the registration site. Do not drop inactive bodies.
+fn serviceCoverage(&ops:[Op],entry:int,stop:int,&app:str):null! {
+    for n in ops[ops.len()-1].args.clone() {
+        if (n==entry || ops[n].kind=="Import") continue
+        if (ops[n].text==app) fail "http service name shadows handler"
+        used=false
+        for j in stop-1 {
+            stmt=ops[entry].body[j+1]
+            call=ops[stmt].args[0]
+            if (ops[call].args.len()==3) {
+                h=ops[call].args[2]
+                if (ops[h].kind=="Variable" && ops[h].text==ops[n].text) used=true
+            }
+        }
+        if (!used) fail "http service unchecked function"
+    }
+    return ok(null)
+}
+
+fn servicePrint(&line:str):str! {
+    if (line.byte_len()>65536) fail "http service startup line limit"
+    return ok("    {\n"+TextLiteral(0,line)?
+        + "        ku_string_write(stdout,ku_string_static(ku_const_0,sizeof(ku_const_0)-1));\n"
+        + "        ku_output_flush(); ku_output_printf(\"\\n\"); ku_output_flush();\n    }\n")
+}
+
+// Exactly one handoff. ku_http_listen owns the server and the address,
+// and releases both on success and error. No second free on either edge.
+fn HttpServiceCode(&ops:[Op]):str! {
+    entry=serviceEntry(ops)?
+    init=ops[entry].body[0]
+    if (ops[init].kind!="Assign" || serviceReserved(ops[init].text) || ops[init].text=="main")
+        fail "http service expected fresh binding"
+    if (ops[init].args.len()!=1) fail "http service expected a single initializer"
+    constructor=HttpServerInit(ops,ops[init].args[0])?
+    app=ops[init].text.clone()
+    address=listener(ops,entry,app)?
+    end=ops[entry].body.len()-1
+    if (serviceCall(ops,ops[ops[entry].body[end]].args[0],"ok")) end-=1
+    providers=""
+    body=""
+    routes=0
+    logging=false
+    for i in end-1 {
+        stmt=ops[entry].body[i+1]
+        if (ops[stmt].kind!="ExprStmt" || ops[stmt].args.len()!=1)
+            fail "http service unhandled statement"
+        call=ops[stmt].args[0]
+        if (serviceCall(ops,call,"println")) {
+            logging=true
+            line=ops[call].args[1]
+            if (ops[line].kind!="String") fail "http service dynamic startup text"
+            body+=servicePrint(ops[line].text)?
+        } else {
+            if (logging) fail "http service expected contiguous routes"
+            providers+=HttpLeafProvider(ops,stmt)?
+            body+="    ku_register_leaf_"+str(stmt)+"(app);\n"
+            routes+=1
+        }
+        if (providers.byte_len()+body.byte_len()>2097152) fail "http service generated source limit"
+    }
+    if (routes==0) fail "http service expected registered route"
+    if (ops[ops[init].args[0]].args.len()==2 &&
+        providers.byte_len()+body.byte_len()+constructor.byte_len()>2097152)
+        fail "http service generated source limit"
+    serviceCoverage(ops,entry,end,app)?
+    body+=TextLiteral(0,ops[address].text)?
+    return ok(providers
+        + "static KuResult_null ku_main(void) {\n"
+        + "    if (++__ku_call_depth > KU_MAX_CALL_DEPTH) { fprintf(stderr,\"maximum call depth exceeded: %d\\n\",KU_MAX_CALL_DEPTH); exit(1); }\n"
+        + constructor+body
+        + "    KuResult_null result = ku_http_listen(app,ku_string_static(ku_const_0,sizeof(ku_const_0)-1));\n"
+        + "    --__ku_call_depth;\n    return result;\n}\n")
+}
+
+fn HttpServiceEntry():str {
+    return "static uint8_t ku_stage_service_entry(void) {\n"
+        + "    if (!ku_service_output_start()) { fputs(\"service output initialization failed\\n\",stderr); return 1; }\n"
+        + "    __ku_sync_reset();\n    KuResult_null result = ku_main();\n"
+        + "    KuSyncExitSignal signal = __ku_sync_take();\n"
+        + "    if (signal.kind != KU_SYNC_EXIT_NONE) {\n"
+        + "        ku_result_drop_null(&result);\n"
+        + "        ku_output_stream_write(stderr,__ku_sync_error_message(signal),__ku_sync_error_message_length(signal));\n"
+        + "        ku_output_stream_write(stderr,\"\\n\",1);\n"
+        + "        return (uint8_t)ku_service_output_exit(1);\n    }\n"
+        + "    if (!result.ok) {\n"
+        + "        ku_string_write(stderr,result.error.message);\n"
+        + "        ku_output_stream_write(stderr,\"\\n\",1);\n"
+        + "        ku_result_drop_null(&result);\n"
+        + "        return (uint8_t)ku_service_output_exit(1);\n    }\n"
+        + "    ku_result_drop_null(&result);\n"
+        + "    return (uint8_t)ku_service_output_exit(0);\n}\n"
+}
+
+fn HttpProgram(&ops:[Op]):str! {
+    return ok("#include \"ku_stage_http.h\"\n"+HttpServiceCode(ops)?+HttpServiceEntry()
+        + "int main(void) { return (int)ku_stage_service_entry(); }\n")
+}

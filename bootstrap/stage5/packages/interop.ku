@@ -1,0 +1,412 @@
+// Root C sources or one direct, locked C or Rust package with an explicit C ABI.
+// The graph only serializes authenticated inputs. It never starts Cargo.
+import { fs, string } from "std"
+import { Token } from "../../stage1/token.ku"
+import { FirstCursor, LexPage, GraphPage, GraphCharacters, Lookahead } from "../../stage1/lexer.ku"
+import { Property, PackagePath, ReadProperties } from "./manifest.ku"
+import { PackageContents, PackageSnapshot, LockedTree, DropLockedTree } from "./tree.ku"
+import { StageSource } from "./stage.ku"
+import { BuildCppSpec } from "./cpp.ku"
+
+fn nameOf(&name: str): null! {
+    if (name == "" || name.byte_len() > 128) fail "expected a C identifier"
+    first = true
+    for ch in name.clone().chars() {
+        if (first && "0123456789".contains(ch)) fail "expected a C identifier"
+        first = false
+        if (!"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_".contains(ch)) fail "invalid C identifier"
+    }
+    return ok(null)
+}
+
+fn fileName(&root: str, &name: str): str! {
+    PackagePath(name.clone())?
+    path = root.clone()
+    for ch in name.clone().chars() {
+        if (ch == "/") {
+            if (!fs.is_dir(path.clone())) fail "missing or linked C directory"
+        } else if (!"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-".contains(ch)) {
+            fail "invalid C source path"
+        }
+        path += ch
+    }
+    if (!fs.is_file(path.clone())) fail "missing or linked C file " + name.clone()
+    return ok(path)
+}
+
+fn lookup(&properties: [Property], &key: str): str {
+    for i in properties.len() {
+        if (properties[i].key == key) return properties[i].value.clone()
+    }
+    return ""
+}
+
+struct Descriptor {
+    adapter: str
+    header: str
+    files: [str]
+    exports: [str]
+    values: [Property]
+    system: [str]
+    bridge: str
+}
+
+fn descriptor(&folder: str, raw: str, archive: bool, locked: bool, &tag:str): Descriptor! {
+    if (raw.byte_len() > 65536) fail "ku.interop exceeds 65536 bytes"
+    if (!raw.starts_with("kind = \"native\"\n") && !raw.starts_with("kind = \"native\"\r\n")) fail "expected native C ku.interop first line"
+    values = ReadProperties(raw,648,true)?
+    provider = lookup(values,"kind")
+    if (provider != "native") fail "expected native C ku.interop"
+    language = lookup(values,"language")
+    cpp = locked && !archive && language=="cpp"
+    if (language != "c" && !cpp) fail "expected native C ku.interop"
+    adapter = lookup(values,"module")
+    if (adapter == "") adapter = "native"
+    nameOf(adapter)?
+    header = lookup(values,"header")
+    fileName(folder,header)?
+    if (!header.ends_with(".h")) fail "expected a C header"
+    bridge = ""
+    if (cpp) {
+        spec = BuildCppSpec(values,header,lookup(values,"class"),
+            lookup(values,"constructor"),lookup(values,"destructor"),tag)?
+        values = spec.properties
+        bridge = spec.side
+        header = "ku_cpp_bridge.h"
+    }
+    files: [str] = []
+    unique = {}
+    exports: [str] = []
+    libs: [str] = []
+    for i in values.len() {
+        key = values[i].key.clone()
+        if (key=="kind" || key=="language" || key=="module" || key=="header") continue
+        value = values[i].value.clone()
+        if (locked && key.starts_with("system.")) {
+            if (key.len() <= 7) fail "expected a numbered C system library"
+            digits = string.slice(key.clone(),7,key.len())?
+            for ch in digits.chars() {
+                if (!"0123456789".contains(ch)) fail "expected a numbered C system library"
+            }
+            if (value != "dl" && value != "m" && value != "pthread") fail "unapproved C system library"
+            if (libs.len() >= 128) fail "too many C system libraries"
+            libs = libs.push(value)
+            continue
+        }
+        if (key.starts_with("source.")) {
+            if (key.len() <= 7) fail "expected a numbered source"
+            digits = string.slice(key.clone(),7,key.len())?
+            for ch in digits.chars() {
+                if (!"0123456789".contains(ch)) fail "expected a numbered source"
+            }
+            if (cpp) {
+                // The generated bridge itself consumes one source slot.
+                if (files.len() >= 127 || !value.ends_with(".cpp")) fail "expected at most 127 C++ sources plus bridge"
+            } else if (files.len() >= 128 || !value.ends_with(".c")) fail "expected at most 128 C source files"
+            fileName(folder,value)?
+            lower = value.lower()
+            if (unique.get_or(lower,0) != 0) fail "duplicate C source"
+            unique[lower] = 1
+            files = files.push(value)
+            continue
+        }
+        kind = ""
+        for prefix in ["export.","borrow.","return.","buffer."] {
+            if (key.starts_with(prefix)) kind = prefix
+        }
+        if (kind == "") fail "unsupported local C property " + key
+        api = string.slice(key.clone(),kind.len(),key.len())?
+        nameOf(api)?
+        initial = string.slice(api.clone(),0,1)?
+        if (!"ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(initial)) fail "expected a public C binding"
+        if (kind == "export.") {
+            nameOf(value)?
+            if (exports.len() >= 128) fail "too many C exports"
+            exports = exports.push(api)
+        } else {
+            symbol = lookup(values,"export."+api.clone())
+            if (symbol == "") fail "ownership directive without a declared C export"
+            if (kind == "borrow." && value != "cstr") fail "expected a cstr borrow"
+            if (kind == "return." && value != "borrowed_cstr") {
+                if (!value.starts_with("owned_cstr:")) fail "unrecognized native return directive"
+                nameOf(string.slice(value.clone(),11,value.len())?)?
+            }
+        }
+    }
+    if ((!archive && files.len() == 0) || exports.len() == 0) fail "declare explicit C sources and exports"
+    if (archive && files.len() != 0) fail "Rust bindings cannot also supply C sources"
+    return ok(Descriptor {adapter:adapter+".ku",header:header,files:files,exports:exports,values:values,system:libs,bridge:bridge})
+}
+
+struct NativeOperation {
+    api: str
+    target: str
+    borrow: str
+    release: str
+    buffer: str
+}
+
+struct NativeReplacement {
+    api: str
+    primitive: str
+    start: int
+    end: int
+}
+
+struct RustMetadata {
+    manifest: str
+    checksum: str
+    paths: [str]
+}
+
+// Encode borrowed paths in place. Dynamic values below pass through
+// std.json; fixed field names stay in the canonical record order.
+fn encodedNames(&items: [str]): str! {
+    return json.encode(items)
+}
+
+// Replacement spans use original UTF-8 offsets. Only the intrinsic and its
+// two literal routing arguments are consumed, never user operands or control
+// flow. The private generated names must be unspellable by the input graph.
+struct BindingScope {
+    owners: [int]
+    tag: str
+}
+
+fn bindings(&adapter: str, &meta: Descriptor, &contents: [str], position: int,
+            &scope:BindingScope): str! {
+    ops = ""
+    edits = ""
+    for name in meta.exports.clone() {
+        opApi = name.clone()
+        target = lookup(meta.values,"export."+name.clone())
+        loan = lookup(meta.values,"borrow."+name.clone())
+        release = lookup(meta.values,"return."+name.clone())
+        buffer = lookup(meta.values,"buffer."+name.clone())
+        row = "{\"api\":"+json.encode(opApi)?+",\"borrow\":"+json.encode(loan)?
+        +",\"buffer\":"+json.encode(buffer)?+",\"release\":"+json.encode(release)?
+        +",\"target\":"+json.encode(target)?+"}"
+        if (ops != "") ops += ","
+        ops += row
+    }
+    used = {}
+    for index in contents.len() {
+        chars = GraphCharacters(contents[index].clone())?
+        pending = LexPage { tokens:[], cursor:FirstCursor(), complete:false }
+        more = true
+        while (more) {
+            page = GraphPage(chars, pending.cursor, pending.tokens)?
+            more = !page.complete
+            tokens = page.tokens
+            limit = tokens.len() - 1
+            // A primitive may inspect the following six tokens.
+            if (more) limit -= 6
+            for i in limit {
+                if (tokens[i].kind != "Ident") continue
+                word = tokens[i].lexeme.clone()
+                if (word.starts_with("ku_boot_c_")) used[word] = 1
+                if (!word.starts_with("__ku_interop_")) continue
+                if (index != position) {
+                    if (scope.owners.len()==contents.len() && scope.owners[index]>0) continue
+                    fail "local C primitive outside the declared interop adapter"
+                }
+                if (i+5 >= tokens.len() || tokens[i+1].kind != "LParen" || tokens[i+2].kind != "String"
+                || tokens[i+2].lexeme != "self" || tokens[i+3].kind != "Comma" || tokens[i+4].kind != "String"
+                || (tokens[i+5].kind != "Comma" && tokens[i+5].kind != "RParen")) fail "expected a literal local C operation"
+                api = tokens[i+4].lexeme.clone()
+                exported = lookup(meta.values,"export."+api.clone())
+                if (exported == "") fail "undeclared local C export " + api
+                arg = tokens[i+5].kind == "Comma"
+                end = tokens[i+4].end_offset
+                if (arg) {
+                    if (i+6 >= tokens.len() || tokens[i+6].kind == "RParen") fail "empty C operation argument"
+                    end = tokens[i+5].end_offset
+                }
+                row = "{\"api\":"+json.encode(api)?+",\"end\":"+str(end)
+                +",\"primitive\":"+json.encode(word)?+",\"start\":"+str(tokens[i].offset)+"}"
+                if (edits != "") edits += ","
+                edits += row
+            }
+            pending = LexPage {tokens:Lookahead(tokens,limit)?, cursor:page.cursor, complete:page.complete}
+        }
+    }
+    // Each collision rules out one prefix. At most one iteration per
+    // conflicting identifier, including aliases from other modules.
+    ordinal = 0
+    stem = "ku_boot_c_"+scope.tag.clone()
+    helper = stem.clone()
+    collision = true
+    while (collision) {
+        collision = false
+        for i in meta.exports.len() {
+            candidate = helper.clone()+meta.exports[i].clone()
+            if (used.get_or(candidate,0)!=0) collision = true
+        }
+        if (collision) {
+            ordinal += 1
+            helper = stem.clone()+str(ordinal)+"_"
+        }
+    }
+    moduleName = adapter.clone()
+    header = meta.header.clone()
+    text = "{\"helper\":\""+helper+"\",\"module\":"+json.encode(moduleName)?+",\"header\":"+json.encode(header)?
+    +",\"files\":"+encodedNames(meta.files)?+",\"ops\":["+ops+"],\"edits\":["+edits+"]}"
+    return ok(text)
+}
+
+fn NativeSnapshot(&root: str, &prefix: str, &names: [str], &contents: [str], &dest: str): null! {
+    folder = root.clone()+"/"+prefix.clone()
+    meta = descriptor(folder,fs.read(fileName(folder,"ku.interop")?)?,false,false,"")?
+    adapter = prefix.clone()+meta.adapter.clone()
+    slot = -1
+    for i in names.len() {
+        if (names[i] == adapter) slot = i
+    }
+    if (slot == -1 || dest == "") return ok(null)
+    record = bindings(adapter,meta,contents,slot,BindingScope{owners:[],tag:""})?
+    paths = meta.files.clone()
+    paths = paths.push(meta.header.clone())
+    files: [str] = []
+    total = 0
+    for name in paths.clone() {
+        content = fs.read(fileName(folder,name)?)?
+        total = total + content.byte_len()
+        if (total > 32000000) fail "native source snapshot exceeds 32 MB"
+        files = files.push(content)
+    }
+    for i in paths.len() {
+        StageSource(dest,".ku-interop/"+paths[i].clone(),files[i].clone())?
+    }
+    StageSource(dest,".ku-interop.json",record)?
+    return ok(null)
+}
+
+fn captured(&tree: PackageContents, &name: str): str! {
+    for i in tree.paths.len() {
+        if (tree.paths[i] == name) return ok(tree.contents[i].clone())
+    }
+    fail "missing locked Rust package input "+name.clone()
+}
+
+fn RustSnapshot(&root: str, &prefix: str, &digest: str, &names: [str], &contents: [str], &dest: str): null! {
+    if (dest == "" || !prefix.ends_with("/src/") || prefix.len() <= 5) fail "invalid locked package root"
+    folder = root.clone()+"/"+prefix.clone()
+    package = string.slice(prefix.clone(),0,prefix.len()-5)?
+    tree = PackageSnapshot(root.clone()+"/"+package,true,true)?
+    if (tree.digest != digest) fail "Rust package changed during discovery"
+    raw = captured(tree,"ku.interop")?
+    if (raw.byte_len()>65536 || (!raw.starts_with("kind = \"rust\"\n") && !raw.starts_with("kind = \"rust\"\r\n"))) {
+        fail "expected a locked Rust provider"
+    }
+    spec = ReadProperties(raw,3,true)?
+    manifest = lookup(spec,"manifest")
+    native = lookup(spec,"native")
+    kind = lookup(spec,"kind")
+    if (kind != "rust" || native == "" || native == "ku.interop"
+    || (manifest != "Cargo.toml" && !manifest.ends_with("/Cargo.toml"))) fail "invalid Rust binding descriptor"
+    fileName(folder,manifest)?
+    fileName(folder,native)?
+    captured(tree,manifest)?
+    captured(tree,string.slice(manifest.clone(),0,manifest.len()-10)?+"Cargo.lock")?
+    meta = descriptor(folder,captured(tree,native)?,true,false,"")?
+    captured(tree,meta.header)?
+    adapter = prefix.clone()+meta.adapter.clone()
+    slot = -1
+    for i in names.len() {
+        if (!names[i].starts_with(prefix)) continue
+        path = string.slice(names[i].clone(),prefix.len(),names[i].len())?
+        data = captured(tree,path)?
+        if (data != contents[i]) fail "Rust package module changed during discovery"
+        if (names[i] == adapter) slot = i
+    }
+    record = bindings(adapter,meta,contents,slot,BindingScope{owners:[],tag:""})?
+    if (slot < 0) return ok(null)
+    seen = {}
+    for i in tree.paths.len() {
+        name = tree.paths[i].clone()
+        fileName(folder,name)?
+        lower = name.lower()
+        guarded = "/"+lower.clone()+"/"
+        if (guarded.contains("/.cargo/") || guarded.contains("/rust-toolchain/") || guarded.contains("/rust-toolchain.toml/")
+        || guarded.contains("/ku-foreign-build.a/") || guarded.contains("/ku-foreign-build.lib/")) fail "reserved Rust package file"
+        if (seen.get_or(lower,0) != 0) fail "ambiguous Rust package path"
+        seen[lower] = 1
+    }
+    checksum = tree.digest.clone()
+    details = "{\"checksum\":"+json.encode(checksum)?+",\"manifest\":"+json.encode(manifest)?
+    +",\"paths\":"+encodedNames(tree.paths)?+"}"
+    for i in tree.paths.len() {
+        StageSource(dest,".ku-interop/"+tree.paths[i].clone(),tree.contents[i].clone())?
+    }
+    StageSource(dest,".ku-interop-rust.json",details)?
+    StageSource(dest,".ku-interop.json",record)?
+    return ok(null)
+}
+
+// Dispatch by the private descriptor. The original Rust branch also verifies
+// its own captured bytes before making its adapter available.
+fn LockedSnapshot(&root: str, &prefix: str, &digest: str, &names: [str], &contents: [str], &dest: str): null! {
+    if (dest == "" || !prefix.ends_with("/src/") || prefix.len() <= 5) fail "invalid locked package root"
+    original = root.clone()+"/"+prefix.clone()
+    probe = fs.read(fileName(original,"ku.interop")?)?
+    if (!probe.starts_with("kind = \"native\"\n") && !probe.starts_with("kind = \"native\"\r\n")) {
+        return RustSnapshot(root,prefix,digest,names,contents,dest)
+    }
+    base = dest.clone()+"/.ku-interop-pkg"
+    package = string.slice(prefix.clone(),0,prefix.len()-5)?
+    paths = LockedTree(root.clone()+"/"+package,dest,digest)?
+    try {
+        spec = ReadLockedSpec(base.clone()+"/src/","")?
+        StageLockedC(base+"/src/",prefix,digest,names,contents,paths,dest,spec,BindingScope{owners:[],tag:""})?
+    } catch (problem) {
+        DropLockedTree(dest.clone()+"/.ku-interop-pkg",0)?
+        fail problem.message
+    }
+    return ok(null)
+}
+
+fn ReadLockedSpec(&folder:str,&tag:str):Descriptor! {
+    return descriptor(folder,fs.read(fileName(folder,"ku.interop")?)?,false,true,tag)
+}
+
+fn StageLockedC(folder: str, &prefix: str, &digest: str, &names: [str], &contents: [str],
+                &paths: [str], &dest: str, &meta:Descriptor, &scope:BindingScope): null! {
+    adapter = prefix.clone()+meta.adapter.clone()
+    slot = -1
+    for i in names.len() {
+        if (!names[i].starts_with(prefix)) continue
+        relative = string.slice(names[i].clone(),prefix.len(),names[i].len())?
+        if (fs.read(fileName(folder,relative)?)? != contents[i]) fail "C package module changed during discovery"
+        if (names[i] == adapter) slot = i
+    }
+    if (slot < 0) fail "no imported C package adapter"
+    seen = {}
+    headers: [str] = []
+    for path in paths.clone() {
+        lower = path.lower()
+        if (seen.get_or(lower,0) != 0) fail "ambiguous C package path"
+        if (meta.bridge!="" && (lower=="ku_cpp_bridge.h" || lower=="ku_cpp_bridge.cpp"
+            || lower.starts_with("ku_cpp_bridge.h/") || lower.starts_with("ku_cpp_bridge.cpp/")))
+            fail "reserved C++ bridge file name"
+        seen[lower] = 1
+        if (path.ends_with(".h")) {
+            fileName(folder,path)?
+            headers = headers.push(path)
+        }
+    }
+    if (scope.tag!="") {
+        if (scope.owners.len()!=names.len() || scope.owners[slot]<=0 || str(scope.owners[slot]-1)+"_"!=scope.tag)
+            fail "mismatched native adapter identity"
+    }
+    record = bindings(adapter,meta,contents,slot,scope)?
+    side = "{\"checksum\":"+json.encode(digest)?+",\"headers\":"+encodedNames(headers)?
+        +",\"system\":"+encodedNames(meta.system)?+meta.bridge.clone()+"}"
+    StageSource(dest,".ku-interop-c.json",side)?
+    try {
+        StageSource(dest,".ku-interop.json",record)?
+    } catch (issue) {
+        fs.remove_file(dest.clone()+"/.ku-interop-c.json")?
+        fail issue.message
+    }
+    return ok(null)
+}

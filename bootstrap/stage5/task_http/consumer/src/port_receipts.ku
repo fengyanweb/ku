@@ -1,0 +1,83 @@
+// Physical frame slots are sparse. Cleanup receipt ids are always dense.
+import { FrameImage } from "./frame_storage.ku"
+import { PortTemplate } from "./port_trust.ku"
+
+fn PortCount(&s:str,&word:str):int {
+    rest=s.clone().replace(word.clone(),"")
+    return (s.byte_len()-rest.byte_len())/word.byte_len()
+}
+
+fn PortValidate(&f:FrameImage,owner:int,&params:[str],blocking:bool):null! {
+    if (f.owner!=owner || owner<0 || owner>=64 || f.types.len()>64 || params.len()>f.types.len())
+        fail "task parameter slots"
+    for i in params.len() {
+        if (params[i]!=f.types[i] || params[i].contains("|")) fail "task parameter type"
+    }
+    index=0
+    for slot in f.types.len() {
+        if (f.types[slot]!="#task") continue
+        if (index>=f.owners.len() || f.owners[index]!=slot) fail "task registration order"
+        index+=1
+    }
+    if (index!=f.owners.len() || index!=2*PortCount(f.drive,"ku_task_host_await("))
+        fail "task registration count"
+    if (f.states<1 || f.states>4096 || PortCount(f.drive,"\n  case ")!=f.states)
+        fail "task state table size"
+    stateCount=f.states
+    for state in stateCount {
+        if (!f.drive.contains("\n  case "+str(state)+"u:;")) fail "task state not emitted"
+    }
+    if (blocking!=f.drive.contains("ku_task_host_http_object(")) fail "task blocking feature"
+    return ok(null)
+}
+
+// Two decimal limbs keep bit 63 exact on signed Ku integers.
+fn PortMask(&types:[str],all:bool):str {
+    hi=0
+    lo=0
+    for i in types.len() {
+        value=lo*2
+        if (all || types[types.len()-1-i]=="#task") value+=1
+        hi=hi*2+value/1000000000
+        lo=value%1000000000
+    }
+    if (hi==0) return str(lo)
+    part=str(lo)
+    for i in 9-part.byte_len() { part="0"+part.clone() }
+    return str(hi)+part
+}
+
+fn transfer(slot:int,index:int):str {
+    bit="UINT64_C(1)<<"+str(slot)
+    code="  if (instance->frame.header.initialized & ("+bit.clone()+")) {\n"
+    code+="    KuTaskValueV1* child=&instance->frame.s_"+str(slot)+";\n"
+    code+="    uint32_t moved=ku_task_value_check(child);\n    if (moved!=KU_TASK_DRIVER_OK) return moved;\n"
+    code+="    if (child->tag==KU_TASK_VALUE_LIVE) {\n"
+    code+="      moved=ku_task_driver_owner_drop_receipt(&child->ticket,&child->owner,instance->drain_deadline,&instance->receipts["+str(index)+"]);\n"
+    code+="      if (moved!=KU_TASK_DRIVER_OK) return moved;\n      instance->receipt_mask |= UINT64_C(1)<<"+str(index)+";\n    }\n"
+    code+="    *child=(KuTaskValueV1){0};\n    instance->frame.header.initialized &= ~("+bit+");\n  }\n"
+    return code
+}
+
+fn PortReceipts(template:str,&f:FrameImage,&mask:str):str! {
+    count=f.owners.len()
+    field=""
+    moves=""
+    cancel=""
+    read=""
+    wait=""
+    if (count>0) {
+        field="  KuTaskDriverCleanupReceiptV1 receipts["+str(count)+"];"
+        cancel=PortTemplate("cancel_receipts.c.in")?
+        read=PortTemplate("read_receipts.c.in")?
+        wait=PortTemplate("wait_receipts.c.in")?
+        for i in count { moves+=transfer(f.owners[i],i) }
+    }
+    condition="(instance->frame.header.initialized & UINT64_C("+mask.clone()+")) || instance->receipt_mask"
+    c=template.replace("@DRAIN_HAS_OWNERS@",condition).replace("@RECEIPT_FIELD@",field)
+    c=c.replace("@TRANSFERS@",moves).replace("@CANCEL_RECEIPTS@",cancel)
+    c=c.replace("@READ_RECEIPTS@",read).replace("@WAIT_RECEIPTS@",wait)
+    c=c.replace("@TASK_COUNT@",str(count))
+    if (PortCount(c,"ku_task_driver_owner_drop_receipt(")!=count) fail "task transfer count"
+    return ok(c)
+}

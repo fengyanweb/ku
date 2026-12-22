@@ -1,0 +1,2940 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <errno.h>
+#include <limits.h>
+#include <math.h>
+
+#if defined(_WIN32)
+#if defined(_MSC_VER)
+__declspec(dllimport) unsigned long long __stdcall GetTickCount64(void);
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((dllimport)) unsigned long long __attribute__((stdcall)) GetTickCount64(void);
+#else
+unsigned long long GetTickCount64(void);
+#endif
+#endif
+
+static int ku_output_stream_write(FILE*, const void*, size_t);
+static int ku_output_write(const void*, size_t);
+static int ku_output_printf(const char*, ...);
+static int ku_output_flush(void);
+typedef struct KuString {
+  uint8_t* ptr;
+  size_t len;
+  size_t capacity;
+  uint8_t storage;
+} KuString;
+enum { KU_STRING_STATIC = 0, KU_STRING_OWNED = 1 };
+static KuString ku_string_static(const uint8_t* ptr, size_t len) {
+  return (KuString){ (uint8_t*)ptr, len, 0, KU_STRING_STATIC };
+}
+static KuString ku_string_clone(KuString value) {
+  if (value.storage == KU_STRING_STATIC) return value;
+  if (!value.ptr) return (KuString){0};
+  size_t capacity = value.len ? value.len : 1;
+  uint8_t* data = (uint8_t*)malloc(capacity);
+  if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
+  if (value.len) memcpy(data, value.ptr, value.len);
+  return (KuString){ data, value.len, capacity, KU_STRING_OWNED };
+}
+static KuString ku_string_move(KuString* value) {
+  KuString moved = *value;
+  *value = (KuString){0};
+  return moved;
+}
+static void ku_string_drop(KuString* value) {
+  if (!value) return;
+  if (value->storage == KU_STRING_OWNED && value->ptr) free(value->ptr);
+  *value = (KuString){0};
+}
+static void ku_string_write(FILE* stream, KuString value) {
+  if (!stream || !value.ptr || value.len == 0) return;
+  if (stream == stdout || stream == stderr) { if (ku_output_stream_write(stream, value.ptr, value.len) < 0) exit(1); return; }
+  size_t offset = 0;
+  while (offset < value.len) {
+    size_t written = fwrite(value.ptr + offset, 1, value.len - offset, stream);
+    if (written == 0) {
+      if (stream != stderr) fputs("output write failed\n", stderr);
+      exit(1);
+    }
+    offset += written;
+  }
+}
+static size_t ku_size_add(size_t left, size_t right, const char* what) {
+  if (right > SIZE_MAX - left) { fprintf(stderr, "%s is too large\n", what); exit(1); }
+  return left + right;
+}
+static size_t ku_size_mul(size_t left, size_t right, const char* what) {
+  if (left != 0 && right > SIZE_MAX / left) { fprintf(stderr, "%s is too large\n", what); exit(1); }
+  return left * right;
+}
+static size_t ku_collection_capacity(size_t current, size_t required, size_t element_size, const char* what) {
+  size_t limit = SIZE_MAX / element_size;
+  if (required > limit || current > limit) { fprintf(stderr, "%s is too large\n", what); exit(1); }
+  size_t capacity = current ? current : (limit < 8 ? limit : 8);
+  while (capacity < required) capacity = capacity > limit / 2 ? limit : capacity * 2;
+  return capacity;
+}
+static bool ku_string_equal(KuString left, KuString right) {
+  return left.len == right.len && (left.len == 0 || memcmp(left.ptr, right.ptr, left.len) == 0);
+}
+static KuString ku_string_concat(KuString left, KuString right) {
+  size_t len = ku_size_add(left.len, right.len, "string allocation");
+  uint8_t* data = (uint8_t*)malloc(len ? len : 1);
+  if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
+  if (left.len) memcpy(data, left.ptr, left.len);
+  if (right.len) memcpy(data + left.len, right.ptr, right.len);
+  return (KuString){ data, len, len, KU_STRING_OWNED };
+}
+/* Only lowered local str += uses this helper. Its RHS is already fully
+            evaluated into a separate owner; no user callback runs during reuse. */
+static KuString ku_string_concat_reuse(KuString* source, KuString right) {
+  if (right.len == 0) return ku_string_move(source);
+  size_t len = ku_size_add(source->len, right.len, "string allocation");
+  KuString result = *source;
+  size_t capacity = result.capacity > result.len ? result.capacity : result.len;
+  if (result.storage != KU_STRING_OWNED || len > capacity) {
+    capacity = ku_collection_capacity(capacity, len, 1, "string allocation");
+    uint8_t* data = result.storage == KU_STRING_OWNED ? (uint8_t*)realloc(result.ptr, capacity) : (uint8_t*)malloc(capacity);
+    if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (result.storage != KU_STRING_OWNED && result.len) memcpy(data, result.ptr, result.len);
+    result.ptr = data;
+    result.storage = KU_STRING_OWNED;
+  }
+  memcpy(result.ptr + result.len, right.ptr, right.len);
+  result.len = len;
+  result.capacity = capacity;
+  *source = (KuString){0};
+  return result;
+}
+static char* ku_string_to_cstr(KuString value) {
+  size_t capacity = ku_size_add(value.len, 1, "C string allocation");
+  char* data = (char*)malloc(capacity);
+  if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
+  if (value.len) memcpy(data, value.ptr, value.len);
+  data[value.len] = '\0';
+  return data;
+}
+static KuString ku_string_from_int(int64_t value) {
+  char buf[24];
+  int n = snprintf(buf, sizeof(buf), "%lld", (long long)value);
+  if (n <= 0) return (KuString){0};
+  uint8_t* data = (uint8_t*)malloc((size_t)n);
+  if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
+  memcpy(data, buf, (size_t)n);
+  return (KuString){ data, (size_t)n, (size_t)n, KU_STRING_OWNED };
+}
+static KuString ku_string_from_bool(bool value) {
+  return value ? ku_string_static((const uint8_t*)"true", 4) : ku_string_static((const uint8_t*)"false", 5);
+}
+static size_t ku_string_char_len(KuString s) {
+  size_t count = 0;
+  for (size_t i = 0; i < s.len; i++) { if ((s.ptr[i] & 0xC0) != 0x80) count++; }
+  return count;
+}
+static bool ku_bytes_find(KuString hay, KuString needle, size_t from, size_t* out) {
+  if (from > hay.len) return false;
+  if (needle.len == 0) { *out = from; return true; }
+  if (needle.len > hay.len - from) return false;
+  size_t last = hay.len - needle.len;
+  for (size_t i = from;; i++) {
+    if (memcmp(hay.ptr + i, needle.ptr, needle.len) == 0) { *out = i; return true; }
+    if (i == last) break;
+  }
+  return false;
+}
+static bool ku_string_contains(KuString hay, KuString needle) {
+  size_t at; return ku_bytes_find(hay, needle, 0, &at);
+}
+static bool ku_string_starts_with(KuString s, KuString prefix) {
+  return prefix.len <= s.len && (prefix.len == 0 || memcmp(s.ptr, prefix.ptr, prefix.len) == 0);
+}
+static bool ku_string_ends_with(KuString s, KuString suffix) {
+  return suffix.len <= s.len && (suffix.len == 0 || memcmp(s.ptr + (s.len - suffix.len), suffix.ptr, suffix.len) == 0);
+}
+static KuString ku_string_alloc(size_t len) {
+  if (len == 0) return (KuString){0};
+  uint8_t* data = (uint8_t*)malloc(len);
+  if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
+  return (KuString){ data, len, len, KU_STRING_OWNED };
+}
+static KuString ku_string_replace(KuString s, KuString from, KuString to) {
+  if (from.len == 0) {
+    /* Count the same byte chunks that the copy loop consumes. This remains safe
+       even if an ABI caller hands us malformed UTF-8. */
+    size_t chunks = 0, scan = 0;
+    while (scan < s.len) {
+      size_t next = scan + 1;
+      while (next < s.len && (s.ptr[next] & 0xC0) == 0x80) next++;
+      chunks++;
+      scan = next;
+    }
+    size_t slots = ku_size_add(chunks, 1, "string replacement");
+    size_t inserted = ku_size_mul(to.len, slots, "string replacement");
+    size_t out_len = ku_size_add(inserted, s.len, "string replacement");
+    KuString out = ku_string_alloc(out_len);
+    size_t o = 0, i = 0;
+    if (to.len) { memcpy(out.ptr + o, to.ptr, to.len); o += to.len; }
+    while (i < s.len) {
+      size_t j = i + 1;
+      while (j < s.len && (s.ptr[j] & 0xC0) == 0x80) j++;
+      memcpy(out.ptr + o, s.ptr + i, j - i); o += j - i;
+      if (to.len) { memcpy(out.ptr + o, to.ptr, to.len); o += to.len; }
+      i = j;
+    }
+    return out;
+  }
+  size_t count = 0, i = 0, at;
+  while (ku_bytes_find(s, from, i, &at)) { count++; i = at + from.len; }
+  if (count == 0) return ku_string_clone(s);
+  size_t removed = ku_size_mul(count, from.len, "string replacement");
+  size_t added = ku_size_mul(count, to.len, "string replacement");
+  size_t out_len = ku_size_add(s.len - removed, added, "string replacement");
+  KuString out = ku_string_alloc(out_len);
+  size_t o = 0, prev = 0;
+  i = 0;
+  while (ku_bytes_find(s, from, i, &at)) {
+    if (at > prev) { memcpy(out.ptr + o, s.ptr + prev, at - prev); o += at - prev; }
+    if (to.len) { memcpy(out.ptr + o, to.ptr, to.len); o += to.len; }
+    prev = at + from.len;
+    i = prev;
+  }
+  if (s.len > prev) { memcpy(out.ptr + o, s.ptr + prev, s.len - prev); o += s.len - prev; }
+  return out;
+}
+
+typedef struct KuError {
+  KuString domain;
+  KuString code;
+  KuString message;
+} KuError;
+static KuError ku_error_make(KuString domain, KuString code, KuString message) {
+  return (KuError){ domain, code, message };
+}
+static KuError ku_error_clone(KuError error) {
+  return (KuError){ ku_string_clone(error.domain), ku_string_clone(error.code), ku_string_clone(error.message) };
+}
+static KuError ku_error_move(KuError* error) {
+  KuError moved = *error;
+  *error = (KuError){0};
+  return moved;
+}
+static void ku_error_drop(KuError* error) {
+  if (!error) return;
+  ku_string_drop(&error->domain);
+  ku_string_drop(&error->code);
+  ku_string_drop(&error->message);
+  *error = (KuError){0};
+}
+typedef struct KuTime {
+  uint64_t tag;
+  int64_t millis;
+} KuTime;
+#define KU_TIME_TAG UINT64_C(0x4b7554696d650001)
+static void ku_time_fail(const char* message) {
+  fprintf(stderr, "%s\n", message);
+  exit(1);
+}
+static int64_t ku_time_timespec_millis(const struct timespec* ts, const char* operation) {
+  if (!ts || ts->tv_nsec < 0 || ts->tv_nsec >= 1000000000L) ku_time_fail(operation);
+  if ((time_t)-1 > (time_t)0 && ts->tv_sec > (time_t)INT64_MAX) ku_time_fail(operation);
+  int64_t seconds = (int64_t)ts->tv_sec;
+  if (seconds > INT64_MAX / 1000 || seconds < INT64_MIN / 1000) ku_time_fail(operation);
+  int64_t millis = seconds * 1000;
+  int64_t fraction = (int64_t)(ts->tv_nsec / 1000000L);
+  if (millis > INT64_MAX - fraction) ku_time_fail(operation);
+  return millis + fraction;
+}
+static int64_t ku_time_now_millis(void) {
+  struct timespec ts = {0};
+  if (timespec_get(&ts, TIME_UTC) != TIME_UTC) ku_time_fail("time: wall clock unavailable");
+  return ku_time_timespec_millis(&ts, "time: wall clock is outside supported range");
+}
+static int64_t ku_time_steady_millis(void) {
+#if defined(_WIN32)
+  unsigned long long ticks = GetTickCount64();
+  if (ticks > (unsigned long long)INT64_MAX) ku_time_fail("time.steady_millis: clock is outside supported range");
+  return (int64_t)ticks;
+#else
+  struct timespec ts = {0};
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) ku_time_fail("time.steady_millis: monotonic clock unavailable");
+  return ku_time_timespec_millis(&ts, "time.steady_millis: clock is outside supported range");
+#endif
+}
+static KuTime ku_time_instant(void) {
+  return (KuTime){ KU_TIME_TAG, ku_time_now_millis() };
+}
+static void ku_time_validate(KuTime value) {
+  if (value.tag != KU_TIME_TAG) ku_time_fail("time: expected Time value");
+}
+static KuString ku_time_kind(KuTime value) {
+  ku_time_validate(value);
+  return ku_string_static((const uint8_t*)"time.time", 9);
+}
+static int64_t ku_time_value_millis(KuTime value) {
+  ku_time_validate(value);
+  return value.millis;
+}
+static bool ku_time_equal(KuTime left, KuTime right) {
+  ku_time_validate(left);
+  ku_time_validate(right);
+  return left.millis == right.millis;
+}
+static int64_t ku_time_elapsed(KuTime previous) {
+  ku_time_validate(previous);
+  int64_t now = ku_time_now_millis();
+  if ((previous.millis > 0 && now < INT64_MIN + previous.millis) ||
+      (previous.millis < 0 && now > INT64_MAX + previous.millis)) {
+    ku_time_fail("time.elapsed: elapsed milliseconds overflow");
+  }
+  return now - previous.millis;
+}
+static void ku_time_print(KuTime value) {
+  ku_time_validate(value);
+  ku_output_printf("{ kind: time.time, millis: %lld }", (long long)value.millis);
+}
+
+
+#define __ku_duration_tag UINT64_C(0x4b75447572610001)
+static void __ku_duration_validate(KuTime value) {
+  if (value.tag != __ku_duration_tag) ku_time_fail("time: expected Duration value");
+}
+static KuString __ku_duration_kind(KuTime value) {
+  __ku_duration_validate(value);
+  return ku_string_static((const uint8_t*)"time.duration", 13);
+}
+static int64_t __ku_duration_value_millis(KuTime value) {
+  __ku_duration_validate(value); return value.millis;
+}
+static bool __ku_duration_equal(KuTime left, KuTime right) {
+  __ku_duration_validate(left); __ku_duration_validate(right);
+  return left.millis == right.millis;
+}
+static bool __ku_duration_mixed_equal(KuTime left, KuTime right) {
+  if (left.tag == KU_TIME_TAG) ku_time_validate(left);
+  else __ku_duration_validate(left);
+  if (right.tag == KU_TIME_TAG) ku_time_validate(right);
+  else __ku_duration_validate(right);
+  return left.tag == right.tag && left.millis == right.millis;
+}
+static void __ku_duration_print(KuTime value) {
+  __ku_duration_validate(value);
+  ku_output_printf("{ kind: time.duration, millis: %lld }", (long long)value.millis);
+}
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <process.h>
+#if defined(_MSC_VER)
+#pragma comment(lib, "ws2_32.lib")
+#endif
+#else
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#endif
+
+#define KU_SERVICE_OUTPUT_SUPPORTED 1
+/* @c_service_output.c */
+#define KU_MAX_CALL_DEPTH 512
+#if defined(_MSC_VER)
+#define KU_THREAD_LOCAL __declspec(thread)
+#else
+#define KU_THREAD_LOCAL _Thread_local
+#endif
+static KU_THREAD_LOCAL long __ku_call_depth = 0;
+
+#define KU_HANDLER_CLEANUP_GRACE_MS 1000ULL
+static KU_THREAD_LOCAL unsigned long long __ku_handler_deadline = 0;
+static KU_THREAD_LOCAL unsigned long long __ku_handler_cleanup_deadline = 0;
+static KU_THREAD_LOCAL int __ku_handler_timed_out = 0;
+static KU_THREAD_LOCAL unsigned long __ku_handler_unwind_depth = 0;
+static unsigned long long __ku_handler_now_ms(void) {
+#if defined(_WIN32)
+  return GetTickCount64();
+#else
+  struct timespec ts = {0};
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) { fputs("monotonic clock unavailable\n", stderr); exit(1); }
+  return (unsigned long long)ts.tv_sec * 1000ULL + (unsigned long long)(ts.tv_nsec / 1000000L);
+#endif
+}
+static void __ku_handler_timeout_begin(unsigned long long timeout_ms) {
+  unsigned long long now = __ku_handler_now_ms();
+  __ku_handler_timed_out = 0;
+  __ku_handler_unwind_depth = 0;
+  __ku_handler_cleanup_deadline = 0;
+  __ku_handler_deadline = (~0ULL - now < timeout_ms) ? ~0ULL : now + timeout_ms;
+}
+#if defined(_MSC_VER)
+#define KU_HANDLER_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define KU_HANDLER_NOINLINE __attribute__((noinline))
+#else
+#define KU_HANDLER_NOINLINE
+#endif
+#if defined(__APPLE__)
+/* Retain TLS addresses across loop polls, never the values or sampled time. */
+static KU_HANDLER_NOINLINE int __ku_handler_timeout_poll_active(unsigned long long* deadline, int* timed_out) {
+  unsigned long long now = __ku_handler_now_ms();
+  if (!*timed_out && *deadline != 0 && now >= *deadline) *timed_out = 1;
+  if (!*timed_out) return 0;
+  if (__ku_handler_unwind_depth == 0) return 1;
+  return __ku_handler_cleanup_deadline != 0 && now >= __ku_handler_cleanup_deadline;
+}
+#else
+static KU_HANDLER_NOINLINE int __ku_handler_timeout_poll_active(void) {
+  unsigned long long now = __ku_handler_now_ms();
+  if (!__ku_handler_timed_out && __ku_handler_deadline != 0 && now >= __ku_handler_deadline) __ku_handler_timed_out = 1;
+  if (!__ku_handler_timed_out) return 0;
+  if (__ku_handler_unwind_depth == 0) return 1;
+  return __ku_handler_cleanup_deadline != 0 && now >= __ku_handler_cleanup_deadline;
+}
+#endif
+#undef KU_HANDLER_NOINLINE
+static inline int __ku_handler_timeout_poll(void) {
+  if (!__ku_handler_timed_out && __ku_handler_deadline == 0) return 0;
+#if defined(__APPLE__)
+  return __ku_handler_timeout_poll_active(&__ku_handler_deadline, &__ku_handler_timed_out);
+#else
+  return __ku_handler_timeout_poll_active();
+#endif
+}
+static void __ku_handler_timeout_enter(void) {
+  if (__ku_handler_cleanup_deadline == 0) {
+    unsigned long long now = __ku_handler_now_ms();
+    __ku_handler_cleanup_deadline = (~0ULL - now < KU_HANDLER_CLEANUP_GRACE_MS) ? ~0ULL : now + KU_HANDLER_CLEANUP_GRACE_MS;
+  }
+  __ku_handler_unwind_depth++;
+}
+static void __ku_handler_timeout_leave(void) { if (__ku_handler_unwind_depth != 0) __ku_handler_unwind_depth--; }
+static int __ku_handler_timeout_finish(void) {
+  if (!__ku_handler_timed_out && __ku_handler_deadline != 0 && __ku_handler_now_ms() >= __ku_handler_deadline) __ku_handler_timed_out = 1;
+  int timed_out = __ku_handler_timed_out;
+  __ku_handler_deadline = 0;
+  __ku_handler_cleanup_deadline = 0;
+  __ku_handler_timed_out = 0;
+  __ku_handler_unwind_depth = 0;
+  return timed_out;
+}
+
+
+/* A return mailbox, not a persistent cancellation flag. Every generated call
+ * takes it immediately; only execution roots reset it. No owning payload. */
+enum { KU_SYNC_EXIT_NONE = 0u, KU_SYNC_EXIT_ARITHMETIC_FATAL = 1u,
+       KU_SYNC_EXIT_CLEANUP_ABORT = 2u, KU_SYNC_EXIT_HTTP_JSON_FATAL = 3u };
+typedef struct KuSyncExitSignal {
+  uint8_t kind;
+  uint8_t arithmetic_status;
+  const uint8_t* static_message;
+  size_t static_message_len;
+} KuSyncExitSignal;
+static KU_THREAD_LOCAL KuSyncExitSignal __ku_sync_return_signal;
+static void __ku_sync_reset(void) { __ku_sync_return_signal = (KuSyncExitSignal){0}; }
+static KuSyncExitSignal __ku_sync_take(void) {
+  /* Only reset/take or a nonempty publish write this mailbox. */
+  if (__ku_sync_return_signal.kind == KU_SYNC_EXIT_NONE)
+    return (KuSyncExitSignal){0};
+  KuSyncExitSignal signal = __ku_sync_return_signal;
+  __ku_sync_return_signal = (KuSyncExitSignal){0};
+  return signal;
+}
+static void __ku_sync_publish(KuSyncExitSignal signal) {
+  if (signal.kind != KU_SYNC_EXIT_NONE && __ku_sync_return_signal.kind == KU_SYNC_EXIT_NONE)
+    __ku_sync_return_signal = signal;
+}
+static void __ku_sync_raise_math(uint32_t status) {
+  /* These are the existing pure arithmetic helper success/error statuses.
+   * The mailbox is emitted even when comparison-only code needs no helpers. */
+  if (status == 0u) return;
+  KuSyncExitSignal signal = {0};
+  signal.kind = (__ku_handler_timed_out && __ku_handler_unwind_depth != 0)
+      ? KU_SYNC_EXIT_CLEANUP_ABORT : KU_SYNC_EXIT_ARITHMETIC_FATAL;
+  signal.arithmetic_status = (uint8_t)status;
+  __ku_sync_publish(signal);
+}
+/* Callers may only supply a proven static view. No owner crosses the mailbox. */
+static void __ku_sync_raise_http_json(const uint8_t* message, size_t len) {
+  KuSyncExitSignal signal = {0};
+  signal.kind = KU_SYNC_EXIT_HTTP_JSON_FATAL;
+  signal.static_message = message;
+  signal.static_message_len = len;
+  __ku_sync_publish(signal);
+}
+static const char* __ku_sync_error_message(KuSyncExitSignal signal) {
+  if (signal.kind == KU_SYNC_EXIT_HTTP_JSON_FATAL && signal.static_message)
+    return (const char*)signal.static_message;
+  return signal.arithmetic_status == 2u ? "division by zero" : "integer overflow";
+}
+static size_t __ku_sync_error_message_length(KuSyncExitSignal signal) {
+  if (signal.kind == KU_SYNC_EXIT_HTTP_JSON_FATAL && signal.static_message)
+    return signal.static_message_len;
+  return strlen(__ku_sync_error_message(signal));
+}
+static int __ku_sync_finish_request(KuSyncExitSignal* signal) {
+  *signal = __ku_sync_take();
+  int selected_timeout = __ku_handler_timed_out;
+  int polled_timeout = __ku_handler_timeout_finish();
+  /* A math failure is classified at its operation/guard, not by a later root
+   * clock sample. Already-selected timeout still owns the response as 504. */
+  return signal->kind == KU_SYNC_EXIT_NONE ? polled_timeout : selected_timeout;
+}
+typedef enum { KU_NULL=0, KU_INT, KU_FLOAT, KU_BOOL, KU_STR, KU_OBJECT, KU_ARRAY, KU_FUNCTION } KuValueTag;
+typedef struct KuValue KuValue;
+typedef struct KuObject KuObject;
+typedef struct KuValueArray KuValueArray;
+struct KuValue { KuValueTag tag; union { int64_t i; double f; bool b; KuString s; KuObject* o; KuValueArray* arr; struct { void* invoke; void* env; } fn; } as; };
+typedef struct { KuString key; KuValue value; bool used; } KuEntry;
+struct KuObject { size_t len; size_t cap; KuEntry* entries; };
+struct KuValueArray { size_t len; size_t cap; KuValue* data; };
+static void ku_value_drop(KuValue*);
+static KuValue ku_value_move(KuValue*);
+static KuValue ku_value_clone(KuValue);
+static void ku_object_drop(KuObject*);
+static KuObject* ku_object_move(KuObject**);
+static KuObject* ku_object_clone(KuObject*);
+
+typedef struct KuResult_null KuResult_null;
+typedef struct KuResult_str KuResult_str;
+typedef struct KuResult_kuvalue KuResult_kuvalue;
+typedef struct KuResult_int KuResult_int;
+typedef struct KuResult_struct___ku_http_response KuResult_struct___ku_http_response;
+typedef struct KuResult_struct___ku_object KuResult_struct___ku_object;
+typedef struct KuClosure_fn_struct___ku_http_request__to_struct___ku_http_response KuClosure_fn_struct___ku_http_request__to_struct___ku_http_response;
+
+static void ku_array_bounds_fail(int64_t index, size_t len) {
+  fprintf(stderr, "array/index_out_of_bounds: index %lld out of bounds for length %zu\n", (long long)index, len);
+  exit(1);
+}
+
+typedef struct { size_t len; int64_t* data; size_t capacity; } KuArray_int;
+
+static KuArray_int ku_array_clone_int(KuArray_int array);
+static void ku_array_drop_int(KuArray_int* array);
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+typedef volatile __int64 KuAtomicRefcount;
+#define KU_REFCOUNT_MAX ((size_t)INT64_MAX)
+static void ku_atomic_refcount_init(KuAtomicRefcount* counter) { *counter = 1; }
+static size_t ku_atomic_refcount_load(KuAtomicRefcount* counter) {
+  return (size_t)_InterlockedCompareExchange64(counter, 0, 0);
+}
+static bool ku_atomic_refcount_compare_exchange_relaxed(
+    KuAtomicRefcount* counter, size_t* expected, size_t desired) {
+  __int64 observed = _InterlockedCompareExchange64(
+      counter, (__int64)desired, (__int64)*expected);
+  if ((size_t)observed == *expected) return true;
+  *expected = (size_t)observed;
+  return false;
+}
+static bool ku_atomic_refcount_compare_exchange_acq_rel(
+    KuAtomicRefcount* counter, size_t* expected, size_t desired) {
+  return ku_atomic_refcount_compare_exchange_relaxed(counter, expected, desired);
+}
+#else
+#include <stdatomic.h>
+typedef _Atomic size_t KuAtomicRefcount;
+#define KU_REFCOUNT_MAX SIZE_MAX
+static void ku_atomic_refcount_init(KuAtomicRefcount* counter) {
+  atomic_init(counter, (size_t)1);
+}
+static size_t ku_atomic_refcount_load(KuAtomicRefcount* counter) {
+  return atomic_load_explicit(counter, memory_order_relaxed);
+}
+static bool ku_atomic_refcount_compare_exchange_relaxed(
+    KuAtomicRefcount* counter, size_t* expected, size_t desired) {
+  return atomic_compare_exchange_weak_explicit(
+      counter, expected, desired, memory_order_relaxed, memory_order_relaxed);
+}
+static bool ku_atomic_refcount_compare_exchange_acq_rel(
+    KuAtomicRefcount* counter, size_t* expected, size_t desired) {
+  return atomic_compare_exchange_weak_explicit(
+      counter, expected, desired, memory_order_acq_rel, memory_order_relaxed);
+}
+#endif
+static void ku_refcount_retain(KuAtomicRefcount* counter, const char* owner) {
+  size_t current = ku_atomic_refcount_load(counter);
+  for (;;) {
+    if (current == 0) {
+      fprintf(stderr, "invalid %s retain\n", owner);
+      exit(1);
+    }
+    if (current >= KU_REFCOUNT_MAX) {
+      fprintf(stderr, "%s reference count overflow\n", owner);
+      exit(1);
+    }
+    size_t expected = current;
+    if (ku_atomic_refcount_compare_exchange_relaxed(
+            counter, &expected, current + 1)) return;
+    current = expected;
+  }
+}
+static bool ku_refcount_release(KuAtomicRefcount* counter, const char* owner) {
+  size_t current = ku_atomic_refcount_load(counter);
+  for (;;) {
+    if (current == 0 || current > KU_REFCOUNT_MAX) {
+      fprintf(stderr, "invalid %s release\n", owner);
+      exit(1);
+    }
+    size_t expected = current;
+    if (ku_atomic_refcount_compare_exchange_acq_rel(
+            counter, &expected, current - 1)) return current == 1;
+    current = expected;
+  }
+}
+
+typedef struct KuEnvHeader {
+  void (*retain)(void*);
+  void (*release)(void*);
+  KuAtomicRefcount rc;
+} KuEnvHeader;
+
+#define KU_NATIVE_TEST_OBJECT_OOM 0
+static KuValue ku_v_null(void) { KuValue v; v.tag=KU_NULL; v.as.i=0; return v; }
+static KuValue ku_v_int(int64_t i) { KuValue v; v.tag=KU_INT; v.as.i=i; return v; }
+static KuValue ku_v_float(double f) { KuValue v; v.tag=KU_FLOAT; v.as.f=f; return v; }
+static KuValue ku_v_bool(bool b) { KuValue v; v.tag=KU_BOOL; v.as.b=b; return v; }
+static KuValue ku_v_str(KuString s) { KuValue v; v.tag=KU_STR; v.as.s=s; return v; }
+static KuValue ku_v_object(KuObject* o) { KuValue v; v.tag=KU_OBJECT; v.as.o=o; return v; }
+static KuValue ku_v_array(KuValueArray* a) { KuValue v; v.tag=KU_ARRAY; v.as.arr=a; return v; }
+static KuValue ku_v_function(void* invoke, void* env) { KuValue v; v.tag=KU_FUNCTION; v.as.fn.invoke=invoke; v.as.fn.env=env; return v; }
+
+/*
+ * Stable, deliberately test-namespaced fault injection for the object ABI.
+ * A site fails only on the selected 1-based ordinal, so recursive cleanup can
+ * be exercised without replacing the process allocator or changing Ku APIs.
+ */
+typedef enum KuObjectAllocSite {
+  KU_OBJECT_ALLOC_HEADER = 0,
+  KU_OBJECT_ALLOC_ENTRIES,
+  KU_OBJECT_ALLOC_REHASH,
+  KU_OBJECT_ALLOC_VALUE_ARRAY_HEADER,
+  KU_OBJECT_ALLOC_VALUE_ARRAY_DATA,
+  KU_OBJECT_ALLOC_VALUE_ARRAY_GROW,
+  KU_OBJECT_ALLOC_STRING_CLONE,
+  KU_OBJECT_ALLOC_STRING_CONCAT,
+  KU_OBJECT_ALLOC_SITE_COUNT
+} KuObjectAllocSite;
+
+#if KU_NATIVE_TEST_OBJECT_OOM
+static KuAtomicRefcount ku_object_test_alloc_counts[KU_OBJECT_ALLOC_SITE_COUNT];
+
+static const char* ku_object_alloc_site_name(KuObjectAllocSite site) {
+  switch (site) {
+    case KU_OBJECT_ALLOC_HEADER: return "object_header";
+    case KU_OBJECT_ALLOC_ENTRIES: return "object_entries";
+    case KU_OBJECT_ALLOC_REHASH: return "object_rehash";
+    case KU_OBJECT_ALLOC_VALUE_ARRAY_HEADER: return "value_array_header";
+    case KU_OBJECT_ALLOC_VALUE_ARRAY_DATA: return "value_array_data";
+    case KU_OBJECT_ALLOC_VALUE_ARRAY_GROW: return "value_array_grow";
+    case KU_OBJECT_ALLOC_STRING_CLONE: return "string_clone";
+    case KU_OBJECT_ALLOC_STRING_CONCAT: return "string_concat";
+    default: return "invalid";
+  }
+}
+
+static size_t ku_object_test_next_alloc_count(KuObjectAllocSite site) {
+  KuAtomicRefcount* counter = &ku_object_test_alloc_counts[(size_t)site];
+  size_t current = ku_atomic_refcount_load(counter);
+  for (;;) {
+    if (current >= KU_REFCOUNT_MAX) return current;
+    size_t expected = current;
+    if (ku_atomic_refcount_compare_exchange_relaxed(counter, &expected, current + 1)) {
+      return current + 1;
+    }
+    current = expected;
+  }
+}
+
+static bool ku_object_test_alloc_should_fail(KuObjectAllocSite site) {
+  const char* selected = getenv("KU_NATIVE_TEST_OBJECT_OOM_SITE");
+  if (!selected || strcmp(selected, ku_object_alloc_site_name(site)) != 0) return false;
+  size_t ordinal = 1;
+  const char* text = getenv("KU_NATIVE_TEST_OBJECT_OOM_ORDINAL");
+  if (text && *text) {
+    char* end = NULL;
+    unsigned long long parsed = strtoull(text, &end, 10);
+    if (!end || *end != '\0' || parsed == 0
+        || parsed > (unsigned long long)KU_REFCOUNT_MAX) return false;
+    ordinal = (size_t)parsed;
+  }
+  return ku_object_test_next_alloc_count(site) == ordinal;
+}
+
+static void* ku_object_malloc(KuObjectAllocSite site, size_t bytes) {
+  if (ku_object_test_alloc_should_fail(site)) return NULL;
+  return malloc(bytes);
+}
+
+static void* ku_object_calloc(KuObjectAllocSite site, size_t count, size_t bytes) {
+  if (ku_object_test_alloc_should_fail(site)) return NULL;
+  return calloc(count, bytes);
+}
+
+static void* ku_object_realloc(KuObjectAllocSite site, void* old, size_t bytes) {
+  if (ku_object_test_alloc_should_fail(site)) return NULL;
+  return realloc(old, bytes);
+}
+#else
+#define ku_object_malloc(site, bytes) malloc(bytes)
+#define ku_object_calloc(site, count, bytes) calloc((count), (bytes))
+#define ku_object_realloc(site, old, bytes) realloc((old), (bytes))
+#endif
+
+static KuError ku_object_out_of_memory_error(void) {
+  return ku_error_make(
+      ku_string_static((const uint8_t*)"object", 6),
+      ku_string_static((const uint8_t*)"out_of_memory", 13),
+      ku_string_static((const uint8_t*)"object allocation failed", 24));
+}
+
+static void ku_object_hard_fail_oom(void) {
+  KuError error = ku_object_out_of_memory_error();
+  ku_string_write(stderr, error.domain);
+  fputc('/', stderr);
+  ku_string_write(stderr, error.code);
+  fputs(": ", stderr);
+  ku_string_write(stderr, error.message);
+  fputc('\n', stderr);
+  exit(1);
+}
+
+static void ku_object_internal_fail(const char* message) {
+  fprintf(stderr, "%s\n", message);
+  exit(1);
+}
+
+static bool ku_object_string_try_clone(KuString value, KuString* out) {
+  if (!out) ku_object_internal_fail("invalid object string clone output");
+  *out = (KuString){0};
+  if (value.storage == KU_STRING_STATIC) {
+    *out = value;
+    return true;
+  }
+  if (!value.ptr) return true;
+  size_t capacity = value.len ? value.len : 1;
+  uint8_t* data = (uint8_t*)ku_object_malloc(KU_OBJECT_ALLOC_STRING_CLONE, capacity);
+  if (!data) return false;
+  if (value.len) memcpy(data, value.ptr, value.len);
+  *out = (KuString){ data, value.len, capacity, KU_STRING_OWNED };
+  return true;
+}
+
+static bool ku_object_string_try_concat(KuString left, KuString right, KuString* out) {
+  if (!out) ku_object_internal_fail("invalid object string concat output");
+  *out = (KuString){0};
+  if (right.len > SIZE_MAX - left.len) return false;
+  size_t len = left.len + right.len;
+  uint8_t* data = (uint8_t*)ku_object_malloc(
+      KU_OBJECT_ALLOC_STRING_CONCAT, len ? len : 1);
+  if (!data) return false;
+  if (left.len) memcpy(data, left.ptr, left.len);
+  if (right.len) memcpy(data + left.len, right.ptr, right.len);
+  *out = (KuString){ data, len, len ? len : 1, KU_STRING_OWNED };
+  return true;
+}
+
+static uint64_t ku_obj_hash(KuString key) {
+  uint64_t hash = 1469598103934665603ULL;
+  for (size_t index = 0; index < key.len; index++) {
+    hash ^= key.ptr[index];
+    hash *= 1099511628211ULL;
+  }
+  return hash;
+}
+
+static void ku_value_drop(KuValue* value);
+static KuValue ku_value_move(KuValue* value);
+static bool ku_value_try_clone(KuValue value, KuValue* out);
+static void ku_object_drop(KuObject* object);
+static bool ku_object_try_clone(KuObject* object, KuObject** out);
+static void ku_value_array_drop(KuValueArray* array);
+static bool ku_value_array_try_clone(KuValueArray* array, KuValueArray** out);
+static bool ku_value_equal(KuValue left, KuValue right);
+
+static bool ku_object_try_capacity(size_t requested, size_t* out) {
+  size_t normalized = 8;
+  while (normalized < requested) {
+    if (normalized > SIZE_MAX / 2) return false;
+    normalized *= 2;
+  }
+  if (normalized > SIZE_MAX / sizeof(KuEntry)) return false;
+  *out = normalized;
+  return true;
+}
+
+static bool ku_object_try_new(size_t requested, KuObject** out) {
+  if (!out) ku_object_internal_fail("invalid object allocation output");
+  *out = NULL;
+  size_t capacity = 0;
+  if (!ku_object_try_capacity(requested, &capacity)) return false;
+  KuObject* object = (KuObject*)ku_object_malloc(
+      KU_OBJECT_ALLOC_HEADER, sizeof(KuObject));
+  if (!object) return false;
+  KuEntry* entries = (KuEntry*)ku_object_calloc(
+      KU_OBJECT_ALLOC_ENTRIES, capacity, sizeof(KuEntry));
+  if (!entries) {
+    free(object);
+    return false;
+  }
+  object->len = 0;
+  object->cap = capacity;
+  object->entries = entries;
+  *out = object;
+  return true;
+}
+
+static KuObject* ku_object_new(size_t requested) {
+  KuObject* object = NULL;
+  if (!ku_object_try_new(requested, &object)) ku_object_hard_fail_oom();
+  return object;
+}
+
+static void ku_object_require_valid(KuObject* object) {
+  if (!object || !object->entries || object->cap < 8
+      || (object->cap & (object->cap - 1)) != 0 || object->len >= object->cap) {
+    ku_object_internal_fail("invalid object hash table");
+  }
+}
+
+static void ku_object_insert_raw(
+    KuEntry* entries, size_t capacity, KuString key, KuValue value) {
+  size_t mask = capacity - 1;
+  size_t index = (size_t)ku_obj_hash(key) & mask;
+  for (size_t probes = 0; probes < capacity; probes++) {
+    if (!entries[index].used) {
+      entries[index].key = key;
+      entries[index].value = value;
+      entries[index].used = true;
+      return;
+    }
+    index = (index + 1) & mask;
+  }
+  ku_object_internal_fail("object hash table probe exhausted");
+}
+
+static bool ku_object_try_rehash(KuObject* object) {
+  ku_object_require_valid(object);
+  if (object->cap > SIZE_MAX / 2) return false;
+  size_t new_capacity = object->cap * 2;
+  if (new_capacity > SIZE_MAX / sizeof(KuEntry)) return false;
+  KuEntry* entries = (KuEntry*)ku_object_calloc(
+      KU_OBJECT_ALLOC_REHASH, new_capacity, sizeof(KuEntry));
+  if (!entries) return false;
+  for (size_t index = 0; index < object->cap; index++) {
+    if (object->entries[index].used) {
+      ku_object_insert_raw(entries, new_capacity,
+          object->entries[index].key, object->entries[index].value);
+    }
+  }
+  KuEntry* old_entries = object->entries;
+  object->entries = entries;
+  object->cap = new_capacity;
+  free(old_entries);
+  return true;
+}
+
+/* On failure both key and value remain owned by the caller. */
+static bool ku_object_try_set_owned(
+    KuObject* object, KuString* key, KuValue* value) {
+  ku_object_require_valid(object);
+  if (!key || !value) ku_object_internal_fail("invalid object insertion value");
+  size_t mask = object->cap - 1;
+  size_t index = (size_t)ku_obj_hash(*key) & mask;
+  for (size_t probes = 0; probes < object->cap; probes++) {
+    if (!object->entries[index].used) break;
+    if (ku_string_equal(object->entries[index].key, *key)) {
+      ku_string_drop(key);
+      ku_value_drop(&object->entries[index].value);
+      object->entries[index].value = ku_value_move(value);
+      return true;
+    }
+    index = (index + 1) & mask;
+  }
+  size_t threshold = object->cap - object->cap / 4;
+  if (object->len == SIZE_MAX) return false;
+  if (object->len + 1 >= threshold && !ku_object_try_rehash(object)) return false;
+  KuString moved_key = ku_string_move(key);
+  KuValue moved_value = ku_value_move(value);
+  ku_object_insert_raw(object->entries, object->cap, moved_key, moved_value);
+  object->len++;
+  return true;
+}
+
+/* The key is borrowed. Replacing an existing entry neither allocates nor
+ * touches the caller's key; inserting a new entry clones it before the owned
+ * setter takes both payloads. On false, `value` remains owned by the caller. */
+static bool ku_object_try_set_copy_key(
+    KuObject* object, KuString key, KuValue* value) {
+  ku_object_require_valid(object);
+  if (!value) ku_object_internal_fail("invalid object insertion value");
+  size_t mask = object->cap - 1;
+  size_t index = (size_t)ku_obj_hash(key) & mask;
+  for (size_t probes = 0; probes < object->cap; probes++) {
+    if (!object->entries[index].used) break;
+    if (ku_string_equal(object->entries[index].key, key)) {
+      ku_value_drop(&object->entries[index].value);
+      object->entries[index].value = ku_value_move(value);
+      return true;
+    }
+    index = (index + 1) & mask;
+  }
+  KuString owned_key = (KuString){0};
+  if (!ku_object_string_try_clone(key, &owned_key)) return false;
+  if (ku_object_try_set_owned(object, &owned_key, value)) return true;
+  ku_string_drop(&owned_key);
+  return false;
+}
+
+static void ku_object_set(KuObject* object, KuString key, KuValue value) {
+  if (!ku_object_try_set_owned(object, &key, &value)) {
+    ku_string_drop(&key);
+    ku_value_drop(&value);
+    ku_object_hard_fail_oom();
+  }
+}
+
+static KuValue* ku_object_get(KuObject* object, KuString key) {
+  if (!object || !object->entries || object->cap == 0
+      || (object->cap & (object->cap - 1)) != 0) return NULL;
+  size_t mask = object->cap - 1;
+  size_t index = (size_t)ku_obj_hash(key) & mask;
+  for (size_t probes = 0; probes < object->cap; probes++) {
+    if (!object->entries[index].used) return NULL;
+    if (ku_string_equal(object->entries[index].key, key)) {
+      return &object->entries[index].value;
+    }
+    index = (index + 1) & mask;
+  }
+#if defined(_WIN32)
+  return 0;
+#else
+  return NULL;
+#endif
+}
+
+static bool ku_value_array_try_new(size_t capacity, KuValueArray** out) {
+  if (!out) ku_object_internal_fail("invalid value array allocation output");
+  *out = NULL;
+  if (capacity > SIZE_MAX / sizeof(KuValue)) return false;
+  KuValueArray* array = (KuValueArray*)ku_object_malloc(
+      KU_OBJECT_ALLOC_VALUE_ARRAY_HEADER, sizeof(KuValueArray));
+  if (!array) return false;
+  KuValue* data = NULL;
+  if (capacity != 0) {
+    data = (KuValue*)ku_object_malloc(
+        KU_OBJECT_ALLOC_VALUE_ARRAY_DATA, capacity * sizeof(KuValue));
+    if (!data) {
+      free(array);
+      return false;
+    }
+  }
+  array->len = 0;
+  array->cap = capacity;
+  array->data = data;
+  *out = array;
+  return true;
+}
+
+static KuValueArray* ku_value_array_new(void) {
+  KuValueArray* array = NULL;
+  if (!ku_value_array_try_new(0, &array)) ku_object_hard_fail_oom();
+  return array;
+}
+
+static bool ku_value_array_try_reserve(KuValueArray* array, size_t need) {
+  if (!array || array->len > array->cap || (array->cap && !array->data)) {
+    ku_object_internal_fail("invalid value array");
+  }
+  if (need <= array->cap) return true;
+  size_t capacity = array->cap;
+  if (capacity == 0) capacity = 8;
+  while (capacity < need) {
+    if (capacity > SIZE_MAX / 2) {
+      capacity = need;
+      break;
+    }
+    capacity *= 2;
+  }
+  if (capacity < need || capacity > SIZE_MAX / sizeof(KuValue)) return false;
+  KuValue* data = (KuValue*)ku_object_realloc(
+      KU_OBJECT_ALLOC_VALUE_ARRAY_GROW, array->data,
+      capacity * sizeof(KuValue));
+  if (!data) return false;
+  array->data = data;
+  array->cap = capacity;
+  return true;
+}
+
+/* On failure value remains owned by the caller. */
+static bool ku_value_array_try_push_owned(KuValueArray* array, KuValue* value) {
+  if (!value) ku_object_internal_fail("invalid value array element");
+  if (!array || array->len == SIZE_MAX) return false;
+  size_t need = array->len + 1;
+  if (!ku_value_array_try_reserve(array, need)) return false;
+  array->data[array->len++] = ku_value_move(value);
+  return true;
+}
+
+static void ku_value_array_push(KuValueArray* array, KuValue value) {
+  if (!ku_value_array_try_push_owned(array, &value)) {
+    ku_value_drop(&value);
+    ku_object_hard_fail_oom();
+  }
+}
+
+static void ku_object_drop(KuObject* object) {
+  if (!object) return;
+  if (object->entries) {
+    for (size_t index = 0; index < object->cap; index++) {
+      if (object->entries[index].used) {
+        ku_string_drop(&object->entries[index].key);
+        ku_value_drop(&object->entries[index].value);
+      }
+    }
+  }
+  free(object->entries);
+  free(object);
+}
+
+static void ku_value_array_drop(KuValueArray* array) {
+  if (!array) return;
+  for (size_t index = 0; index < array->len; index++) {
+    ku_value_drop(&array->data[index]);
+  }
+  free(array->data);
+  free(array);
+}
+
+static KuObject* ku_object_move(KuObject** object) {
+  KuObject* moved = *object;
+  *object = NULL;
+  return moved;
+}
+
+static KuValue ku_value_move(KuValue* value) {
+  KuValue moved = *value;
+  value->tag = KU_NULL;
+  value->as.i = 0;
+  return moved;
+}
+
+static void ku_value_drop(KuValue* value) {
+  if (!value) return;
+  switch (value->tag) {
+    case KU_STR: ku_string_drop(&value->as.s); break;
+    case KU_OBJECT: ku_object_drop(value->as.o); value->as.o = NULL; break;
+    case KU_ARRAY: ku_value_array_drop(value->as.arr); value->as.arr = NULL; break;
+    case KU_FUNCTION:
+      if (value->as.fn.env) ((KuEnvHeader*)value->as.fn.env)->release(value->as.fn.env);
+      value->as.fn.env = NULL;
+      break;
+    default: break;
+  }
+  value->tag = KU_NULL;
+  value->as.i = 0;
+}
+
+static bool ku_object_try_clone(KuObject* object, KuObject** out) {
+  if (!out) ku_object_internal_fail("invalid object clone output");
+  *out = NULL;
+  if (!object) return true;
+  ku_object_require_valid(object);
+  KuObject* cloned = NULL;
+  if (!ku_object_try_new(object->cap, &cloned)) return false;
+  for (size_t index = 0; index < object->cap; index++) {
+    if (!object->entries[index].used) continue;
+    KuString key = (KuString){0};
+    KuValue value = ku_v_null();
+    if (!ku_object_string_try_clone(object->entries[index].key, &key)
+        || !ku_value_try_clone(object->entries[index].value, &value)
+        || !ku_object_try_set_owned(cloned, &key, &value)) {
+      ku_string_drop(&key);
+      ku_value_drop(&value);
+      ku_object_drop(cloned);
+      return false;
+    }
+  }
+  *out = cloned;
+  return true;
+}
+
+static bool ku_value_array_try_clone(KuValueArray* array, KuValueArray** out) {
+  if (!out) ku_object_internal_fail("invalid value array clone output");
+  *out = NULL;
+  if (!array) return true;
+  if (array->len > array->cap || (array->len && !array->data)) {
+    ku_object_internal_fail("invalid value array clone source");
+  }
+  KuValueArray* cloned = NULL;
+  if (!ku_value_array_try_new(array->len, &cloned)) return false;
+  for (size_t index = 0; index < array->len; index++) {
+    KuValue value = ku_v_null();
+    if (!ku_value_try_clone(array->data[index], &value)
+        || !ku_value_array_try_push_owned(cloned, &value)) {
+      ku_value_drop(&value);
+      ku_value_array_drop(cloned);
+      return false;
+    }
+  }
+  *out = cloned;
+  return true;
+}
+
+static bool ku_value_try_clone(KuValue value, KuValue* out) {
+  if (!out) ku_object_internal_fail("invalid value clone output");
+  *out = ku_v_null();
+  switch (value.tag) {
+    case KU_STR: {
+      KuString string = (KuString){0};
+      if (!ku_object_string_try_clone(value.as.s, &string)) return false;
+      *out = ku_v_str(string);
+      return true;
+    }
+    case KU_OBJECT: {
+      KuObject* object = NULL;
+      if (!ku_object_try_clone(value.as.o, &object)) return false;
+      *out = ku_v_object(object);
+      return true;
+    }
+    case KU_ARRAY: {
+      KuValueArray* array = NULL;
+      if (!ku_value_array_try_clone(value.as.arr, &array)) return false;
+      *out = ku_v_array(array);
+      return true;
+    }
+    case KU_FUNCTION:
+      if (value.as.fn.env) ((KuEnvHeader*)value.as.fn.env)->retain(value.as.fn.env);
+      *out = value;
+      return true;
+    default:
+      *out = value;
+      return true;
+  }
+}
+
+static KuObject* ku_object_clone(KuObject* object) {
+  KuObject* cloned = NULL;
+  if (!ku_object_try_clone(object, &cloned)) ku_object_hard_fail_oom();
+  return cloned;
+}
+
+static KuValueArray* ku_value_array_clone(KuValueArray* array) {
+  KuValueArray* cloned = NULL;
+  if (!ku_value_array_try_clone(array, &cloned)) ku_object_hard_fail_oom();
+  return cloned;
+}
+
+static KuValue ku_value_clone(KuValue value) {
+  KuValue cloned = ku_v_null();
+  if (!ku_value_try_clone(value, &cloned)) ku_object_hard_fail_oom();
+  return cloned;
+}
+
+static void ku_value_print(KuValue value) {
+  switch (value.tag) {
+    case KU_INT: ku_output_printf("%lld", (long long)value.as.i); break;
+    case KU_FLOAT: ku_output_printf("%.17g", value.as.f); break;
+    case KU_BOOL: ku_output_printf("%s", value.as.b ? "true" : "false"); break;
+    case KU_STR: ku_string_write(stdout, value.as.s); break;
+    case KU_OBJECT: ku_output_printf("[object]"); break;
+    case KU_ARRAY: ku_output_printf("[array]"); break;
+    case KU_FUNCTION: ku_output_printf("<function>"); break;
+    default: ku_output_printf("null"); break;
+  }
+}
+
+static KuValue ku_object_get_or(KuObject* object, KuString key, KuValue fallback) {
+  KuValue* found = ku_object_get(object, key);
+  if (!found) return fallback;
+  KuValue cloned = ku_v_null();
+  if (!ku_value_try_clone(*found, &cloned)) {
+    ku_value_drop(&fallback);
+    ku_object_hard_fail_oom();
+  }
+  ku_value_drop(&fallback);
+  return cloned;
+}
+
+static bool ku_value_array_equal(KuValueArray* left, KuValueArray* right) {
+  if (!left || !right) return left == right;
+  if (left->len != right->len) return false;
+  for (size_t index = 0; index < left->len; index++) {
+    if (!ku_value_equal(left->data[index], right->data[index])) return false;
+  }
+  return true;
+}
+
+static bool ku_object_equal(KuObject* left, KuObject* right) {
+  if (!left || !right) return left == right;
+  if (left->len != right->len) return false;
+  for (size_t index = 0; index < left->cap; index++) {
+    if (left->entries[index].used) {
+      KuValue* found = ku_object_get(right, left->entries[index].key);
+      if (!found || !ku_value_equal(left->entries[index].value, *found)) return false;
+    }
+  }
+  return true;
+}
+
+static bool ku_value_equal(KuValue left, KuValue right) {
+  if (left.tag != right.tag) return false;
+  switch (left.tag) {
+    case KU_NULL: return true;
+    case KU_INT: return left.as.i == right.as.i;
+    case KU_FLOAT: return left.as.f == right.as.f;
+    case KU_BOOL: return left.as.b == right.as.b;
+    case KU_STR: return ku_string_equal(left.as.s, right.as.s);
+    case KU_OBJECT: return ku_object_equal(left.as.o, right.as.o);
+    case KU_ARRAY: return ku_value_array_equal(left.as.arr, right.as.arr);
+    case KU_FUNCTION: return false;
+    default: return false;
+  }
+}
+
+typedef struct KuHttpServer KuHttpServer;
+#define KU_HTTP_RESPONSE_HAS_HEADER_MAP 1
+typedef struct { int64_t status; KuString content_type; KuString body; KuString location;
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
+  KuObject* headers;
+#endif
+} KuStruct___ku_http_response;
+/* Internal accesses have side-effect-free response places. The compact
+* source certificate proves no owner can carry a response map. */
+#if KU_HTTP_RESPONSE_HAS_HEADER_MAP
+#define KU_HTTP_RESPONSE_MAP(value) ((value).headers)
+#else
+#define KU_HTTP_RESPONSE_MAP(value) ((KuObject*)NULL)
+#endif
+static KuStruct___ku_http_response ku_move_struct___ku_http_response(KuStruct___ku_http_response* v) { KuStruct___ku_http_response r = *v; *v = (KuStruct___ku_http_response){0}; return r; }
+typedef struct { KuString method; KuString path; KuString body; KuObject* params; KuObject* query; KuObject* headers; } KuStruct___ku_http_request;
+static KuStruct___ku_http_request ku_move_struct___ku_http_request(KuStruct___ku_http_request* v) { KuStruct___ku_http_request r = *v; *v = (KuStruct___ku_http_request){0}; return r; }
+static KuStruct___ku_http_request ku_clone_struct___ku_http_request(KuStruct___ku_http_request v) { v.method = ku_string_clone(v.method); v.path = ku_string_clone(v.path); v.body = ku_string_clone(v.body); v.params = ku_object_clone(v.params); v.query = ku_object_clone(v.query); v.headers = ku_object_clone(v.headers); return v; }
+static void ku_drop_struct___ku_http_request(KuStruct___ku_http_request* v) { if (!v) return; ku_string_drop(&v->method); ku_string_drop(&v->path); ku_string_drop(&v->body); ku_object_drop(v->params); ku_object_drop(v->query); ku_object_drop(v->headers); *v = (KuStruct___ku_http_request){0}; }
+
+#define KU_HTTP_RESPONSE_SYNC 1
+/* @c_http_response_headers.c */struct KuClosure_fn_struct___ku_http_request__to_struct___ku_http_response { KuStruct___ku_http_response (*invoke)(void*, KuStruct___ku_http_request); void* env; };
+static KuClosure_fn_struct___ku_http_request__to_struct___ku_http_response ku_closure_move_fn_struct___ku_http_request__to_struct___ku_http_response(KuClosure_fn_struct___ku_http_request__to_struct___ku_http_response* c) { KuClosure_fn_struct___ku_http_request__to_struct___ku_http_response moved = *c; c->env = NULL; return moved; }
+static KuClosure_fn_struct___ku_http_request__to_struct___ku_http_response ku_closure_clone_fn_struct___ku_http_request__to_struct___ku_http_response(KuClosure_fn_struct___ku_http_request__to_struct___ku_http_response c) { if (c.env) ((KuEnvHeader*)c.env)->retain(c.env); return c; }
+
+struct KuResult_null { bool ok; uint8_t value; KuError error; };
+static KuResult_null ku_result_move_null(KuResult_null* result) { KuResult_null value = *result; *result = (KuResult_null){0}; return value; }
+static uint8_t ku_result_take_null(KuResult_null* result) { uint8_t value = result->value; result->value = 0; result->ok = false; return value; }
+static KuResult_null ku_result_clone_null(KuResult_null result) { if (result.ok) result.value = result.value; else result.error = ku_error_clone(result.error); return result; }
+static void ku_result_drop_null(KuResult_null* result) { if (!result) return; if (result->ok) {  } else { ku_error_drop(&result->error); } *result = (KuResult_null){0}; }
+struct KuResult_str { bool ok; KuString value; KuError error; };
+static KuResult_str ku_result_move_str(KuResult_str* result) { KuResult_str value = *result; *result = (KuResult_str){0}; return value; }
+static KuString ku_result_take_str(KuResult_str* result) { KuString value = result->value; result->value = (KuString){0}; result->ok = false; return value; }
+static KuResult_str ku_result_clone_str(KuResult_str result) { if (result.ok) result.value = ku_string_clone(result.value); else result.error = ku_error_clone(result.error); return result; }
+static void ku_result_drop_str(KuResult_str* result) { if (!result) return; if (result->ok) { ku_string_drop(&result->value); } else { ku_error_drop(&result->error); } *result = (KuResult_str){0}; }
+struct KuResult_kuvalue { bool ok; KuValue value; KuError error; };
+static KuResult_kuvalue ku_result_move_kuvalue(KuResult_kuvalue* result) { KuResult_kuvalue value = *result; *result = (KuResult_kuvalue){0}; return value; }
+static KuValue ku_result_take_kuvalue(KuResult_kuvalue* result) { KuValue value = result->value; result->value = ku_v_null(); result->ok = false; return value; }
+static KuResult_kuvalue ku_result_clone_kuvalue(KuResult_kuvalue result) { if (result.ok) result.value = ku_value_clone(result.value); else result.error = ku_error_clone(result.error); return result; }
+static void ku_result_drop_kuvalue(KuResult_kuvalue* result) { if (!result) return; if (result->ok) { ku_value_drop(&result->value); } else { ku_error_drop(&result->error); } *result = (KuResult_kuvalue){0}; }
+struct KuResult_int { bool ok; int64_t value; KuError error; };
+static KuResult_int ku_result_move_int(KuResult_int* result) { KuResult_int value = *result; *result = (KuResult_int){0}; return value; }
+static int64_t ku_result_take_int(KuResult_int* result) { int64_t value = result->value; result->value = 0; result->ok = false; return value; }
+static KuResult_int ku_result_clone_int(KuResult_int result) { if (result.ok) result.value = result.value; else result.error = ku_error_clone(result.error); return result; }
+static void ku_result_drop_int(KuResult_int* result) { if (!result) return; if (result->ok) {  } else { ku_error_drop(&result->error); } *result = (KuResult_int){0}; }
+struct KuResult_struct___ku_http_response { bool ok; KuStruct___ku_http_response value; KuError error; };
+static KuResult_struct___ku_http_response ku_result_move_struct___ku_http_response(KuResult_struct___ku_http_response* result) { KuResult_struct___ku_http_response value = *result; *result = (KuResult_struct___ku_http_response){0}; return value; }
+static KuStruct___ku_http_response ku_result_take_struct___ku_http_response(KuResult_struct___ku_http_response* result) { KuStruct___ku_http_response value = result->value; result->value = (KuStruct___ku_http_response){0}; result->ok = false; return value; }
+static KuResult_struct___ku_http_response ku_result_clone_struct___ku_http_response(KuResult_struct___ku_http_response result) { if (result.ok) result.value = ku_clone_struct___ku_http_response(result.value); else result.error = ku_error_clone(result.error); return result; }
+static void ku_result_drop_struct___ku_http_response(KuResult_struct___ku_http_response* result) { if (!result) return; if (result->ok) { ku_drop_struct___ku_http_response(&result->value); } else { ku_error_drop(&result->error); } *result = (KuResult_struct___ku_http_response){0}; }
+struct KuResult_struct___ku_object { bool ok; KuObject* value; KuError error; };
+static KuResult_struct___ku_object ku_result_move_struct___ku_object(KuResult_struct___ku_object* result) { KuResult_struct___ku_object value = *result; *result = (KuResult_struct___ku_object){0}; return value; }
+static KuObject* ku_result_take_struct___ku_object(KuResult_struct___ku_object* result) { KuObject* value = result->value; result->value = NULL; result->ok = false; return value; }
+static KuResult_struct___ku_object ku_result_clone_struct___ku_object(KuResult_struct___ku_object result) { if (result.ok) result.value = ku_object_clone(result.value); else result.error = ku_error_clone(result.error); return result; }
+static void ku_result_drop_struct___ku_object(KuResult_struct___ku_object* result) { if (!result) return; if (result->ok) { ku_object_drop(result->value); } else { ku_error_drop(&result->error); } *result = (KuResult_struct___ku_object){0}; }
+
+static KuArray_int ku_array_make_int(size_t len, const int64_t* values) {
+  KuArray_int result = { len, NULL, len };
+  if (len == 0) return result;
+  if (len > SIZE_MAX / sizeof(int64_t)) { fprintf(stderr, "array allocation is too large\n"); exit(1); }
+  result.data = (int64_t*)malloc(len * sizeof(int64_t));
+  if (!result.data) { fprintf(stderr, "array allocation failed\n"); exit(1); }
+  memcpy(result.data, values, len * sizeof(int64_t));
+  return result;
+}
+static KuArray_int ku_array_clone_int(KuArray_int array) {
+  KuArray_int result = ku_array_make_int(array.len, array.data);
+  for (size_t index = 0; index < result.len; index++) result.data[index] = array.data[index];
+  return result;
+}
+static KuArray_int ku_array_move_int(KuArray_int* array) {
+  KuArray_int result = *array;
+  *array = (KuArray_int){0};
+  return result;
+}
+static void ku_array_drop_int(KuArray_int* array) {
+  if (!array) return;
+  if (array->data) {
+    for (size_t index = 0; index < array->len; index++) {  }
+    free(array->data);
+  }
+  *array = (KuArray_int){0};
+}
+static int64_t ku_array_get_int(KuArray_int array, int64_t index) {
+  if (index < 0 || (uint64_t)index >= array.len) ku_array_bounds_fail(index, array.len);
+  return array.data[index];
+}
+static int64_t* ku_array_at_int(KuArray_int* array, int64_t index) {
+  if (index < 0 || (uint64_t)index >= array->len) ku_array_bounds_fail(index, array->len);
+  return &array->data[index];
+}
+static int64_t ku_array_len_int(KuArray_int array) { return (int64_t)array.len; }
+static bool ku_array_is_empty_int(KuArray_int array) { return array.len == 0; }
+static KuArray_int ku_array_push_int(KuArray_int array, int64_t value) {
+  if (array.len == SIZE_MAX) { fprintf(stderr, "array allocation is too large\n"); exit(1); }
+  size_t len = array.len + 1;
+  if (len > SIZE_MAX / sizeof(int64_t)) { fprintf(stderr, "array allocation is too large\n"); exit(1); }
+  int64_t* data = (int64_t*)malloc(len * sizeof(int64_t));
+  if (!data) { fprintf(stderr, "array allocation failed\n"); exit(1); }
+  for (size_t index = 0; index < array.len; index++) data[index] = array.data[index];
+  data[array.len] = value;
+  return (KuArray_int){ len, data, len };
+}
+/* Internal same-local assignment only; ordinary push stays pure.
+Legacy two-field initializers have capacity zero and own len slots. */
+static KuArray_int ku_array_push_reuse_int(KuArray_int* array, int64_t value) {
+  size_t len = ku_size_add(array->len, 1, "array allocation");
+  size_t capacity = array->capacity > array->len ? array->capacity : array->len;
+  size_t grown = ku_collection_capacity(capacity, len, sizeof(int64_t), "array allocation");
+  int64_t pushed = value;
+  KuArray_int result = *array;
+  if (!result.data || len > capacity) {
+    int64_t* data = (int64_t*)realloc(result.data, grown * sizeof(int64_t));
+    if (!data) { fprintf(stderr, "array allocation failed\n"); exit(1); }
+    result.data = data;
+    capacity = grown;
+  }
+  result.data[result.len] = pushed;
+  result.len = len;
+  result.capacity = capacity;
+  *array = (KuArray_int){0};
+  return result;
+}
+
+static bool ku_try_v_typed_array_int(KuArray_int array, KuValue* out) {
+  if (!out) ku_object_internal_fail("invalid typed array conversion output");
+  *out = ku_v_null();
+  KuValueArray* boxed = NULL;
+  if (!ku_value_array_try_new(array.len, &boxed)) {
+    ku_array_drop_int(&array);
+    return false;
+  }
+  for (size_t index = 0; index < array.len; index++) {
+    KuValue element_value = ku_v_int(array.data[index]);
+    if (!ku_value_array_try_push_owned(boxed, &element_value)) {
+      ku_value_drop(&element_value);
+      ku_value_array_drop(boxed);
+      ku_array_drop_int(&array);
+      return false;
+    }
+  }
+  ku_array_drop_int(&array);
+  *out = ku_v_array(boxed);
+  return true;
+}
+static KuValue ku_v_typed_array_int(KuArray_int array) {
+  KuValue value = ku_v_null();
+  if (!ku_try_v_typed_array_int(array, &value)) ku_object_hard_fail_oom();
+  return value;
+}
+
+
+static KuString ku_map_string(KuValue owned) {
+  if (owned.tag != KU_STR) {
+    ku_value_drop(&owned);
+    fputs("invalid string map value\n", stderr);
+    exit(1);
+  }
+  return owned.as.s;
+}
+/* @c_string_slice.c */
+static KuResult_kuvalue ku_object_out_of_memory_result(void) {
+  return (KuResult_kuvalue){ false, ku_v_null(), ku_object_out_of_memory_error() };
+}
+
+static KuResult_kuvalue ku_object_get_result(KuObject* object, KuString key) {
+  KuValue* found = ku_object_get(object, key);
+  if (found) {
+    KuValue cloned = ku_v_null();
+    if (!ku_value_try_clone(*found, &cloned)) return ku_object_out_of_memory_result();
+    return (KuResult_kuvalue){ true, cloned, (KuError){0} };
+  }
+  KuString message = (KuString){0};
+  if (!ku_object_string_try_concat(
+          ku_string_static((const uint8_t*)"missing object key: ", 20),
+          key,
+          &message)) {
+    return ku_object_out_of_memory_result();
+  }
+  return (KuResult_kuvalue){ false, ku_v_null(), ku_error_make(
+      ku_string_static((const uint8_t*)"object", 6),
+      ku_string_static((const uint8_t*)"missing_key", 11),
+      message) };
+}
+
+/* Consume only the explicit take() receiver. Ordinary obj[key] keeps its
+ * independent-owned clone contract. The moved slot remains a valid null entry
+ * until the rest of the consumed object is dropped; no hash deletion is needed. */
+static KuResult_kuvalue ku_value_take_result(KuValue value, KuString key) {
+  if (value.tag != KU_OBJECT) {
+    ku_value_drop(&value);
+    return (KuResult_kuvalue){ false, ku_v_null(), ku_error_make(
+        ku_string_static((const uint8_t*)"object", 6),
+        ku_string_static((const uint8_t*)"type_unsupported", 16),
+        ku_string_static((const uint8_t*)"expected object value", 21)) };
+  }
+  KuValue* found = ku_object_get(value.as.o, key);
+  if (found) {
+    KuValue moved = ku_value_move(found);
+    ku_value_drop(&value);
+    return (KuResult_kuvalue){ true, moved, (KuError){0} };
+  }
+  /* Build the existing missing-key error before releasing the owner, including
+   * its fallible message allocation. Never clone a present subtree here. */
+  KuResult_kuvalue result = ku_object_get_result(value.as.o, key);
+  ku_value_drop(&value);
+  return result;
+}
+
+static KuResult_int ku_value_as_int(KuValue value) {
+  if (value.tag == KU_INT) {
+    int64_t integer = value.as.i;
+    ku_value_drop(&value);
+    return (KuResult_int){ true, integer, (KuError){0} };
+  }
+  ku_value_drop(&value);
+  return (KuResult_int){ false, 0, ku_error_make(
+      ku_string_static((const uint8_t*)"value", 5),
+      ku_string_static((const uint8_t*)"type_mismatch", 13),
+      ku_string_static((const uint8_t*)"expected int value", 18)) };
+}
+
+static KuResult_str ku_value_as_str(KuValue value) {
+  if (value.tag == KU_STR) {
+    KuString string = value.as.s;
+    value.tag = KU_NULL;
+    value.as.i = 0;
+    return (KuResult_str){ true, string, (KuError){0} };
+  }
+  ku_value_drop(&value);
+  return (KuResult_str){ false, (KuString){0}, ku_error_make(
+      ku_string_static((const uint8_t*)"value", 5),
+      ku_string_static((const uint8_t*)"type_mismatch", 13),
+      ku_string_static((const uint8_t*)"expected str value", 18)) };
+}
+
+static KuResult_kuvalue ku_value_get_result(KuValue value, KuString key) {
+  if (value.tag == KU_OBJECT) return ku_object_get_result(value.as.o, key);
+  return (KuResult_kuvalue){ false, ku_v_null(), ku_error_make(
+      ku_string_static((const uint8_t*)"object", 6),
+      ku_string_static((const uint8_t*)"type_unsupported", 16),
+      ku_string_static((const uint8_t*)"expected object value", 21)) };
+}
+
+static KuResult_kuvalue ku_value_index_result(KuValue value, int64_t index) {
+  if (value.tag != KU_ARRAY) {
+    return (KuResult_kuvalue){ false, ku_v_null(), ku_error_make(
+        ku_string_static((const uint8_t*)"array", 5),
+        ku_string_static((const uint8_t*)"not_an_array", 12),
+        ku_string_static((const uint8_t*)"expected array value", 20)) };
+  }
+  KuValueArray* array = value.as.arr;
+  if (array && index >= 0 && (size_t)index < array->len) {
+    KuValue cloned = ku_v_null();
+    if (!ku_value_try_clone(array->data[index], &cloned)) {
+      return ku_object_out_of_memory_result();
+    }
+    return (KuResult_kuvalue){ true, cloned, (KuError){0} };
+  }
+  char number[32];
+  int length = snprintf(number, sizeof(number), "%lld", (long long)index);
+  if (length < 0 || (size_t)length >= sizeof(number)) {
+    return (KuResult_kuvalue){ false, ku_v_null(), ku_error_make(
+        ku_string_static((const uint8_t*)"array", 5),
+        ku_string_static((const uint8_t*)"index_out_of_bounds", 19),
+        ku_string_static((const uint8_t*)"array index out of bounds", 25)) };
+  }
+  KuString message = (KuString){0};
+  if (!ku_object_string_try_concat(
+          ku_string_static((const uint8_t*)"array index out of bounds: ", 27),
+          ku_string_static((const uint8_t*)number, (size_t)length),
+          &message)) {
+    return ku_object_out_of_memory_result();
+  }
+  return (KuResult_kuvalue){ false, ku_v_null(), ku_error_make(
+      ku_string_static((const uint8_t*)"array", 5),
+      ku_string_static((const uint8_t*)"index_out_of_bounds", 19),
+      message) };
+}
+
+static KuValue ku_v_closure_fn_struct___ku_http_request__to_struct___ku_http_response(KuClosure_fn_struct___ku_http_request__to_struct___ku_http_response c) { return ku_v_function((void*)c.invoke, c.env); }
+
+
+#define KU_JSON_MAX_INPUT_BYTES ((size_t)1000000)
+#define KU_JSON_MAX_OUTPUT_BYTES ((size_t)1000000)
+#define KU_JSON_MAX_DEPTH ((size_t)32)
+
+typedef struct KuJsonBuffer {
+  uint8_t* data;
+  size_t len;
+  size_t cap;
+} KuJsonBuffer;
+
+typedef struct KuJsonParser {
+  const uint8_t* current;
+  const uint8_t* end;
+} KuJsonParser;
+
+/*
+ * Finite binary64 -> Rust `f64::to_string()` decimal.
+ *
+ * This is a bounded Dragon4-style interval search: it constructs the exact
+ * binary value and its IEEE-754 rounding interval with a tiny base-1e9 bigint,
+ * then tests at most 17 significant decimal digits.  Consequently formatting
+ * does not depend on printf/strtod, the process locale, or the host floating
+ * point rounding mode.  The final shortest mantissa is expanded to fixed
+ * decimal notation because Rust Display for finite f64 does not use an
+ * exponent.  The interval/tie rules follow the shortest-representation method
+ * described by Ulf Adams, "Ryū: Fast Float-to-String Conversion" (PLDI 2018):
+ * https://dl.acm.org/doi/10.1145/3192366.3192369
+ * Rust's `core::num::flt2dec::strategy::dragon::format_shortest` compatibility
+ * requires choosing the upper candidate when the two shortest decimals are
+ * exactly equidistant.  No Ryū or Rust source code/table is copied here.
+ *
+ * Limits are structural, not data-dependent: 17 digit attempts, 58 binary
+ * search steps per attempt, 64 bigint limbs, and at most 38 bigint operations
+ * for either a power of two or a power of ten.
+ */
+#define KU_DTOA_BIG_BASE UINT32_C(1000000000)
+#define KU_DTOA_BIG_LIMBS ((size_t)64)
+#define KU_DTOA_TEXT_CAP ((size_t)384)
+
+typedef struct KuDtoaBig {
+  uint32_t limb[64];
+  size_t len;
+} KuDtoaBig;
+
+static KuDtoaBig ku_dtoa_big_u64(uint64_t value) {
+  KuDtoaBig result = {{0}, 0};
+  while (value != 0) {
+    result.limb[result.len++] = (uint32_t)(value % KU_DTOA_BIG_BASE);
+    value /= KU_DTOA_BIG_BASE;
+  }
+  return result;
+}
+
+static bool ku_dtoa_big_mul_small(KuDtoaBig* value, uint32_t factor) {
+  if (factor == 0 || value->len == 0) {
+    *value = (KuDtoaBig){{0}, 0};
+    return true;
+  }
+  uint64_t carry = 0;
+  for (size_t index = 0; index < value->len; index++) {
+    uint64_t product = (uint64_t)value->limb[index] * factor + carry;
+    value->limb[index] = (uint32_t)(product % KU_DTOA_BIG_BASE);
+    carry = product / KU_DTOA_BIG_BASE;
+  }
+  if (carry != 0) {
+    if (value->len >= KU_DTOA_BIG_LIMBS) return false;
+    value->limb[value->len++] = (uint32_t)carry;
+  }
+  return true;
+}
+
+static bool ku_dtoa_big_mul_pow2(KuDtoaBig* value, int exponent) {
+  if (exponent < 0) return false;
+  while (exponent >= 29) {
+    if (!ku_dtoa_big_mul_small(value, UINT32_C(1) << 29)) return false;
+    exponent -= 29;
+  }
+  return exponent == 0
+      || ku_dtoa_big_mul_small(value, UINT32_C(1) << (unsigned)exponent);
+}
+
+static bool ku_dtoa_big_mul_pow10(KuDtoaBig* value, int exponent) {
+  static const uint32_t small_powers[9] = {
+    UINT32_C(1), UINT32_C(10), UINT32_C(100), UINT32_C(1000),
+    UINT32_C(10000), UINT32_C(100000), UINT32_C(1000000),
+    UINT32_C(10000000), UINT32_C(100000000)
+  };
+  if (exponent < 0) return false;
+  while (exponent >= 9) {
+    if (!ku_dtoa_big_mul_small(value, KU_DTOA_BIG_BASE)) return false;
+    exponent -= 9;
+  }
+  return ku_dtoa_big_mul_small(value, small_powers[exponent]);
+}
+
+static bool ku_dtoa_big_mul_u64(
+    const KuDtoaBig* left,
+    uint64_t right,
+    KuDtoaBig* output) {
+  *output = (KuDtoaBig){{0}, 0};
+  if (left->len == 0 || right == 0) return true;
+  uint32_t factor[3] = {0, 0, 0};
+  size_t factor_len = 0;
+  while (right != 0) {
+    factor[factor_len++] = (uint32_t)(right % KU_DTOA_BIG_BASE);
+    right /= KU_DTOA_BIG_BASE;
+  }
+  if (left->len + factor_len > KU_DTOA_BIG_LIMBS) return false;
+  output->len = left->len + factor_len;
+  for (size_t left_index = 0; left_index < left->len; left_index++) {
+    uint64_t carry = 0;
+    for (size_t factor_index = 0; factor_index < factor_len; factor_index++) {
+      size_t output_index = left_index + factor_index;
+      uint64_t product = (uint64_t)left->limb[left_index] * factor[factor_index]
+          + output->limb[output_index] + carry;
+      output->limb[output_index] = (uint32_t)(product % KU_DTOA_BIG_BASE);
+      carry = product / KU_DTOA_BIG_BASE;
+    }
+    size_t output_index = left_index + factor_len;
+    while (carry != 0) {
+      if (output_index >= KU_DTOA_BIG_LIMBS) return false;
+      uint64_t sum = (uint64_t)output->limb[output_index] + carry;
+      output->limb[output_index] = (uint32_t)(sum % KU_DTOA_BIG_BASE);
+      carry = sum / KU_DTOA_BIG_BASE;
+      output_index++;
+      if (output_index > output->len) output->len = output_index;
+    }
+  }
+  while (output->len != 0 && output->limb[output->len - 1] == 0) output->len--;
+  return true;
+}
+
+static int ku_dtoa_big_compare(const KuDtoaBig* left, const KuDtoaBig* right) {
+  if (left->len != right->len) return left->len < right->len ? -1 : 1;
+  size_t index = left->len;
+  while (index != 0) {
+    index--;
+    if (left->limb[index] != right->limb[index]) {
+      return left->limb[index] < right->limb[index] ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/* Compare mantissa * 2^binary_exponent with 10^decimal_exponent. */
+static bool ku_dtoa_compare_value_pow10(
+    uint64_t mantissa,
+    int binary_exponent,
+    int decimal_exponent,
+    int* comparison) {
+  KuDtoaBig left = ku_dtoa_big_u64(mantissa);
+  KuDtoaBig right = ku_dtoa_big_u64(UINT64_C(1));
+  bool ok = binary_exponent >= 0
+      ? ku_dtoa_big_mul_pow2(&left, binary_exponent)
+      : ku_dtoa_big_mul_pow2(&right, -binary_exponent);
+  if (!ok) return false;
+  ok = decimal_exponent >= 0
+      ? ku_dtoa_big_mul_pow10(&right, decimal_exponent)
+      : ku_dtoa_big_mul_pow10(&left, -decimal_exponent);
+  if (!ok) return false;
+  *comparison = ku_dtoa_big_compare(&left, &right);
+  return true;
+}
+
+/* Compare decimal_mantissa * 10^decimal_exponent with
+ * binary_mantissa * 2^binary_exponent. */
+static bool ku_dtoa_compare_decimal_binary(
+    uint64_t decimal_mantissa,
+    int decimal_exponent,
+    uint64_t binary_mantissa,
+    int binary_exponent,
+    int* comparison) {
+  KuDtoaBig left = ku_dtoa_big_u64(decimal_mantissa);
+  KuDtoaBig right = ku_dtoa_big_u64(binary_mantissa);
+  bool ok = decimal_exponent >= 0
+      ? ku_dtoa_big_mul_pow10(&left, decimal_exponent)
+      : ku_dtoa_big_mul_pow10(&right, -decimal_exponent);
+  if (!ok) return false;
+  ok = binary_exponent >= 0
+      ? ku_dtoa_big_mul_pow2(&right, binary_exponent)
+      : ku_dtoa_big_mul_pow2(&left, -binary_exponent);
+  if (!ok) return false;
+  *comparison = ku_dtoa_big_compare(&left, &right);
+  return true;
+}
+
+static bool ku_dtoa_ratio(
+    uint64_t mantissa,
+    int binary_exponent,
+    int decimal_exponent,
+    KuDtoaBig* numerator,
+    KuDtoaBig* denominator) {
+  *numerator = ku_dtoa_big_u64(mantissa);
+  *denominator = ku_dtoa_big_u64(UINT64_C(1));
+  bool ok = binary_exponent >= 0
+      ? ku_dtoa_big_mul_pow2(numerator, binary_exponent)
+      : ku_dtoa_big_mul_pow2(denominator, -binary_exponent);
+  if (!ok) return false;
+  return decimal_exponent >= 0
+      ? ku_dtoa_big_mul_pow10(denominator, decimal_exponent)
+      : ku_dtoa_big_mul_pow10(numerator, -decimal_exponent);
+}
+
+static bool ku_dtoa_floor_ratio(
+    const KuDtoaBig* numerator,
+    const KuDtoaBig* denominator,
+    uint64_t exclusive_limit,
+    uint64_t* quotient) {
+  uint64_t low = 0;
+  uint64_t high = exclusive_limit;
+  while (high - low > 1) { /* at most 57 steps for 10^17 */
+    uint64_t middle = low + (high - low) / 2;
+    KuDtoaBig product;
+    if (!ku_dtoa_big_mul_u64(denominator, middle, &product)) return false;
+    if (ku_dtoa_big_compare(&product, numerator) <= 0) low = middle;
+    else high = middle;
+  }
+  *quotient = low;
+  return true;
+}
+
+static bool ku_dtoa_candidate_in_interval(
+    uint64_t decimal_mantissa,
+    int decimal_exponent,
+    uint64_t binary_mantissa,
+    int binary_exponent,
+    uint16_t raw_exponent,
+    uint64_t raw_fraction,
+    bool* in_interval) {
+  uint64_t lower_mantissa;
+  uint64_t upper_mantissa;
+  int boundary_exponent;
+  if (raw_exponent > 1 && raw_fraction == 0) {
+    lower_mantissa = binary_mantissa * UINT64_C(4) - UINT64_C(1);
+    upper_mantissa = binary_mantissa * UINT64_C(4) + UINT64_C(2);
+    boundary_exponent = binary_exponent - 2;
+  } else {
+    lower_mantissa = binary_mantissa * UINT64_C(2) - UINT64_C(1);
+    upper_mantissa = binary_mantissa * UINT64_C(2) + UINT64_C(1);
+    boundary_exponent = binary_exponent - 1;
+  }
+  int lower_comparison = 0;
+  int upper_comparison = 0;
+  if (!ku_dtoa_compare_decimal_binary(decimal_mantissa, decimal_exponent,
+          lower_mantissa, boundary_exponent, &lower_comparison)
+      || !ku_dtoa_compare_decimal_binary(decimal_mantissa, decimal_exponent,
+          upper_mantissa, boundary_exponent, &upper_comparison)) return false;
+  bool accepts_boundary = (binary_mantissa & UINT64_C(1)) == 0;
+  bool above_lower = lower_comparison > 0
+      || (lower_comparison == 0 && accepts_boundary);
+  bool below_upper = upper_comparison < 0
+      || (upper_comparison == 0 && accepts_boundary);
+  *in_interval = above_lower && below_upper;
+  return true;
+}
+
+static bool ku_dtoa_format_finite(
+    double value,
+    char* output,
+    size_t capacity,
+    size_t* output_len) {
+  static const uint64_t powers_of_ten[18] = {
+    UINT64_C(1), UINT64_C(10), UINT64_C(100), UINT64_C(1000),
+    UINT64_C(10000), UINT64_C(100000), UINT64_C(1000000),
+    UINT64_C(10000000), UINT64_C(100000000), UINT64_C(1000000000),
+    UINT64_C(10000000000), UINT64_C(100000000000),
+    UINT64_C(1000000000000), UINT64_C(10000000000000),
+    UINT64_C(100000000000000), UINT64_C(1000000000000000),
+    UINT64_C(10000000000000000), UINT64_C(100000000000000000)
+  };
+  uint64_t bits = 0;
+  if (sizeof(value) != sizeof(bits)) return false;
+  memcpy(&bits, &value, sizeof(bits));
+  bool negative = (bits >> 63) != 0;
+  uint16_t raw_exponent = (uint16_t)((bits >> 52) & UINT64_C(0x7ff));
+  uint64_t raw_fraction = bits & UINT64_C(0x000fffffffffffff);
+  if (raw_exponent == 0x7ff) return false;
+  if (raw_exponent == 0 && raw_fraction == 0) {
+    size_t needed = negative ? 2 : 1;
+    if (capacity < needed) return false;
+    size_t at = 0;
+    if (negative) output[at++] = '-';
+    output[at++] = '0';
+    *output_len = at;
+    return true;
+  }
+
+  uint64_t binary_mantissa;
+  int binary_exponent;
+  int floor_binary_exponent;
+  if (raw_exponent == 0) {
+    binary_mantissa = raw_fraction;
+    binary_exponent = -1074;
+    int highest = 51;
+    while (highest > 0
+        && (binary_mantissa & (UINT64_C(1) << (unsigned)highest)) == 0) highest--;
+    floor_binary_exponent = highest - 1074;
+  } else {
+    binary_mantissa = (UINT64_C(1) << 52) | raw_fraction;
+    binary_exponent = (int)raw_exponent - 1023 - 52;
+    floor_binary_exponent = (int)raw_exponent - 1023;
+  }
+
+  /* floor(log10(value)); fixed-point log10(2) estimate, then exact correction. */
+  int64_t scaled = (int64_t)floor_binary_exponent * INT64_C(78913);
+  int decimal_magnitude = (int)(scaled / INT64_C(262144));
+  if (scaled < 0 && scaled % INT64_C(262144) != 0) decimal_magnitude--;
+  bool magnitude_done = false;
+  for (int correction = 0; correction < 4; correction++) {
+    int comparison = 0;
+    if (!ku_dtoa_compare_value_pow10(binary_mantissa, binary_exponent,
+            decimal_magnitude, &comparison)) return false;
+    if (comparison < 0) {
+      decimal_magnitude--;
+      continue;
+    }
+    if (!ku_dtoa_compare_value_pow10(binary_mantissa, binary_exponent,
+            decimal_magnitude + 1, &comparison)) return false;
+    if (comparison >= 0) {
+      decimal_magnitude++;
+      continue;
+    }
+    magnitude_done = true;
+    break;
+  }
+  if (!magnitude_done) return false;
+
+  uint64_t shortest = 0;
+  int shortest_exponent = 0;
+  bool found = false;
+  for (int digits = 1; digits <= 17; digits++) {
+    int decimal_exponent = decimal_magnitude - digits + 1;
+    KuDtoaBig numerator;
+    KuDtoaBig denominator;
+    if (!ku_dtoa_ratio(binary_mantissa, binary_exponent, decimal_exponent,
+            &numerator, &denominator)) return false;
+    uint64_t floor_value = 0;
+    if (!ku_dtoa_floor_ratio(&numerator, &denominator,
+            powers_of_ten[digits], &floor_value)) return false;
+    KuDtoaBig floor_product;
+    if (!ku_dtoa_big_mul_u64(&denominator, floor_value, &floor_product)) return false;
+    bool exact = ku_dtoa_big_compare(&floor_product, &numerator) == 0;
+    uint64_t ceil_value = exact ? floor_value : floor_value + UINT64_C(1);
+    bool floor_valid = false;
+    bool ceil_valid = false;
+    if (!ku_dtoa_candidate_in_interval(floor_value, decimal_exponent,
+            binary_mantissa, binary_exponent, raw_exponent, raw_fraction,
+            &floor_valid)) return false;
+    if (exact) {
+      ceil_valid = floor_valid;
+    } else if (!ku_dtoa_candidate_in_interval(ceil_value, decimal_exponent,
+                   binary_mantissa, binary_exponent, raw_exponent, raw_fraction,
+                   &ceil_valid)) return false;
+    if (!floor_valid && !ceil_valid) continue;
+
+    uint64_t selected;
+    if (floor_valid && !ceil_valid) selected = floor_value;
+    else if (!floor_valid && ceil_valid) selected = ceil_value;
+    else if (exact) selected = floor_value;
+    else {
+      KuDtoaBig twice_numerator = numerator;
+      if (!ku_dtoa_big_mul_small(&twice_numerator, UINT32_C(2))) return false;
+      KuDtoaBig midpoint;
+      if (!ku_dtoa_big_mul_u64(&denominator,
+              floor_value * UINT64_C(2) + UINT64_C(1), &midpoint)) return false;
+      int midpoint_comparison = ku_dtoa_big_compare(&twice_numerator, &midpoint);
+      if (midpoint_comparison < 0) selected = floor_value;
+      else if (midpoint_comparison > 0) selected = ceil_value;
+      else selected = ceil_value; /* Rust shortest-mode midpoint rule. */
+    }
+    shortest = selected;
+    shortest_exponent = decimal_exponent;
+    while (shortest != 0 && shortest % UINT64_C(10) == 0) {
+      shortest /= UINT64_C(10);
+      shortest_exponent++;
+    }
+    found = true;
+    break;
+  }
+  if (!found || shortest == 0) return false;
+
+  char reversed[18];
+  size_t digit_count = 0;
+  while (shortest != 0) {
+    reversed[digit_count++] = (char)('0' + shortest % UINT64_C(10));
+    shortest /= UINT64_C(10);
+  }
+  char digits[18];
+  for (size_t index = 0; index < digit_count; index++) {
+    digits[index] = reversed[digit_count - index - 1];
+  }
+  int decimal_point = (int)digit_count + shortest_exponent;
+  size_t needed = negative ? 1 : 0;
+  if (decimal_point <= 0) needed += 2 + (size_t)(-decimal_point) + digit_count;
+  else if ((size_t)decimal_point >= digit_count) needed += (size_t)decimal_point;
+  else needed += digit_count + 1;
+  if (needed > capacity || needed >= KU_DTOA_TEXT_CAP) return false;
+
+  size_t at = 0;
+  if (negative) output[at++] = '-';
+  if (decimal_point <= 0) {
+    output[at++] = '0';
+    output[at++] = '.';
+    for (int zero = 0; zero < -decimal_point; zero++) output[at++] = '0';
+    memcpy(output + at, digits, digit_count);
+    at += digit_count;
+  } else if ((size_t)decimal_point >= digit_count) {
+    memcpy(output + at, digits, digit_count);
+    at += digit_count;
+    while (at < needed) output[at++] = '0';
+  } else {
+    memcpy(output + at, digits, (size_t)decimal_point);
+    at += (size_t)decimal_point;
+    output[at++] = '.';
+    memcpy(output + at, digits + decimal_point, digit_count - (size_t)decimal_point);
+    at += digit_count - (size_t)decimal_point;
+  }
+  *output_len = at;
+  return true;
+}
+
+static KuError ku_json_error(const char* code, const char* message) {
+  return ku_error_make(
+      ku_string_static((const uint8_t*)"json", 4),
+      ku_string_static((const uint8_t*)code, strlen(code)),
+      ku_string_static((const uint8_t*)message, strlen(message)));
+}
+
+static bool ku_json_fail(KuError* error, const char* code, const char* message) {
+  if (error && !error->code.ptr) *error = ku_json_error(code, message);
+  return false;
+}
+
+static bool ku_json_write_unsupported(
+    size_t depth, KuError* error, const char* message) {
+  if (depth > KU_JSON_MAX_DEPTH) {
+    return ku_json_fail(error, "stringify_error", "json value nesting is too deep");
+  }
+  return ku_json_fail(error, "stringify_error", message);
+}
+
+static void ku_json_buffer_drop(KuJsonBuffer* buffer) {
+  if (!buffer) return;
+  free(buffer->data);
+  *buffer = (KuJsonBuffer){0};
+}
+
+/* Called only when the current capacity cannot hold a bounded write. Keep
+   growth/OOM handling together; callers acquire data pointers after this may
+   realloc, never before it. The existing 64-byte/doubling policy is unchanged. */
+static bool ku_json_buffer_reserve(
+    KuJsonBuffer* buffer,
+    size_t needed,
+    size_t limit,
+    KuError* error,
+    const char* limit_message) {
+  if (needed > limit) {
+    return ku_json_fail(error, "stringify_error", limit_message);
+  }
+  size_t next = buffer->cap ? buffer->cap : 64;
+  while (next < needed) {
+    size_t grown = next > limit / 2 ? limit : next * 2;
+    if (grown <= next) {
+      return ku_json_fail(error, "stringify_error", limit_message);
+    }
+    next = grown;
+  }
+  uint8_t* data = (uint8_t*)realloc(buffer->data, next ? next : 1);
+  if (!data) return ku_json_fail(error, "out_of_memory", "json allocation failed");
+  buffer->data = data;
+  buffer->cap = next;
+  return true;
+}
+
+static inline bool ku_json_buffer_prepare(
+    KuJsonBuffer* buffer,
+    size_t len,
+    size_t limit,
+    KuError* error,
+    const char* limit_message) {
+  if (buffer->len > limit || len > limit - buffer->len) {
+    return ku_json_fail(error, "stringify_error", limit_message);
+  }
+  size_t needed = buffer->len + len;
+  return needed <= buffer->cap
+      || ku_json_buffer_reserve(buffer, needed, limit, error, limit_message);
+}
+
+static inline bool ku_json_buffer_append(
+    KuJsonBuffer* buffer,
+    const uint8_t* bytes,
+    size_t len,
+    size_t limit,
+    KuError* error,
+    const char* limit_message) {
+  if (!ku_json_buffer_prepare(buffer, len, limit, error, limit_message)) return false;
+  if (len) memcpy(buffer->data + buffer->len, bytes, len);
+  buffer->len += len;
+  return true;
+}
+
+static inline bool ku_json_buffer_byte(
+    KuJsonBuffer* buffer,
+    uint8_t byte,
+    size_t limit,
+    KuError* error,
+    const char* limit_message) {
+  if (!ku_json_buffer_prepare(buffer, 1, limit, error, limit_message)) return false;
+  buffer->data[buffer->len++] = byte;
+  return true;
+}
+
+/* Only fixed two- and six-byte escapes use this path. Ordinary long spans
+   retain bulk memcpy, while short writes avoid a dynamic-length copy call. */
+static inline bool ku_json_buffer_escape(
+    KuJsonBuffer* buffer,
+    const uint8_t* bytes,
+    size_t len,
+    KuError* error) {
+  if (!ku_json_buffer_prepare(buffer, len, KU_JSON_MAX_OUTPUT_BYTES, error,
+          "json.stringify output is too large")) return false;
+  uint8_t* out = buffer->data + buffer->len;
+  out[0] = bytes[0];
+  out[1] = bytes[1];
+  if (len == 6) {
+    out[2] = bytes[2]; out[3] = bytes[3];
+    out[4] = bytes[4]; out[5] = bytes[5];
+  }
+  buffer->len += len;
+  return true;
+}
+
+static KuString ku_json_buffer_take_string(KuJsonBuffer* buffer) {
+  if (!buffer->data) return ku_string_static((const uint8_t*)"", 0);
+  KuString value = (KuString){ buffer->data, buffer->len, buffer->cap, KU_STRING_OWNED };
+  *buffer = (KuJsonBuffer){0};
+  return value;
+}
+
+/* Raw JSON scans only need a validated width. The E0/ED/F0/F4 bounds
+   exclude overlong encodings, surrogates and scalars above U+10FFFF. */
+static inline size_t ku_json_utf8_width(
+    const uint8_t* current,
+    const uint8_t* end) {
+  if (!current || current >= end) return 0;
+  uint8_t first = current[0];
+  if (first < 0x80) return 1;
+  size_t remaining = (size_t)(end - current);
+  if (first >= 0xC2 && first <= 0xDF) {
+    if (remaining < 2 || (current[1] & 0xC0) != 0x80) return 0;
+    return 2;
+  }
+  if (first >= 0xE0 && first <= 0xEF) {
+    if (remaining < 3 || (current[1] & 0xC0) != 0x80 || (current[2] & 0xC0) != 0x80) return 0;
+    if (first == 0xE0 && current[1] < 0xA0) return 0;
+    if (first == 0xED && current[1] >= 0xA0) return 0;
+    return 3;
+  }
+  if (first >= 0xF0 && first <= 0xF4) {
+    if (remaining < 4 || (current[1] & 0xC0) != 0x80
+        || (current[2] & 0xC0) != 0x80 || (current[3] & 0xC0) != 0x80) return 0;
+    if (first == 0xF0 && current[1] < 0x90) return 0;
+    if (first == 0xF4 && current[1] > 0x8F) return 0;
+    return 4;
+  }
+  return 0;
+}
+
+/* A whole word is ordinary only when every byte is ASCII >= 0x20 and neither
+   quote nor backslash. memcpy avoids alignment/aliasing assumptions; callers
+   bound end to real readable input (and, for output, the remaining budget).
+   These tests only ask whether a hazard exists, so byte order does not matter.
+   Subtraction can conservatively flag another lane after a borrow. */
+static inline const uint8_t* ku_json_scan_ascii(
+    const uint8_t* current, const uint8_t* end) {
+  const uint64_t ones = UINT64_C(0x0101010101010101);
+  const uint64_t high = UINT64_C(0x8080808080808080);
+  while ((size_t)(end - current) >= sizeof(uint64_t)) {
+    uint64_t word;
+    memcpy(&word, current, sizeof(word));
+    uint64_t quote = word ^ UINT64_C(0x2222222222222222);
+    uint64_t slash = word ^ UINT64_C(0x5c5c5c5c5c5c5c5c);
+    uint64_t hazard = word & high;
+    hazard |= (word - UINT64_C(0x2020202020202020)) & ~word & high;
+    hazard |= (quote - ones) & ~quote & high;
+    hazard |= (slash - ones) & ~slash & high;
+    if (hazard) break;
+    current += sizeof(word);
+  }
+  return current;
+}
+
+static size_t ku_json_encode_utf8(uint32_t scalar, uint8_t bytes[4]) {
+  if (scalar <= 0x7F) {
+    bytes[0] = (uint8_t)scalar;
+    return 1;
+  }
+  if (scalar <= 0x7FF) {
+    bytes[0] = (uint8_t)(0xC0 | (scalar >> 6));
+    bytes[1] = (uint8_t)(0x80 | (scalar & 0x3F));
+    return 2;
+  }
+  if (scalar <= 0xFFFF) {
+    bytes[0] = (uint8_t)(0xE0 | (scalar >> 12));
+    bytes[1] = (uint8_t)(0x80 | ((scalar >> 6) & 0x3F));
+    bytes[2] = (uint8_t)(0x80 | (scalar & 0x3F));
+    return 3;
+  }
+  bytes[0] = (uint8_t)(0xF0 | (scalar >> 18));
+  bytes[1] = (uint8_t)(0x80 | ((scalar >> 12) & 0x3F));
+  bytes[2] = (uint8_t)(0x80 | ((scalar >> 6) & 0x3F));
+  bytes[3] = (uint8_t)(0x80 | (scalar & 0x3F));
+  return 4;
+}
+
+static void ku_json_skip_ws(KuJsonParser* parser) {
+  while (parser->current < parser->end) {
+    uint8_t byte = *parser->current;
+    if (byte != ' ' && byte != '\t' && byte != '\n' && byte != '\r') break;
+    parser->current++;
+  }
+}
+
+static bool ku_json_parse_value(
+    KuJsonParser* parser,
+    size_t depth,
+    KuValue* value,
+    KuError* error);
+
+/* A complete unescaped string already has its final byte length. Validate it
+   once with the ordinary scanner, then allocate exactly that owned payload.
+   Return 0 without moving the parser for escapes/errors/limit edges: replaying
+   the ordinary parser preserves an earlier prefix-allocation failure over a
+   later syntax error. A -1 result is the exact allocation's structured OOM. */
+static inline int ku_json_parse_unescaped_string(
+    KuJsonParser* parser, KuString* value, KuError* error) {
+  const uint8_t* start = parser->current;
+  const uint8_t* current = start;
+  const uint8_t* end = parser->end;
+  while (current < end) {
+    uint8_t byte = *current;
+    if (byte == '"') {
+      size_t len = (size_t)(current - start);
+      if (len == 0) {
+        *value = ku_string_static((const uint8_t*)"", 0);
+      } else {
+        uint8_t* owned = (uint8_t*)malloc(len);
+        if (!owned) {
+          /* The ordinary span append fails with current at this quote. */
+          parser->current = current;
+          ku_json_fail(error, "out_of_memory", "json allocation failed");
+          return -1;
+        }
+        memcpy(owned, start, len);
+        *value = (KuString){ owned, len, len, KU_STRING_OWNED };
+      }
+      parser->current = current + 1;
+      return 1;
+    }
+    size_t length = (size_t)(current - start);
+    if (byte < 0x20 || byte == '\\' || length >= KU_JSON_MAX_INPUT_BYTES) return 0;
+    if (byte < 0x80) {
+      size_t room = KU_JSON_MAX_INPUT_BYTES - length;
+      const uint8_t* scan_end = (size_t)(end - current) < room ? end : current + room;
+      const uint8_t* ascii = ku_json_scan_ascii(current, scan_end);
+      current = ascii == current ? current + 1 : ascii;
+    } else {
+      size_t width = ku_json_utf8_width(current, end);
+      if (!width || width > KU_JSON_MAX_INPUT_BYTES - length) return 0;
+      current += width;
+    }
+  }
+  return 0;
+}
+
+static bool ku_json_parse_string(
+    KuJsonParser* parser,
+    KuString* value,
+    KuError* error) {
+  *value = (KuString){0};
+  if (parser->current >= parser->end || *parser->current != '"') {
+    return ku_json_fail(error, "parse_error", "expected json string");
+  }
+  parser->current++;
+  int unescaped = ku_json_parse_unescaped_string(parser, value, error);
+  if (unescaped) return unescaped > 0;
+  KuJsonBuffer buffer = {0};
+  while (parser->current < parser->end) {
+    uint8_t byte = *parser->current++;
+    if (byte == '"') {
+      *value = ku_json_buffer_take_string(&buffer);
+      return true;
+    }
+    if (byte == '\\') {
+      if (parser->current >= parser->end) {
+        ku_json_buffer_drop(&buffer);
+        return ku_json_fail(error, "parse_error", "unterminated json escape");
+      }
+      uint8_t escaped = *parser->current++;
+      uint8_t decoded = 0;
+      bool one_byte = true;
+      switch (escaped) {
+        case '"': decoded = '"'; break;
+        case '\\': decoded = '\\'; break;
+        case '/': decoded = '/'; break;
+        case 'b': decoded = 8; break;
+        case 'f': decoded = 12; break;
+        case 'n': decoded = '\n'; break;
+        case 'r': decoded = '\r'; break;
+        case 't': decoded = '\t'; break;
+        case 'u': {
+          one_byte = false;
+          uint32_t scalar = 0;
+          for (size_t index = 0; index < 4; index++) {
+            if (parser->current >= parser->end) {
+              ku_json_buffer_drop(&buffer);
+              return ku_json_fail(error, "parse_error", "unterminated unicode escape");
+            }
+            uint8_t hex = *parser->current++;
+            uint32_t digit;
+            if (hex >= '0' && hex <= '9') digit = (uint32_t)(hex - '0');
+            else if (hex >= 'a' && hex <= 'f') digit = (uint32_t)(hex - 'a' + 10);
+            else if (hex >= 'A' && hex <= 'F') digit = (uint32_t)(hex - 'A' + 10);
+            else {
+              ku_json_buffer_drop(&buffer);
+              return ku_json_fail(error, "parse_error", "invalid unicode escape");
+            }
+            scalar = scalar * 16 + digit;
+          }
+          if (scalar >= 0xD800 && scalar <= 0xDBFF) {
+            if ((size_t)(parser->end - parser->current) < 6
+                || parser->current[0] != '\\' || parser->current[1] != 'u') {
+              ku_json_buffer_drop(&buffer);
+              return ku_json_fail(error, "parse_error",
+                  "high surrogate must be followed by a low surrogate");
+            }
+            parser->current += 2;
+            uint32_t low = 0;
+            for (size_t index = 0; index < 4; index++) {
+              uint8_t hex = *parser->current++;
+              uint32_t digit;
+              if (hex >= '0' && hex <= '9') digit = (uint32_t)(hex - '0');
+              else if (hex >= 'a' && hex <= 'f') digit = (uint32_t)(hex - 'a' + 10);
+              else if (hex >= 'A' && hex <= 'F') digit = (uint32_t)(hex - 'A' + 10);
+              else {
+                ku_json_buffer_drop(&buffer);
+                return ku_json_fail(error, "parse_error", "invalid unicode escape");
+              }
+              low = low * 16 + digit;
+            }
+            if (low < 0xDC00 || low > 0xDFFF) {
+              ku_json_buffer_drop(&buffer);
+              return ku_json_fail(error, "parse_error",
+                  "high surrogate must be followed by a low surrogate");
+            }
+            scalar = 0x10000 + ((scalar - 0xD800) << 10) + (low - 0xDC00);
+          } else if (scalar >= 0xDC00 && scalar <= 0xDFFF) {
+            ku_json_buffer_drop(&buffer);
+            return ku_json_fail(error, "parse_error", "unexpected low surrogate");
+          }
+          uint8_t encoded[4];
+          size_t encoded_len = ku_json_encode_utf8(scalar, encoded);
+          if (!ku_json_buffer_append(&buffer, encoded, encoded_len,
+                  KU_JSON_MAX_INPUT_BYTES, error, "json string is too large")) {
+            ku_json_buffer_drop(&buffer);
+            return false;
+          }
+          break;
+        }
+        default:
+          ku_json_buffer_drop(&buffer);
+          return ku_json_fail(error, "parse_error", "invalid json escape");
+      }
+      if (one_byte && !ku_json_buffer_byte(&buffer, decoded,
+              KU_JSON_MAX_INPUT_BYTES, error, "json string is too large")) {
+        ku_json_buffer_drop(&buffer);
+        return false;
+      }
+      continue;
+    }
+    if (byte < 0x20) {
+      ku_json_buffer_drop(&buffer);
+      return ku_json_fail(error, "parse_error", "control character in json string");
+    }
+    /* Copy one ordinary span, validating each UTF-8 scalar before extending
+       it. Quotes, escapes and C0 retain their original per-byte paths. */
+    parser->current--;
+    const uint8_t* start = parser->current;
+    const uint8_t* end = parser->end;
+    while (parser->current < end) {
+      uint8_t next = *parser->current;
+      if (next < 0x20 || next == '"' || next == '\\') break;
+      if (next < 0x80) {
+        const uint8_t* ascii = ku_json_scan_ascii(parser->current, end);
+        if (ascii != parser->current) {
+          parser->current = ascii;
+          continue;
+        }
+        parser->current++;
+        continue;
+      }
+      size_t width = ku_json_utf8_width(parser->current, end);
+      if (!width) {
+        /* An allocation failure in the earlier valid prefix must still win
+           over this later syntax error, whose byte position stays unchanged. */
+        if (parser->current != start && !ku_json_buffer_append(&buffer, start,
+                (size_t)(parser->current - start), KU_JSON_MAX_INPUT_BYTES,
+                error, "json string is too large")) {
+          ku_json_buffer_drop(&buffer);
+          return false;
+        }
+        ku_json_buffer_drop(&buffer);
+        return ku_json_fail(error, "parse_error", "invalid utf-8 in json string");
+      }
+      parser->current += width;
+    }
+    if (!ku_json_buffer_append(&buffer, start, (size_t)(parser->current - start),
+            KU_JSON_MAX_INPUT_BYTES, error, "json string is too large")) {
+      ku_json_buffer_drop(&buffer);
+      return false;
+    }
+  }
+  ku_json_buffer_drop(&buffer);
+  return ku_json_fail(error, "parse_error", "unterminated json string");
+}
+
+static bool ku_json_parse_literal(
+    KuJsonParser* parser,
+    const char* literal,
+    KuValue result,
+    KuValue* value,
+    KuError* error) {
+  size_t len = strlen(literal);
+  if ((size_t)(parser->end - parser->current) < len
+      || memcmp(parser->current, literal, len) != 0) {
+    return ku_json_fail(error, "parse_error", "invalid json literal");
+  }
+  parser->current += len;
+  *value = result;
+  return true;
+}
+
+static bool ku_json_parse_number(
+    KuJsonParser* parser,
+    KuValue* value,
+    KuError* error) {
+  const uint8_t* start = parser->current;
+  bool negative = false;
+  if (parser->current < parser->end && *parser->current == '-') {
+    negative = true;
+    parser->current++;
+  }
+  if (parser->current >= parser->end) {
+    return ku_json_fail(error, "parse_error", "expected digit in json number");
+  }
+  if (*parser->current == '0') {
+    parser->current++;
+    if (parser->current < parser->end
+        && *parser->current >= '0' && *parser->current <= '9') {
+      return ku_json_fail(error, "parse_error", "leading zero in json number");
+    }
+  } else if (*parser->current >= '1' && *parser->current <= '9') {
+    while (parser->current < parser->end
+        && *parser->current >= '0' && *parser->current <= '9') parser->current++;
+  } else {
+    return ku_json_fail(error, "parse_error", "expected digit in json number");
+  }
+
+  bool is_float = false;
+  if (parser->current < parser->end && *parser->current == '.') {
+    is_float = true;
+    parser->current++;
+    const uint8_t* digits = parser->current;
+    while (parser->current < parser->end
+        && *parser->current >= '0' && *parser->current <= '9') parser->current++;
+    if (parser->current == digits) {
+      return ku_json_fail(error, "parse_error", "expected digit after decimal point");
+    }
+  }
+  if (parser->current < parser->end
+      && (*parser->current == 'e' || *parser->current == 'E')) {
+    is_float = true;
+    parser->current++;
+    if (parser->current < parser->end
+        && (*parser->current == '+' || *parser->current == '-')) parser->current++;
+    const uint8_t* digits = parser->current;
+    while (parser->current < parser->end
+        && *parser->current >= '0' && *parser->current <= '9') parser->current++;
+    if (parser->current == digits) {
+      return ku_json_fail(error, "parse_error", "expected digit in exponent");
+    }
+  }
+
+  size_t len = (size_t)(parser->current - start);
+  if (is_float) {
+    if (len == SIZE_MAX) return ku_json_fail(error, "parse_error", "invalid json number");
+    char* text = (char*)malloc(len + 1);
+    if (!text) return ku_json_fail(error, "out_of_memory", "json allocation failed");
+    memcpy(text, start, len);
+    text[len] = '\0';
+    char* parsed_end = NULL;
+    errno = 0;
+    double number = strtod(text, &parsed_end);
+    bool valid = parsed_end == text + len && isfinite(number);
+    free(text);
+    if (!valid) return ku_json_fail(error, "parse_error", "json number must be finite");
+    *value = ku_v_float(number);
+    return true;
+  }
+
+  const uint8_t* digit = start + (negative ? 1 : 0);
+  uint64_t magnitude = 0;
+  uint64_t limit = negative ? ((uint64_t)INT64_MAX + 1u) : (uint64_t)INT64_MAX;
+  while (digit < parser->current) {
+    uint64_t next = (uint64_t)(*digit - '0');
+    if (magnitude > (limit - next) / 10u) {
+      return ku_json_fail(error, "parse_error", "invalid json number");
+    }
+    magnitude = magnitude * 10u + next;
+    digit++;
+  }
+  int64_t number;
+  if (negative && magnitude == ((uint64_t)INT64_MAX + 1u)) number = INT64_MIN;
+  else if (negative) number = -(int64_t)magnitude;
+  else number = (int64_t)magnitude;
+  *value = ku_v_int(number);
+  return true;
+}
+
+static bool ku_json_parse_array(
+    KuJsonParser* parser,
+    size_t depth,
+    KuValue* value,
+    KuError* error) {
+  parser->current++;
+  KuValueArray* array = NULL;
+  if (!ku_value_array_try_new(0, &array)) {
+    return ku_json_fail(error, "out_of_memory", "json allocation failed");
+  }
+  ku_json_skip_ws(parser);
+  if (parser->current < parser->end && *parser->current == ']') {
+    parser->current++;
+    *value = ku_v_array(array);
+    return true;
+  }
+  while (true) {
+    KuValue element = ku_v_null();
+    if (!ku_json_parse_value(parser, depth, &element, error)) {
+      ku_value_drop(&element);
+      ku_value_array_drop(array);
+      return false;
+    }
+    if (!ku_value_array_try_push_owned(array, &element)) {
+      ku_value_drop(&element);
+      ku_value_array_drop(array);
+      return ku_json_fail(error, "out_of_memory", "json allocation failed");
+    }
+    ku_json_skip_ws(parser);
+    if (parser->current < parser->end && *parser->current == ']') {
+      parser->current++;
+      *value = ku_v_array(array);
+      return true;
+    }
+    if (parser->current >= parser->end || *parser->current != ',') {
+      ku_value_array_drop(array);
+      return ku_json_fail(error, "parse_error", "expected ','");
+    }
+    parser->current++;
+  }
+}
+
+static bool ku_json_parse_object(
+    KuJsonParser* parser,
+    size_t depth,
+    KuValue* value,
+    KuError* error) {
+  parser->current++;
+  KuObject* object = NULL;
+  if (!ku_object_try_new(0, &object)) {
+    return ku_json_fail(error, "out_of_memory", "json allocation failed");
+  }
+  ku_json_skip_ws(parser);
+  if (parser->current < parser->end && *parser->current == '}') {
+    parser->current++;
+    *value = ku_v_object(object);
+    return true;
+  }
+  while (true) {
+    ku_json_skip_ws(parser);
+    KuString key = (KuString){0};
+    if (!ku_json_parse_string(parser, &key, error)) {
+      ku_object_drop(object);
+      return false;
+    }
+    ku_json_skip_ws(parser);
+    if (parser->current >= parser->end || *parser->current != ':') {
+      ku_string_drop(&key);
+      ku_object_drop(object);
+      return ku_json_fail(error, "parse_error", "expected ':'");
+    }
+    parser->current++;
+    KuValue field = ku_v_null();
+    if (!ku_json_parse_value(parser, depth, &field, error)) {
+      ku_string_drop(&key);
+      ku_value_drop(&field);
+      ku_object_drop(object);
+      return false;
+    }
+    if (!ku_object_try_set_owned(object, &key, &field)) {
+      ku_string_drop(&key);
+      ku_value_drop(&field);
+      ku_object_drop(object);
+      return ku_json_fail(error, "out_of_memory", "json allocation failed");
+    }
+    ku_json_skip_ws(parser);
+    if (parser->current < parser->end && *parser->current == '}') {
+      parser->current++;
+      *value = ku_v_object(object);
+      return true;
+    }
+    if (parser->current >= parser->end || *parser->current != ',') {
+      ku_object_drop(object);
+      return ku_json_fail(error, "parse_error", "expected ','");
+    }
+    parser->current++;
+  }
+}
+
+static bool ku_json_parse_value(
+    KuJsonParser* parser,
+    size_t depth,
+    KuValue* value,
+    KuError* error) {
+  *value = ku_v_null();
+  if (depth > KU_JSON_MAX_DEPTH) {
+    return ku_json_fail(error, "parse_error", "json nesting is too deep");
+  }
+  ku_json_skip_ws(parser);
+  if (parser->current >= parser->end) {
+    return ku_json_fail(error, "parse_error", "unexpected end of json");
+  }
+  switch (*parser->current) {
+    case '"': {
+      KuString string = (KuString){0};
+      if (!ku_json_parse_string(parser, &string, error)) return false;
+      *value = ku_v_str(string);
+      return true;
+    }
+    case 'n': return ku_json_parse_literal(parser, "null", ku_v_null(), value, error);
+    case 't': return ku_json_parse_literal(parser, "true", ku_v_bool(true), value, error);
+    case 'f': return ku_json_parse_literal(parser, "false", ku_v_bool(false), value, error);
+    case '[': return ku_json_parse_array(parser, depth + 1, value, error);
+    case '{': return ku_json_parse_object(parser, depth + 1, value, error);
+    default:
+      if (*parser->current == '-'
+          || (*parser->current >= '0' && *parser->current <= '9')) {
+        return ku_json_parse_number(parser, value, error);
+      }
+      return ku_json_fail(error, "parse_error", "expected json value");
+  }
+}
+
+/* Parser pointers always address the original UTF-8 bytes. Preserve the
+ * structured error while making syntax locations zero-based byte offsets. */
+static KuError ku_json_parse_error_at(KuError error, size_t position) {
+  if (!ku_string_equal(error.code,
+          ku_string_static((const uint8_t*)"parse_error", 11))) return error;
+  char suffix[48];
+  int length = snprintf(suffix, sizeof(suffix), " at byte %zu", position);
+  if (length < 0 || (size_t)length >= sizeof(suffix)) return error;
+  KuString message = (KuString){0};
+  if (!ku_object_string_try_concat(error.message,
+          ku_string_static((const uint8_t*)suffix, (size_t)length), &message)) {
+    ku_error_drop(&error);
+    return ku_json_error("out_of_memory", "json allocation failed");
+  }
+  ku_string_drop(&error.message);
+  error.message = message;
+  return error;
+}
+
+static KuResult_kuvalue ku_json_try_parse(KuString text) {
+  if (text.len > KU_JSON_MAX_INPUT_BYTES) {
+    return (KuResult_kuvalue){ false, ku_v_null(),
+        ku_json_error("parse_error", "json input is too large") };
+  }
+  if (text.len && !text.ptr) {
+    return (KuResult_kuvalue){ false, ku_v_null(),
+        ku_json_error("parse_error", "invalid utf-8 in json input") };
+  }
+  const uint8_t* begin = text.ptr ? text.ptr : (const uint8_t*)"";
+  KuJsonParser parser = { begin, begin + text.len };
+  KuValue value = ku_v_null();
+  KuError error = (KuError){0};
+  if (!ku_json_parse_value(&parser, 0, &value, &error)) {
+    ku_value_drop(&value);
+    if (!error.code.ptr) error = ku_json_error("parse_error", "invalid json");
+    error = ku_json_parse_error_at(error, (size_t)(parser.current - begin));
+    return (KuResult_kuvalue){ false, ku_v_null(), error };
+  }
+  ku_json_skip_ws(&parser);
+  if (parser.current != parser.end) {
+    ku_value_drop(&value);
+    return (KuResult_kuvalue){ false, ku_v_null(),
+        ku_json_parse_error_at(
+            ku_json_error("parse_error", "unexpected trailing characters"),
+            (size_t)(parser.current - begin)) };
+  }
+  return (KuResult_kuvalue){ true, value, (KuError){0} };
+}
+
+static KuResult_kuvalue ku_json_parse(KuString text) {
+  return ku_json_try_parse(text);
+}
+
+static inline int ku_json_entry_order(const KuEntry* left, const KuEntry* right) {
+  size_t shared = left->key.len < right->key.len ? left->key.len : right->key.len;
+  int order = shared ? memcmp(left->key.ptr, right->key.ptr, shared) : 0;
+  if (order != 0) return order;
+  if (left->key.len < right->key.len) return -1;
+  if (left->key.len > right->key.len) return 1;
+  return 0;
+}
+
+static int ku_json_entry_compare(const void* left_ptr, const void* right_ptr) {
+  return ku_json_entry_order(*(const KuEntry* const*)left_ptr,
+      *(const KuEntry* const*)right_ptr);
+}
+
+static bool ku_json_write_value(
+    KuJsonBuffer* output,
+    KuValue value,
+    size_t depth,
+    KuError* error);
+
+static bool ku_json_write_bytes(
+    KuJsonBuffer* output,
+    const char* bytes,
+    size_t len,
+    KuError* error) {
+  return ku_json_buffer_append(output, (const uint8_t*)bytes, len,
+      KU_JSON_MAX_OUTPUT_BYTES, error, "json.stringify output is too large");
+}
+
+static bool ku_json_write_byte(
+    KuJsonBuffer* output,
+    uint8_t byte,
+    KuError* error) {
+  return ku_json_buffer_byte(output, byte, KU_JSON_MAX_OUTPUT_BYTES,
+      error, "json.stringify output is too large");
+}
+
+/* Keep the string cursor in locals within reserved capacity. Publish before a
+   realloc/error/return; every realloc refreshes data/cap. Preparation stays at
+   the original write boundaries, preserving reserve-OOM vs UTF8/limit order. */
+static bool ku_json_write_string(
+    KuJsonBuffer* output,
+    KuString string,
+    KuError* error) {
+  if (string.len && !string.ptr) {
+    return ku_json_fail(error, "stringify_error", "invalid utf-8 in json string");
+  }
+  uint8_t* data = output->data;
+  size_t pos = output->len;
+  size_t capacity = output->cap;
+#define KU_JSON_STRING_FAIL(code, message) do { \
+    output->len = pos; \
+    return ku_json_fail(error, code, message); \
+  } while (0)
+#define KU_JSON_STRING_RESERVE(count) do { \
+    size_t incoming = (count); \
+    if (incoming > KU_JSON_MAX_OUTPUT_BYTES \
+        || pos > KU_JSON_MAX_OUTPUT_BYTES - incoming) { \
+      KU_JSON_STRING_FAIL("stringify_error", "json.stringify output is too large"); \
+    } \
+    if (pos > capacity || incoming > capacity - pos) { \
+      output->len = pos; \
+      if (!ku_json_buffer_reserve(output, pos + incoming, KU_JSON_MAX_OUTPUT_BYTES, \
+              error, "json.stringify output is too large")) return false; \
+      data = output->data; \
+      capacity = output->cap; \
+    } \
+  } while (0)
+  KU_JSON_STRING_RESERVE(1);
+  data[pos++] = '"';
+  const uint8_t* current = string.ptr ? string.ptr : (const uint8_t*)"";
+  const uint8_t* end = current + string.len;
+  const uint8_t* span = current;
+  while (current < end) {
+    uint8_t byte = *current;
+    if (byte >= 0x20 && byte != '"' && byte != '\\') {
+      if (byte < 0x80) {
+        /* Bound speculative reads by both the actual input and output limit.
+           Invalid UTF8 after an over-limit prefix must not replace that error. */
+        size_t room = KU_JSON_MAX_OUTPUT_BYTES - pos;
+        size_t pending = (size_t)(current - span);
+        if (pending <= room && room - pending >= sizeof(uint64_t)) {
+          size_t scan_len = room - pending;
+          const uint8_t* scan_end = (size_t)(end - current) < scan_len
+              ? end : current + scan_len;
+          const uint8_t* ascii = ku_json_scan_ascii(current, scan_end);
+          if (ascii != current) {
+            current = ascii;
+            continue;
+          }
+        }
+        current++;
+      } else {
+        size_t width = ku_json_utf8_width(current, end);
+        if (!width) {
+          KU_JSON_STRING_FAIL("stringify_error", "invalid utf-8 in json string");
+        }
+        current += width;
+      }
+      if ((size_t)(current - span) > KU_JSON_MAX_OUTPUT_BYTES - pos)
+        KU_JSON_STRING_FAIL("stringify_error", "json.stringify output is too large");
+      continue;
+    }
+    if (current != span) {
+      size_t len = (size_t)(current - span);
+      KU_JSON_STRING_RESERVE(len);
+      memcpy(data + pos, span, len);
+      pos += len;
+    }
+    if (byte == '"' || byte == '\\') {
+      KU_JSON_STRING_RESERVE(2);
+      data[pos++] = '\\'; data[pos++] = byte;
+    } else if (byte == '\n' || byte == '\r' || byte == '\t') {
+      KU_JSON_STRING_RESERVE(2);
+      data[pos++] = '\\';
+      data[pos++] = byte == '\n' ? 'n' : (byte == '\r' ? 'r' : 't');
+    } else {
+      static const uint8_t hex[] = "0123456789abcdef";
+      KU_JSON_STRING_RESERVE(6);
+      data[pos++] = '\\'; data[pos++] = 'u'; data[pos++] = '0';
+      data[pos++] = '0'; data[pos++] = hex[byte >> 4]; data[pos++] = hex[byte & 15];
+    }
+    current++;
+    span = current;
+  }
+  if (current != span) {
+    size_t len = (size_t)(current - span);
+    KU_JSON_STRING_RESERVE(len);
+    memcpy(data + pos, span, len);
+    pos += len;
+  }
+  KU_JSON_STRING_RESERVE(1);
+  data[pos++] = '"';
+  output->len = pos;
+  return true;
+#undef KU_JSON_STRING_RESERVE
+#undef KU_JSON_STRING_FAIL
+}
+static bool ku_json_write_object(
+    KuJsonBuffer* output,
+    KuObject* object,
+    size_t depth,
+    KuError* error) {
+  if (!ku_json_write_byte(output, '{', error)) return false;
+  size_t count = object ? object->len : 0;
+  if (count == 0) return ku_json_write_byte(output, '}', error);
+  if (count > SIZE_MAX / sizeof(KuEntry*)) {
+    return ku_json_fail(error, "stringify_error", "json object is too large");
+  }
+  /* Bounded small-object scratch avoids one allocation at each common JSON
+   * object. Deep traversal is still limited by KU_JSON_MAX_DEPTH. */
+  KuEntry* local_entries[8];
+  KuEntry** entries = count <= 8 ? local_entries
+      : (KuEntry**)malloc(count * sizeof(KuEntry*));
+  if (!entries) return ku_json_fail(error, "out_of_memory", "json allocation failed");
+  size_t found = 0;
+  for (size_t index = 0; index < object->cap && found < count; index++) {
+    if (object->entries[index].used) entries[found++] = &object->entries[index];
+  }
+  if (found <= 8) {
+    /* At most28 comparisons/moves in stack scratch; zero/one need no sort.
+       Compare original UTF8 byte spans, including length and embedded NUL. */
+    for (size_t index = 1; index < found; index++) {
+      KuEntry* entry = entries[index];
+      size_t position = index;
+      while (position && ku_json_entry_order(entries[position - 1], entry) > 0) {
+        entries[position] = entries[position - 1];
+        position--;
+      }
+      entries[position] = entry;
+    }
+  } else {
+    qsort(entries, found, sizeof(KuEntry*), ku_json_entry_compare);
+  }
+  for (size_t index = 0; index < found; index++) {
+    bool ok = (index == 0 || ku_json_write_byte(output, ',', error))
+        && ku_json_write_string(output, entries[index]->key, error)
+        && ku_json_write_byte(output, ':', error)
+        && ku_json_write_value(output, entries[index]->value, depth + 1, error);
+    if (!ok) {
+      if (entries != local_entries) free(entries);
+      return false;
+    }
+  }
+  if (entries != local_entries) free(entries);
+  return ku_json_write_byte(output, '}', error);
+}
+
+/* Keep fixed decimal spelling, but prevent a float from becoming an overflowing
+ * integer token on decode. Compare text because binary64 rounds near i64 limits. */
+static bool ku_json_float_needs_fraction(const char* text, size_t len) {
+  for (size_t index = 0; index < len; index++) {
+    if (text[index] == '.' || text[index] == 'e' || text[index] == 'E') return false;
+  }
+  bool negative = len > 0 && text[0] == '-';
+  const char* digits = text + (negative ? 1 : 0);
+  size_t digit_count = len - (negative ? 1 : 0);
+  const char* limit = negative ? "9223372036854775808" : "9223372036854775807";
+  return digit_count > 19
+      || (digit_count == 19 && memcmp(digits, limit, 19) > 0);
+}
+
+static bool ku_json_write_value(
+    KuJsonBuffer* output,
+    KuValue value,
+    size_t depth,
+    KuError* error) {
+  if (depth > KU_JSON_MAX_DEPTH) {
+    return ku_json_fail(error, "stringify_error", "json value nesting is too deep");
+  }
+  char number[KU_DTOA_TEXT_CAP];
+  switch (value.tag) {
+    case KU_NULL:
+      return ku_json_write_bytes(output, "null", 4, error);
+    case KU_INT: {
+      /* At most 19 magnitude digits and one sign. Unsigned subtraction keeps
+         INT64_MIN representable without signed negation or extra allocation. */
+      char digits[20];
+      size_t start = sizeof(digits);
+      uint64_t magnitude = (uint64_t)value.as.i;
+      bool negative = value.as.i < 0;
+      if (negative) magnitude = UINT64_C(0) - magnitude;
+      do {
+        digits[--start] = (char)('0' + magnitude % UINT64_C(10));
+        magnitude /= UINT64_C(10);
+      } while (magnitude != 0);
+      if (negative) digits[--start] = '-';
+      return ku_json_write_bytes(output, digits + start, sizeof(digits) - start, error);
+    }
+    case KU_FLOAT: {
+      if (!isfinite(value.as.f)) {
+        return ku_json_fail(error, "stringify_error",
+            "json.stringify does not support non-finite float");
+      }
+      size_t len = 0;
+      if (!ku_dtoa_format_finite(value.as.f, number, sizeof(number), &len)) {
+        return ku_json_fail(error, "stringify_error",
+            "json float formatting failed");
+      }
+      return ku_json_write_bytes(output, number, len, error)
+          && (!ku_json_float_needs_fraction(number, len)
+              || ku_json_write_bytes(output, ".0", 2, error));
+    }
+    case KU_BOOL:
+      return value.as.b
+          ? ku_json_write_bytes(output, "true", 4, error)
+          : ku_json_write_bytes(output, "false", 5, error);
+    case KU_STR:
+      return ku_json_write_string(output, value.as.s, error);
+    case KU_OBJECT:
+      return ku_json_write_object(output, value.as.o, depth, error);
+    case KU_ARRAY: {
+      if (!ku_json_write_byte(output, '[', error)) return false;
+      KuValueArray* array = value.as.arr;
+      if (array) {
+        for (size_t index = 0; index < array->len; index++) {
+          if ((index != 0 && !ku_json_write_byte(output, ',', error))
+              || !ku_json_write_value(output, array->data[index], depth + 1, error)) {
+            return false;
+          }
+        }
+      }
+      return ku_json_write_byte(output, ']', error);
+    }
+    case KU_FUNCTION:
+      return ku_json_fail(error, "stringify_error",
+          "json.stringify does not support function");
+    default:
+      return ku_json_fail(error, "stringify_error",
+          "json.stringify does not support value");
+  }
+}
+
+static KuResult_str ku_json_stringify(KuValue value) {
+  KuJsonBuffer output = {0};
+  KuError error = (KuError){0};
+  bool ok = ku_json_write_value(&output, value, 0, &error);
+  if (!ok) {
+    ku_json_buffer_drop(&output);
+    if (!error.code.ptr) error = ku_json_error("stringify_error", "json stringify failed");
+    return (KuResult_str){ false, (KuString){0}, error };
+  }
+  ku_error_drop(&error);
+  return (KuResult_str){ true, ku_json_buffer_take_string(&output), (KuError){0} };
+}
+
+/* @c_runtime_config.c */static int ku_http_handler_is_short(void* invoke) {
+  return 0;
+}
+/* JSON certificate caps: input 2048, bytes 131072, visits 6144, output 16384, nodes 256. */
+typedef struct { size_t bytes[11],visits[11],output[11],nodes[11]; } KuHttpJsonWork;
+static const KuHttpJsonWork* ku_http_handler_json_work(void* invoke) {
+  return NULL;
+}
+static unsigned int ku_http_handler_request_fields(void* invoke) {
+  return 63u; /* unknown use: retain complete request */
+}
+/* @c_http_runtime.c */
+static int64_t ku_http_json_status(int64_t status) {
+  if (status >= 100 && status <= 599) return status;
+  static const uint8_t message[] = "http status must be between 100 and 599";
+  __ku_sync_raise_http_json(message, sizeof(message) - 1);
+  return 0;
+}
+/* Consume the writer Result once. Its errors currently contain static literals;
+ * guard that provenance before dropping the full error and publishing a view. */
+static KuStruct___ku_http_response ku_http_json_response(int64_t status, KuResult_str encoded) {
+  if (!encoded.ok) {
+    static const uint8_t fallback[] = "json stringify failed";
+    const uint8_t* message = fallback;
+    size_t message_len = sizeof(fallback) - 1;
+    if (encoded.error.message.storage == KU_STRING_STATIC && encoded.error.message.ptr) {
+      message = encoded.error.message.ptr;
+      message_len = encoded.error.message.len;
+    }
+    ku_error_drop(&encoded.error);
+    __ku_sync_raise_http_json(message, message_len);
+    return (KuStruct___ku_http_response){0};
+  }
+  return (KuStruct___ku_http_response){ status,
+    ku_string_static((const uint8_t*)"application/json; charset=utf-8", 31),
+    ku_string_move(&encoded.value), (KuString){0} };
+}

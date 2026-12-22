@@ -1,0 +1,197 @@
+// A closed fact pass for checked client tasks. Input comes exclusively
+// from ProductTree(file,true,true) in declared mode. No linked rewrite.
+import { Op } from "./numeric.ku"
+import { Lookup, Fits } from "./products_types.ku"
+import { ClientImport } from "./http_async_names.ku"
+import { ClientFact, ClientState, ClientType, ClientResult, ClientName, ClientBind, ClientNote } from "./http_async_types.ku"
+import { ClientExpr, ClientObject } from "./http_async_expr.ku"
+import { ClientChecked, ClientUnpack, ClientClosure } from "./http_async_calls.ku"
+
+fn exitValue(seed:ClientState,&ops:[Op],i:int):ClientState! {
+    s=seed
+    if (ops[i].args.len()!=1) fail "task http missing exit value"
+    arg=ops[i].args[0]
+    if (ops[i].kind=="Fail") {
+        if (ops[arg].kind!="String") fail "task http expected literal failure"
+        return ClientNote(s,i,arg,"fail","str")
+    }
+    if (ops[i].kind!="Return" || ops[arg].kind!="Call" || ops[arg].args.len()!=2)
+        fail "task http expected checked exit"
+    callee=ops[arg].args[0]
+    if (ops[callee].kind!="Variable" || ops[callee].text!="ok") fail "task http expected ok"
+    value=ops[arg].args[1]
+    s=ClientExpr(s,ops,value,true,0)?
+    target=ClientResult(ops,s.task)?
+    if (!Fits(target,s.ty)) fail "task http result type"
+    return ClientNote(s,i,arg,"return",target+"!")
+}
+
+fn guardFailure(seed:ClientState,&ops:[Op],i:int):ClientState! {
+    if (ops[i].kind!="If" || ops[i].args.len()!=1 || ops[i].body.len()!=1 ||
+        ops[i].other.len()!=0 || ops[ops[i].body[0]].kind!="Fail")
+        fail "task http expected single failure guard"
+    s=ClientExpr(seed,ops,ops[i].args[0],false,0)?
+    if (s.ty!="bool") fail "task http condition type"
+    edge=ops[i].body[0]
+    s=ClientNote(s,i,edge,"guard.fail","bool")?
+    return exitValue(s,ops,edge)
+}
+
+// Accept a single checked initializer followed by a terminating catch.
+// Both continuations see all argument moves. Only the success region
+// sees the new local. A returning catch needs no normal-edge value join.
+fn caught(seed:ClientState,&ops:[Op],i:int):ClientState! {
+    s=seed
+    if (ops[i].body.len()!=1 || ops[i].other.len()!=1 || ops[i].args.len()!=0)
+        fail "task http expected try and catch"
+    attempt=ops[i].body[0]
+    branch=ops[i].other[0]
+    if (ops[attempt].kind!="TryBody" || ops[attempt].body.len()!=1 ||
+        ops[branch].kind!="Catch" || ops[branch].args.len()!=1 || ops[branch].body.len()!=1)
+        fail "task http expected checked initializer"
+    bind=ops[attempt].body[0]
+    symbol=ops[branch].args[0]
+    region=ops[branch].body[0]
+    if (ops[bind].kind!="Assign" || ops[bind].args.len()!=1 || ops[symbol].kind!="CatchBinding" ||
+        ops[region].kind!="CatchBody" || ops[region].body.len()==0) fail "task http invalid handler"
+    arg=ops[bind].args[0]
+    s.handler=branch
+    s.scope=attempt
+    s=ClientChecked(s,ops,arg,0)?
+    outer=s.locals.clone()
+    ty=s.ty.clone()
+    s=ClientBind(s,ops,bind,arg,ty,[])?
+    s.locals=outer.clone()
+    s.scope=region
+    s.handler=-1
+    s=ClientBind(s,ops,symbol,branch,"KuError",[])?
+    body=ops[region].body.clone()
+    for n in body.len()-1 {
+        s=guardFailure(s,ops,body[n])?
+    }
+    s=exitValue(s,ops,body[body.len()-1])?
+    s.locals=outer
+    s.scope=s.task
+    return ClientNote(s,i,branch,"try.catch","null")
+}
+
+fn effect(seed:ClientState,&ops:[Op],i:int):ClientState! {
+    s=seed
+    if (ops[i].args.len()!=1) fail "task http expected effect"
+    op=ops[i].args[0]
+    if (ops[op].kind=="TryUnwrap") {
+        s=ClientChecked(s,ops,op,0)?
+        if (s.ty!="null") fail "task http discarded payload"
+        return ClientNote(s,i,op,"discard","null")
+    }
+    if (ops[op].kind!="Call" || ops[op].args.len()!=2) fail "task http expected print"
+    name=ops[op].args[0]
+    if (ops[name].kind!="Variable" || ops[name].text!="println") fail "task http unsupported effect"
+    s=ClientExpr(s,ops,ops[op].args[1],false,0)?
+    if (s.ty!="str") fail "task http expected text"
+    return ClientNote(s,i,op,"println","null")
+}
+
+fn taskBody(&ops:[Op],task:int,facts:[ClientFact]):ClientState! {
+    s=ClientState{task:task,scope:task,handler:-1,ty:"",locals:[],facts:facts}
+    result=ClientResult(ops,task)?
+    s=ClientNote(s,task,-1,"async",result+"!")?
+    for p in ops[task].args.len()-1 {
+        param=ops[task].args[p]
+        if (ops[param].kind!="Parameter" || ops[param].value!=0 || ops[param].args.len()!=1)
+            fail "task http requires owned parameters"
+        ty=ClientType(ops,ops[param].args[0],task)?
+        s=ClientBind(s,ops,param,task,ty,[])?
+    }
+    body=ops[task].body.clone()
+    if (body.len()==0 || body.len()>128 || ops[task].other.len()!=0) fail "task http invalid body"
+    for n in body.len()-1 {
+        i=body[n]
+        tag=ops[i].kind.clone()
+        if (tag=="Assign" && ops[i].args.len()==1) {
+            rhs=ops[i].args[0]
+            if (ops[rhs].kind=="TryUnwrap") s=ClientChecked(s,ops,rhs,0)?
+            else if (ops[rhs].kind=="ObjectLiteral") s=ClientObject(s,ops,rhs,false)?
+            else s=ClientExpr(s,ops,rhs,true,0)?
+            ty=s.ty.clone()
+            s=ClientBind(s,ops,i,rhs,ty,[])?
+        } else if (tag=="VarDecl") s=ClientClosure(s,ops,i)?
+        else if (tag=="ObjectDestructureAssign") s=ClientUnpack(s,ops,i)?
+        else if (tag=="ExprStmt") s=effect(s,ops,i)?
+        else if (tag=="If") s=guardFailure(s,ops,i)?
+        else if (tag=="Try") s=caught(s,ops,i)?
+        else fail "task http unsupported statement"
+    }
+    return exitValue(s,ops,body[body.len()-1])
+}
+
+fn validateRecord(&ops:[Op],id:int):null! {
+    seen={}
+    if (ops[id].args.len()==0 || ops[id].args.len()>64) fail "task http record size"
+    for field in ops[id].args.clone() {
+        key=ops[field].text.clone()
+        if (ops[field].kind!="StructField" || key=="" || ops[field].args.len()!=1 ||
+            seen.get_or(key,0)!=0) fail "task http invalid record declaration"
+        seen[key]=1
+        ClientType(ops,ops[field].args[0],id)?
+    }
+    return ok(null)
+}
+
+fn TaskProgramFacts(&ops:[Op]):[ClientFact]! {
+    top=ops.len()-1
+    if (top<0 || top>=2048 || ops[top].kind!="Program") fail "task http invalid declaration tree"
+    entry=Lookup(ops,"main")
+    if (entry<0 || ops[entry].args.len()!=1 || ClientResult(ops,entry)?!="null")
+        fail "task http expected async main():null!"
+    httpImport=false
+    clockImport=false
+    last=-1
+    facts:[ClientFact]=[]
+    for id in ops[top].args.clone() {
+        if (id<=last) fail "task http declaration order"
+        last=id
+        if (ops[id].kind=="Import") {
+            bits=ClientImport(ops,id)?
+            if (bits!=2) {
+                if (httpImport) fail "task http duplicate import"
+                httpImport=true
+            }
+            if (bits!=1) {
+                if (clockImport) fail "task http duplicate import"
+                clockImport=true
+            }
+            continue
+        }
+        if (!ClientName(ops[id].text) || Lookup(ops,ops[id].text)!=id) fail "task http conflicting name"
+        if (ops[id].kind=="Struct") validateRecord(ops,id)?
+        else if (ops[id].kind=="AsyncFunction") {
+            state=taskBody(ops,id,facts)?
+            facts=state.facts
+        } else fail "task http unsupported declaration"
+    }
+    // Calls target earlier declarations only. If each non-entry task has
+    // a caller, all checked task bodies are reachable from the sole root.
+    called={}
+    clock=false
+    request=false
+    for n in facts.len() {
+        if (facts[n].action=="task.call") called[str(facts[n].source)]=1
+        if (facts[n].action=="time.sleep") clock=true
+        if (facts[n].action=="http.request.object") request=true
+    }
+    for id in ops[top].args.clone() {
+        if (id!=entry && ops[id].kind=="AsyncFunction" && called.get_or(str(id),0)!=1)
+            fail "task http unused child"
+    }
+    if (httpImport!=request || clock!=clockImport) fail "task http imports or effects"
+    return ok(facts)
+}
+
+fn HttpClientFacts(&ops:[Op]):[ClientFact]! {
+    facts=TaskProgramFacts(ops)?
+    for i in facts.len() {
+        if (facts[i].action=="http.request.object") return ok(facts)
+    }
+    fail "task http imports or effects"
+}

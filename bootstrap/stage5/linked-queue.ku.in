@@ -1,0 +1,360 @@
+import { RequireLinkedMutableBinding } from "./call_contracts.ku"
+import { DeclarationSpan } from "./names.ku"
+import { RejectLayout } from "./struct_layouts.ku"
+import { CheckLinkedUnitDecrement, RegisterLinkedNullType } from "./linked_parameters_c.ku"
+import { Node } from "../stage2/ast.ku"
+import { LinkedNullArrayPrefix, LinkedStringResult, LinkedNullProject, LinkedNullNode, LinkedNullChild } from "./linked_null_types_c.ku"
+import { LinkedNullExpression,
+         LinkedScalarArrayLayout, LinkedNullIntArrayOwner, LinkedNullState, LinkedNullOwnedArray, LinkedScalarArrayOwner, LinkedNullBinding } from "./link_plan_c.ku"
+import { RequireLinkedMove, LinkedCountedBoundWrite, LinkedLiveIntBinding, LinkedNullArrayLimitName, RejectLinkedLoopWrite } from "./linked_member_ownership.ku"
+import { ContainsIndex } from "./struct_projection_c.ku"
+
+// Recognize only loops with independently checked progress. The ordinary
+// predicate emitter re-reads the current length on every back edge. The
+// regular assignment and cleanup paths still validate the body.
+fn LinkedGrowingQueue(&project: LinkedNullProject, &state: LinkedNullState,
+                      &loop: Node, &guard: Node): bool {
+    if (guard.kind != "Binary" || guard.edge_count != 2 || loop.edge_count < 2 ||
+        state.local_appends.len() != 0 || state.local_callbacks.len() != 0) return false
+    if (guard.text == "<" && loop.edge_count >= 3) return boundedGrowth(project, state, loop, guard)
+    // Work lists may grow and shrink. Require an independent checked step
+    // and an unconditional failure bound before any branch in the body.
+    if (guard.text == ">" && loop.edge_count >= 3) {
+        step = LinkedNullNode(project, 1, LinkedNullChild(project, 1, loop, 1))
+        stop = LinkedNullNode(project, 1, LinkedNullChild(project, 1, loop, 2))
+        if (step.kind != "Assign" || step.edge_count != 1 ||
+            stop.kind != "If" || stop.int_value != 1 || stop.edge_count != 2) return false
+        sum = LinkedNullNode(project, 1, LinkedNullChild(project, 1, step, 0))
+        if (sum.kind != "Binary" || sum.text != "+" || sum.edge_count != 2) return false
+        progress = LinkedNullNode(project, 1, LinkedNullChild(project, 1, sum, 0))
+        by = LinkedNullNode(project, 1, LinkedNullChild(project, 1, sum, 1))
+        count = LinkedLiveIntBinding(state, progress)
+        check = LinkedNullNode(project, 1, LinkedNullChild(project, 1, stop, 0))
+        fail_arm = LinkedNullNode(project, 1, LinkedNullChild(project, 1, stop, 1))
+        if (count == 0 || step.text != progress.text || by.kind != "Int" || by.int_value <= 0 || by.edge_count != 0 ||
+            check.kind != "Binary" || check.text != ">" || check.edge_count != 2 || fail_arm.kind != "Fail") return false
+        tested = LinkedNullNode(project, 1, LinkedNullChild(project, 1, check, 0))
+        name = LinkedNullArrayLimitName(project, LinkedNullChild(project, 1, check, 1))
+        limit = LinkedNullBinding(state.slots, name)
+        if (LinkedLiveIntBinding(state, tested) != count || name == "" || limit == 0 ||
+            !state.slots[limit - 1].source_parameter || !state.slots[limit - 1].value.borrowed) return false
+        pos = LinkedNullChild(project, 1, loop, 2)
+        end = LinkedNullChild(project, 1, loop, loop.edge_count - 1)
+        while (pos < end) {
+            pos += 1
+            n = LinkedNullNode(project, 1, pos)
+            if (n.kind == "FunctionExpr" || n.kind == "ObjectDestructureAssign" || n.kind == "ObjectDestructureLocal") return false
+            if (LinkedCountedBoundWrite(project, n, progress.text) || (n.kind == "For" && n.text == progress.text)) return false
+        }
+        return true
+    }
+    // A fixed upper bound and one unconditional nonempty prefix or suffix
+    // make a growing string terminate even when its initial length is zero.
+    if (guard.text == "<" && loop.edge_count == 2) {
+        size = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, 0))
+        limit = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, 1))
+        if (limit.kind != "Int" || limit.edge_count != 0 || size.kind != "Call" || size.edge_count != 1) return false
+        receiver = LinkedNullArrayLimitName(project, LinkedNullChild(project, 1, guard, 0))
+        if (receiver == "") return false
+        slot = LinkedNullBinding(state.slots, receiver)
+        if (slot == 0 || !state.slots[slot - 1].live || state.slots[slot - 1].source_parameter ||
+            state.slots[slot - 1].value.borrowed || !LinkedStringResult(state.slots[slot - 1].value.ty)) return false
+        write = LinkedNullNode(project, 1, LinkedNullChild(project, 1, loop, 1))
+        if (write.kind != "Assign" || write.text != receiver || write.edge_count != 1) return false
+        join = LinkedNullNode(project, 1, LinkedNullChild(project, 1, write, 0))
+        if (join.kind != "Binary" || join.text != "+" || join.edge_count != 2) return false
+        for side in 2 {
+            pad = LinkedNullNode(project, 1, LinkedNullChild(project, 1, join, side))
+            source = LinkedNullNode(project, 1, LinkedNullChild(project, 1, join, 1 - side))
+            if (pad.kind == "String" && pad.text != "" && pad.edge_count == 0 &&
+                source.kind == "Variable" && source.text == receiver && source.edge_count == 0) return true
+        }
+        return false
+    }
+    if (guard.text != "||") return false
+    empty = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, 0))
+    live = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, 1))
+    if (empty.kind != "Binary" || empty.text != "==" || empty.edge_count != 2 ||
+        live.kind != "Binary" || live.text != "<" || live.edge_count != 2) return false
+    zero = LinkedNullNode(project, 1, LinkedNullChild(project, 1, empty, 1))
+    counter = LinkedNullNode(project, 1, LinkedNullChild(project, 1, live, 0))
+    cursor = LinkedLiveIntBinding(state, counter)
+    if (zero.kind != "Int" || zero.int_value != 0 || zero.edge_count != 0 || cursor == 0) return false
+    queue = 0
+    for side in 2 {
+        comparison = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, side))
+        size = LinkedNullNode(project, 1, LinkedNullChild(project, 1, comparison, side))
+        if (size.kind != "Call" || size.edge_count != 1) return false
+        receiver = LinkedNullArrayLimitName(project, LinkedNullChild(project, 1, comparison, side))
+        if (receiver == "") return false
+        slot = LinkedNullBinding(state.slots, receiver)
+        if (slot == 0 || (side != 0 && slot != queue)) return false
+        queue = slot
+    }
+    if (queue == 0 || !state.slots[queue - 1].live || state.slots[queue - 1].value.borrowed ||
+        !ArrayOwnerAt(state, queue)) return false
+
+    return queueAdvances(project, state, loop, cursor, queue)
+}
+
+fn queueAdvances(&project: LinkedNullProject, &state: LinkedNullState, &loop: Node, cursor: int, queue: int): bool {
+    // Record increasing steps by their postorder node IDs. A scalar can
+    // witness progress only if *all* its writes are checked positive steps,
+    // or zero resets immediately following an advance of the primary cursor.
+    // The primary cursor cannot itself reset. Unrelated writes to scratch
+    // variables cannot make them witnesses.
+    after = LinkedNullChild(project, 1, loop, 0)
+    stop = LinkedNullChild(project, 1, loop, loop.edge_count - 1)
+    steps: [int] = []
+    owners: [int] = []
+    dirty: [int] = []
+    jumps: [int] = []
+    arms: [int] = []
+    last = 0
+    grew = false
+    width = stop - after
+    for offset in width {
+        id = after + offset + 1
+        item = LinkedNullNode(project, 1, id)
+        if (item.kind == "While" || item.kind == "For" || item.kind == "FunctionExpr" ||
+            item.kind == "ObjectDestructureAssign" || item.kind == "ObjectDestructureLocal") return false
+        if (item.kind == "If") arms = arms.push(id)
+        if (item.kind == "Continue") jumps = jumps.push(id)
+        if (item.kind == "VarDecl" && LinkedNullBinding(state.slots, item.text) != 0) return false
+        if (item.kind == "AssignTarget" || item.kind == "CompoundAssign") {
+            if (item.edge_count != 2) return false
+            target = LinkedNullNode(project, 1, LinkedNullChild(project, 1, item, 0))
+            if (target.kind == "Variable") {
+                if (item.kind != "CompoundAssign") return false
+                owner = LinkedLiveIntBinding(state, target)
+                if (owner != 0) {
+                    step = LinkedNullNode(project, 1, LinkedNullChild(project, 1, item, 1))
+                    if (item.text == "+" && step.kind == "Int" && step.edge_count == 0 && step.int_value > 0) {
+                        steps = steps.push(id)
+                        owners = owners.push(owner)
+                        if (owner == cursor) last = id
+                    } else { dirty = dirty.push(owner) }
+                }
+            }
+        }
+        if (item.kind == "Assign") {
+            if (item.edge_count != 1) return false
+            slot = LinkedNullBinding(state.slots, item.text)
+            if (slot != 0) {
+                rhs = LinkedNullNode(project, 1, LinkedNullChild(project, 1, item, 0))
+                if (slot == queue) {
+                    if (rhs.kind != "Call" || rhs.edge_count != 2) return false
+                    member = LinkedNullNode(project, 1, LinkedNullChild(project, 1, rhs, 0))
+                    if (member.kind != "Field" || member.text != "push" || member.edge_count != 1) return false
+                    receiver = LinkedNullNode(project, 1, LinkedNullChild(project, 1, member, 0))
+                    if (receiver.kind != "Variable" || receiver.text != item.text || receiver.edge_count != 0) return false
+                    steps = steps.push(id)
+                    owners = owners.push(slot)
+                    grew = true
+                } else if (rhs.kind == "Binary" && rhs.edge_count == 2 && rhs.text == "+") {
+                    base = LinkedNullNode(project, 1, LinkedNullChild(project, 1, rhs, 0))
+                    delta = LinkedNullNode(project, 1, LinkedNullChild(project, 1, rhs, 1))
+                    if (LinkedLiveIntBinding(state, base) == slot && delta.kind == "Int" && delta.edge_count == 0 && delta.int_value > 0) {
+                        steps = steps.push(id)
+                        owners = owners.push(slot)
+                        if (slot == cursor) last = id
+                    } else { dirty = dirty.push(slot) }
+                } else if (slot == cursor || last == 0 || last + 2 != id || rhs.kind != "Int" ||
+                           rhs.edge_count != 0 || rhs.int_value != 0) { dirty = dirty.push(slot) }
+            }
+        }
+    }
+    if (!grew || last == 0 || ContainsIndex(dirty, cursor)) return false
+    // A direct prior statement dominates only later siblings in its own
+    // arm and their descendants. Never let a then-step justify an else jump
+    // or a conditional step justify ordinary fallthrough. Include the
+    // implicit back edge as a separate target beyond the last statement.
+    clean: [int] = []
+    for k in steps.len() {
+        if (!ContainsIndex(dirty, owners[k])) clean = clean.push(steps[k])
+    }
+    arms = arms.push(0)
+    sources: [int] = []
+    limits: [int] = []
+    for arm in arms {
+        body = loop.clone()
+        if (arm != 0) body = LinkedNullNode(project, 1, arm)
+        end = body.edge_count - 1
+        if (arm != 0 && (body.int_value < 0 || body.int_value > end)) return false
+        for offset in end {
+            index = offset + 1
+            node = LinkedNullChild(project, 1, body, index)
+            if (ContainsIndex(clean, node)) {
+                boundary = stop + 1
+                if (arm != 0) {
+                    finish = end
+                    if (index <= body.int_value) finish = body.int_value
+                    boundary = LinkedNullChild(project, 1, body, finish)
+                }
+                sources = sources.push(node)
+                limits = limits.push(boundary)
+            }
+        }
+    }
+    jumps = jumps.push(stop + 1)
+    for jump in jumps {
+        proved = false
+        for k in sources.len() {
+            if (sources[k] < jump && jump <= limits[k]) proved = true
+        }
+        if (!proved) return false
+    }
+    return true
+}
+
+fn RequireCursor(&state: LinkedNullState, i: int, &step: Node): null! {
+    return RequireLinkedMutableBinding(state.slots[i].binding, state.slots[i].source_parameter, DeclarationSpan(step))
+}
+
+fn ArrayOwnerAt(&state: LinkedNullState, slot: int): bool {
+    return LinkedScalarArrayOwner(state.slots[slot - 1].value.ty)
+        || LinkedNullOwnedArray(state.slots[slot - 1].value.ty)
+}
+
+fn LinkedCountdownIndex(&project: LinkedNullProject, &state: LinkedNullState, &loop: Node, &step: Node): int! {
+    guard = LinkedNullNode(project, 1, LinkedNullChild(project, 1, loop, 0))
+    if (guard.kind != "Binary" || guard.text != ">" || guard.edge_count != 2) { return ok(0) }
+    zero = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, 1))
+    if (zero.kind != "Int" || zero.int_value != 0 || zero.edge_count != 0) { return ok(0) }
+    cursor = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, 0))
+    slot = LinkedLiveIntBinding(state, cursor)
+    at = DeclarationSpan(step)
+    if (slot == 0 || step.kind != "Assign" || step.edge_count != 1 || step.text != cursor.text) {
+        RejectLayout("unsupported_linked_countdown", "countdown requires a live int cursor and its final assignment", at.clone())?
+    }
+    CheckLinkedUnitDecrement(project, step, cursor, at)?
+    RejectLinkedLoopWrite(project, loop, cursor.text, "linked_loop_cursor_write", "countdown can change its cursor only at the end")?
+    return ok(slot)
+}
+
+// Test the same operand in both predicate dispatchers. Side zero follows
+// a left-associated sum. Side one preserves the previous RHS walk. Inspect
+// only additions and their immediate operands, never arbitrary calls.
+fn LinkedCheckedOperand(&project: LinkedNullProject, &comparison: Node, side: int): bool {
+    id = LinkedNullChild(project, 1, comparison, side)
+    for depth in 32 {
+        node = LinkedNullNode(project, 1, id)
+        if (node.kind == "TryUnwrap") return true
+        if (node.kind != "Binary" || node.text != "+" || node.edge_count != 2) return false
+        other = LinkedNullNode(project, 1, LinkedNullChild(project, 1, node, 1 - side))
+        if (other.kind == "TryUnwrap") return true
+        id = LinkedNullChild(project, 1, node, side)
+    }
+    return false
+}
+
+// A local array may grow during a strict cursor scan if every append
+// has a hard cap and the final statement always advances the cursor.
+// Walk the postorder arena backwards. A guard covers only its next
+// sibling in the same arm; an if there passes the proof down to at
+// most one tail per branch. Never propagate through a nested loop.
+fn boundedGrowth(&project: LinkedNullProject, &state: LinkedNullState,
+                      &loop: Node, &guard: Node): bool {
+    size_id = LinkedNullChild(project, 1, guard, 1)
+    size_node = LinkedNullNode(project, 1, size_id)
+    if (size_node.kind != "Call") return false
+    name = LinkedNullArrayLimitName(project, size_id)
+    owner = LinkedNullBinding(state.slots, name)
+    cursor_node = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, 0))
+    pos = LinkedLiveIntBinding(state, cursor_node)
+    if (name == "" || owner == 0 || pos == 0 || !state.slots[owner - 1].live ||
+        state.slots[owner - 1].source_parameter || state.slots[owner - 1].value.borrowed ||
+        state.slots[pos - 1].source_parameter ||
+        (!LinkedNullOwnedArray(state.slots[owner - 1].value.ty) && !LinkedNullIntArrayOwner(state.slots[owner - 1].value.ty))) return false
+    end_id = LinkedNullChild(project, 1, loop, loop.edge_count - 1)
+    advance = LinkedNullNode(project, 1, end_id)
+    if (advance.kind != "Assign" || advance.text != cursor_node.text || advance.edge_count != 1) return false
+    sum = LinkedNullNode(project, 1, LinkedNullChild(project, 1, advance, 0))
+    if (sum.kind != "Binary" || sum.edge_count != 2 || sum.text != "+") return false
+    start = LinkedNullNode(project, 1, LinkedNullChild(project, 1, sum, 0))
+    delta = LinkedNullNode(project, 1, LinkedNullChild(project, 1, sum, 1))
+    if (LinkedLiveIntBinding(state, start) != pos || delta.kind != "Int" || delta.int_value != 1) return false
+
+    tails: [int] = []
+    appended = false
+    width = end_id - LinkedNullChild(project, 1, loop, 0)
+    for distance in width {
+        id = end_id - distance
+        item = loop.clone()
+        if (distance != 0) {
+            item = LinkedNullNode(project, 1, id)
+            if (item.kind == "While" || item.kind == "Continue" || item.kind == "FunctionExpr" ||
+                item.kind == "ObjectDestructureAssign" || item.kind == "ObjectDestructureLocal" ||
+                (item.kind == "For" && (item.text == name || item.text == cursor_node.text)) ||
+                LinkedCountedBoundWrite(project, item, cursor_node.text)) return false
+            if (item.kind == "AssignTarget") {
+                target = LinkedNullNode(project, 1, LinkedNullChild(project, 1, item, 0))
+                if (target.kind == "Variable") return false
+            }
+            if (LinkedCountedBoundWrite(project, item, name)) {
+                if (item.kind != "Assign" || item.edge_count != 1 || !ContainsIndex(tails, id)) return false
+                call = LinkedNullNode(project, 1, LinkedNullChild(project, 1, item, 0))
+                if (call.kind != "Call" || call.edge_count != 2) return false
+                member = LinkedNullNode(project, 1, LinkedNullChild(project, 1, call, 0))
+                if (member.kind != "Field" || member.text != "push" || member.edge_count != 1) return false
+                source = LinkedNullNode(project, 1, LinkedNullChild(project, 1, member, 0))
+                if (source.kind != "Variable" || source.edge_count != 0 || source.text != name) return false
+                appended = true
+            }
+        }
+        if (item.kind == "If" && ContainsIndex(tails, id)) {
+            if (item.int_value < 0 || item.int_value >= item.edge_count) return false
+            if (item.int_value > 0) tails = tails.push(LinkedNullChild(project, 1, item, item.int_value))
+            if (item.int_value + 1 < item.edge_count) tails = tails.push(LinkedNullChild(project, 1, item, item.edge_count - 1))
+        }
+        if (item.kind == "If" || item.kind == "For" || distance == 0) {
+            count = item.edge_count
+            for edge in count {
+                if (edge < 2 || (item.kind == "If" && edge == item.int_value + 1)) continue
+                check = LinkedNullNode(project, 1, LinkedNullChild(project, 1, item, edge - 1))
+                if (check.kind != "If" || check.edge_count != 2 || check.int_value != 1) continue
+                exit = LinkedNullNode(project, 1, LinkedNullChild(project, 1, check, 1))
+                test = LinkedNullNode(project, 1, LinkedNullChild(project, 1, check, 0))
+                if (exit.kind != "Fail" || test.kind != "Binary" || test.text != ">=" || test.edge_count != 2) continue
+                length = LinkedNullChild(project, 1, test, 0)
+                read = LinkedNullNode(project, 1, length)
+                cap = LinkedNullNode(project, 1, LinkedNullChild(project, 1, test, 1))
+                if (read.kind != "Call" || cap.kind != "Int" || cap.int_value <= 0) continue
+                limited = LinkedNullArrayLimitName(project, length)
+                if (limited == name) {
+                    tails = tails.push(LinkedNullChild(project, 1, item, edge))
+                }
+            }
+        }
+    }
+    return appended
+}
+
+// [] may reset an int, bool, str or record array on an exclusively owned array element.
+// Only an intact owned array selection publishes a nonzero owner.
+// The exclusive root may be the array itself or its containing record.
+// The member reader has already validated the index and header. Its
+// pointer is an lvalue for this operation, never a transferable owner.
+// The old buffer belongs to the record until all checks succeed. The
+// typed array drop destroys all initialized children and clears the header.
+fn ClearLinkedArrayField(&project: LinkedNullProject, field: LinkedNullExpression,
+                         owner: int, slot: int): LinkedNullState! {
+    ty = field.value.ty.clone()
+    if (owner != slot || slot <= 0 || field.value.slot != slot ||
+        field.state.slots[slot - 1].value.borrowed ||
+        field.state.slots[slot - 1].source_parameter ||
+        (ty.declaration_kind != "StructArray" && (ty.declaration_kind != "BuiltinArray" || !LinkedScalarArrayLayout(ty))) ||
+        !field.value.borrowed || field.value.member_path != "") {
+        RejectLayout("linked_member_empty_array", "expected an int, bool, str or record array field of a local owned array element", ty.span.clone())?
+    }
+    RequireLinkedMove(field.state, field.state.slots[slot - 1].value)?
+    prefix = LinkedNullArrayPrefix(ty)
+    if (ty.declaration_kind == "StructArray") ty.declaration_kind = "OwnedStructArray"
+    else if (ty.name == "str") {
+        ty.declaration_kind = "OwnedStringArray"
+        prefix = "ku_managed_source"
+    } else ty.declaration_kind = "OwnedIntArray"
+    next = RegisterLinkedNullType(project, field.state, ty)?
+    next.code += "    " + prefix + "_drop(" + field.value.text + ");\n"
+    return ok(next)
+}

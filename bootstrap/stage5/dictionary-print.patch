@@ -1,0 +1,373 @@
+--- a/bootstrap/stage3/support.ku
++++ b/bootstrap/stage3/support.ku
+@@ -2,5 +2,5 @@
+ import { Span, SpanFromToken, SpanMerge } from "../stage2/span.ku"
+ import { MakeDiagnostic, DiagnosticCanonical } from "../stage2/diagnostic.ku"
+-import { Arena, Node, ParseOutput } from "../stage2/ast.ku"
++import { Arena, Node, ParseOutput, CheckedResultNode } from "../stage2/ast.ku"
+ import { ParseWithContext } from "../stage2/parser.ku"
+ import { ParseContext } from "../stage2/context.ku"
+@@ -325,2 +325,85 @@
+     return SpanMerge(SpanFromNode(first), SpanFromNode(last))
+ }
++
++// This is only a candidate filter. The linked pass must still prove the
++// key and value types, liveness, scope, mutability and owner identity.
++fn DictionaryCandidate(&nodes: [Node], &edges: [int], &parents: [int], literal: int): bool {
++    binding = parents[literal]
++    if (nodes[binding].kind != "Assign" || nodes[binding].edge_count != 1) { return false }
++    end = parents[binding]
++    // Keep the use scan lexical. Only cross statement regions when
++    // proving that the containing function can report allocation errors.
++    owner = end
++    for level in 32 {
++        if (nodes[owner].kind != "If" && nodes[owner].kind != "For" && nodes[owner].kind != "While") { break }
++        owner = parents[owner]
++    }
++    // A runtime table can fail to grow. Keep plain helpers on the
++    // existing closed-value proof, which needs no runtime storage.
++    if (nodes[owner].kind != "Function" || !CheckedResultNode(nodes, edges, owner)) { return false }
++    name = nodes[binding].text.clone()
++    read = false
++    written = false
++    i = binding + 1
++    while (i < end) {
++        n = nodes[i].clone()
++        if (n.kind == "Function" || n.kind == "FunctionExpr" || n.kind == "AsyncFunction") { return false }
++        if (n.text == name && (n.kind == "Assign" || n.kind == "VarDecl" || n.kind == "For")) { return false }
++        if (n.kind == "Variable" && n.text == name) {
++            p = parents[i]
++            q = parents[p]
++            if (nodes[p].kind == "Index" && nodes[p].edge_count == 2 && edges[nodes[p].first_edge] == i + 1
++                && nodes[q].kind == "AssignTarget" && nodes[q].edge_count == 2 && edges[nodes[q].first_edge] == p + 1) {
++                rhs = nodes[edges[nodes[q].first_edge + 1] - 1].clone()
++                // Linked lowering checks the exact method receiver, type and liveness.
++                if (rhs.kind != "Int" && rhs.kind != "Variable" &&
++                    (rhs.kind != "Call" || rhs.edge_count != 1 || nodes[edges[rhs.first_edge] - 1].text != "len")) { return false }
++                written = true
++            } else {
++                if (nodes[p].kind != "Field" || nodes[p].text != "get_or" || nodes[q].kind != "Call"
++                    || nodes[q].edge_count != 3 || edges[nodes[q].first_edge] != p + 1) { return false }
++                value = q
++                method = parents[q]
++                if (nodes[method].kind == "Field") {
++                    call = parents[method]
++                    value = parents[call]
++                    if (nodes[method].text != "as_int" || nodes[method].edge_count != 1 ||
++                        nodes[call].kind != "Call" || nodes[call].edge_count != 1 ||
++                        nodes[value].kind != "TryUnwrap" || nodes[value].edge_count != 1) { return false }
++                }
++                binary = parents[value]
++                if (q != value && nodes[binary].kind == "Call") {
++                    // Only a direct println of this exact checked field read.
++                    // Keep literal/local keys and raw lookups on their current
++                    // specialization. The linked pass resolves the builtin.
++                    output = nodes[binary].clone()
++                    if (output.edge_count != 2 || edges[output.first_edge + 1] != value + 1) return false
++                    target = nodes[edges[output.first_edge] - 1].clone()
++                    key = nodes[edges[nodes[q].first_edge + 1] - 1].clone()
++                    outer = parents[binary]
++                    if (target.kind != "Variable" || target.text != "println" || target.edge_count != 0 ||
++                        key.kind != "Field" || key.edge_count != 1 || nodes[outer].kind != "ExprStmt" ||
++                        nodes[outer].edge_count != 1 || edges[nodes[outer].first_edge] != binary + 1) return false
++                } else if (q == value || nodes[binary].kind != "Assign" || nodes[binary].edge_count != 1) {
++                    if (nodes[binary].kind != "Binary" || edges[nodes[binary].first_edge] != value + 1 ||
++                        (nodes[binary].text != "==" && nodes[binary].text != "!=")) { return false }
++                    // Follow only short-circuit boolean edges to this if's condition.
++                    // Do not admit lookups inside calls, branches or stored bools.
++                    guard = parents[binary]
++                    steps = 0
++                    while (steps < 32) {
++                        if (nodes[guard].kind != "Binary") { break }
++                        if (nodes[guard].text != "&&" && nodes[guard].text != "||") { return false }
++                        binary = guard
++                        guard = parents[binary]
++                        steps = steps + 1
++                    }
++                    if (nodes[guard].kind != "If" || edges[nodes[guard].first_edge] != binary + 1) { return false }
++                }
++                read = true
++            }
++        }
++        i = i + 1
++    }
++    return read && written
++}
+--- a/bootstrap/stage3/signature_tokens.ku
++++ b/bootstrap/stage3/signature_tokens.ku
+@@ -1,5 +1,5 @@
+-import { DictionaryParents, CheckedResultNode, ClosedCandidate, ClosedLiteralKey, ClosedName, ClosedNode, ClosedTags, ClosedWrite, RejectClosedObject, Arena, Node, ParseOutput, ValidateParseOutput } from "../stage2/ast.ku"
++import { DictionaryParents, ClosedCandidate, ClosedLiteralKey, ClosedName, ClosedNode, ClosedTags, ClosedWrite, RejectClosedObject, Arena, Node, ParseOutput, ValidateParseOutput } from "../stage2/ast.ku"
+ import { Token } from "../stage1/token.ku"
+-import { RejectAt, WindowKind, WindowToken } from "./support.ku"
++import { DictionaryCandidate, RejectAt, WindowKind, WindowToken } from "./support.ku"
+
+ fn CheckTypeTokenBound(&tokens: [Token], index: int, end: int, type_last: int): null! {
+@@ -248,5 +248,5 @@
+                 if (parents.len() == 0) { parents = DictionaryParents(nodes, edges) }
+                 budget = budget + parents[parents[scan]] - scan
+-                if (budget > 16384 || !dictionaryCandidate(nodes, edges, parents, scan)) {
++                if (budget > 16384 || !DictionaryCandidate(nodes, edges, parents, scan)) {
+                     RejectClosedObject("shape_empty", "empty object has no fixed layout")?
+                 }
+@@ -381,73 +381,2 @@
+     return ValidateParseOutput(ParseOutput { arena: Arena { nodes: output, edges: links }, root: final_root })
+ }
+-
+-// This is only a candidate filter. The linked pass must still prove the
+-// key and value types, liveness, scope, mutability and owner identity.
+-fn dictionaryCandidate(&nodes: [Node], &edges: [int], &parents: [int], literal: int): bool {
+-    binding = parents[literal]
+-    if (nodes[binding].kind != "Assign" || nodes[binding].edge_count != 1) { return false }
+-    end = parents[binding]
+-    // Keep the use scan lexical. Only cross statement regions when
+-    // proving that the containing function can report allocation errors.
+-    owner = end
+-    for level in 32 {
+-        if (nodes[owner].kind != "If" && nodes[owner].kind != "For" && nodes[owner].kind != "While") { break }
+-        owner = parents[owner]
+-    }
+-    // A runtime table can fail to grow. Keep plain helpers on the
+-    // existing closed-value proof, which needs no runtime storage.
+-    if (nodes[owner].kind != "Function" || !CheckedResultNode(nodes, edges, owner)) { return false }
+-    name = nodes[binding].text.clone()
+-    read = false
+-    written = false
+-    i = binding + 1
+-    while (i < end) {
+-        n = nodes[i].clone()
+-        if (n.kind == "Function" || n.kind == "FunctionExpr" || n.kind == "AsyncFunction") { return false }
+-        if (n.text == name && (n.kind == "Assign" || n.kind == "VarDecl" || n.kind == "For")) { return false }
+-        if (n.kind == "Variable" && n.text == name) {
+-            p = parents[i]
+-            q = parents[p]
+-            if (nodes[p].kind == "Index" && nodes[p].edge_count == 2 && edges[nodes[p].first_edge] == i + 1
+-                && nodes[q].kind == "AssignTarget" && nodes[q].edge_count == 2 && edges[nodes[q].first_edge] == p + 1) {
+-                rhs = nodes[edges[nodes[q].first_edge + 1] - 1].clone()
+-                // Linked lowering checks the exact method receiver, type and liveness.
+-                if (rhs.kind != "Int" && rhs.kind != "Variable" &&
+-                    (rhs.kind != "Call" || rhs.edge_count != 1 || nodes[edges[rhs.first_edge] - 1].text != "len")) { return false }
+-                written = true
+-            } else {
+-                if (nodes[p].kind != "Field" || nodes[p].text != "get_or" || nodes[q].kind != "Call"
+-                    || nodes[q].edge_count != 3 || edges[nodes[q].first_edge] != p + 1) { return false }
+-                value = q
+-                method = parents[q]
+-                if (nodes[method].kind == "Field") {
+-                    call = parents[method]
+-                    value = parents[call]
+-                    if (nodes[method].text != "as_int" || nodes[method].edge_count != 1 ||
+-                        nodes[call].kind != "Call" || nodes[call].edge_count != 1 ||
+-                        nodes[value].kind != "TryUnwrap" || nodes[value].edge_count != 1) { return false }
+-                }
+-                binary = parents[value]
+-                if (q == value || nodes[binary].kind != "Assign" || nodes[binary].edge_count != 1) {
+-                    if (nodes[binary].kind != "Binary" || edges[nodes[binary].first_edge] != value + 1 ||
+-                        (nodes[binary].text != "==" && nodes[binary].text != "!=")) { return false }
+-                    // Follow only short-circuit boolean edges to this if's condition.
+-                    // Do not admit lookups inside calls, branches or stored bools.
+-                    guard = parents[binary]
+-                    steps = 0
+-                    while (steps < 32) {
+-                        if (nodes[guard].kind != "Binary") { break }
+-                        if (nodes[guard].text != "&&" && nodes[guard].text != "||") { return false }
+-                        binary = guard
+-                        guard = parents[binary]
+-                        steps = steps + 1
+-                    }
+-                    if (nodes[guard].kind != "If" || edges[nodes[guard].first_edge] != binary + 1) { return false }
+-                }
+-                read = true
+-            }
+-        }
+-        i = i + 1
+-    }
+-    return read && written
+-}
+--- a/bootstrap/semantics/linked_statement_c.ku
++++ b/bootstrap/semantics/linked_statement_c.ku
+@@ -18,5 +18,5 @@
+ import { LinkedForLoop, LowerLinkedLocal, OpenLinkedOwnedForLoop } from "./linked_owner_assignment_c.ku"
+
+-fn linkedOutputBuiltin(&project: LinkedNullProject, &state: LinkedNullState, &target: Node): bool {
++fn LinkedOutputBuiltin(&project: LinkedNullProject, &state: LinkedNullState, &target: Node): bool {
+     if (target.kind != "Variable" || target.edge_count != 0 || target.text != "println") { return false }
+     return LinkedBuiltinNameAvailable(project.supplied[0].named.names.declarations,
+@@ -24,5 +24,5 @@
+ }
+
+-fn emitLinkedOutput(&text: str, newline: bool, integer: bool): str {
++fn EmitLinkedOutput(&text: str, newline: bool, integer: bool): str {
+     if (integer) {
+         line = ""
+@@ -54,5 +54,5 @@
+     }
+     value.state.uses_print = true
+-    value.state.code += emitLinkedOutput(value.value.text, newline, integer)
++    value.state.code += EmitLinkedOutput(value.value.text, newline, integer)
+     return ok(DropLinkedNullScope(value.state, scope))
+ }
+@@ -112,5 +112,5 @@
+     if (call.kind == "Call" && call.edge_count == 2) {
+         target = LinkedNullNode(project, 1, LinkedNullChild(project, 1, call, 0))
+-        if (linkedOutputBuiltin(project, state, target)) {
++        if (LinkedOutputBuiltin(project, state, target)) {
+             argument = LinkedNullChild(project, 1, call, 1)
+             return lowerLinkedOutputValue(project, state, argument, true)
+--- a/bootstrap/semantics/project_manifest.ku
++++ b/bootstrap/semantics/project_manifest.ku
+@@ -1,13 +1,13 @@
+-import { LinkedWhileCondition } from "./linked_statement_c.ku"
++import { LinkedOutputBuiltin, EmitLinkedOutput, LowerLinkedStatementCall, LinkedWhileCondition } from "./linked_statement_c.ku"
+ import { EmitLinkedLogicalBranch } from "./guarded_string_parts.ku"
+ import { Node } from "../stage2/ast.ku"
+ import { DeclarationSpan } from "./names.ku"
+ import { LinkedChildKindIs } from "./link_plan_json_c.ku"
+-import { RequireLinkedMutableBinding, RequireLinkedMutableName } from "./call_contracts.ku"
+-import { LinkedNullBinding, LinkedNullIntArrayOwner, LinkedNullOwnedArray, LinkedNullExpression, LinkedNullState, LinkedReadonlyExpression, PreserveLinkedOwners } from "./link_plan_c.ku"
++import { RequireLinkedMutableName } from "./call_contracts.ku"
++import { LinkedNullBinding, LinkedNullExpression, LinkedNullState, LinkedReadonlyExpression, PreserveLinkedOwners } from "./link_plan_c.ku"
+ import { LinkedBuiltin, LinkedIntResult, LinkedNullChild, LinkedNullNode, LinkedNullProject, LinkedStringResult } from "./linked_null_types_c.ku"
+ import { GuardLinkedStringPredicate } from "./guarded_struct_c.ku"
+-import { LinkedLiveIntBinding, RejectLinkedLoopWrite, DropLinkedNullScope, LinkedMemberUnavailable, RequireLinkedMove } from "./linked_member_ownership.ku"
+-import { CheckLinkedUnitDecrement, AddLinkedNullSlot } from "./linked_parameters_c.ku"
++import { DropLinkedNullScope, LinkedMemberUnavailable, RequireLinkedMove } from "./linked_member_ownership.ku"
++import { AddLinkedNullSlot } from "./linked_parameters_c.ku"
+ import { LowerLinkedPredicate } from "./linked_char_iter_c.ku"
+ import { LinkedForLoop, LowerLinkedLocal, OpenLinkedBooleanWhile } from "./linked_owner_assignment_c.ku"
+@@ -109,6 +109,6 @@
+                        id: int, depth: int): LinkedNullState! {
+     if (statement.kind == "Assign" && statement.edge_count == 1 && LinkedChildKindIs(project, statement, 0, "TryUnwrap")) {
+-        checked = LinkedNullNode(project, 1, LinkedNullChild(project, 1, statement, 0))
+-        found = dictionaryChecked(project, state, checked)
++        checked = LinkedNullChild(project, 1, statement, 0)
++        found = dictionarySource(project, state, checked, true)
+         if (found != 0) {
+             if (LinkedNullBinding(state.slots, statement.text) != 0) {
+@@ -224,6 +224,16 @@
+ // Keep the dynamic result of a raw lookup out of local int bindings. Only
+ // the exact checked conversion, or a scalar equality test, may expose it.
+-fn dictionaryLookup(&project: LinkedNullProject, &state: LinkedNullState, id: int): int {
+-    call = LinkedNullNode(project, 1, id)
++fn dictionarySource(&project: LinkedNullProject, &state: LinkedNullState, id: int, checked: bool): int {
++    lookup = id
++    if (checked) {
++        unwrap = LinkedNullNode(project, 1, id)
++        if (unwrap.kind != "TryUnwrap" || unwrap.edge_count != 1) { return 0 }
++        cast = LinkedNullNode(project, 1, LinkedNullChild(project, 1, unwrap, 0))
++        if (cast.kind != "Call" || cast.edge_count != 1) { return 0 }
++        method = LinkedNullNode(project, 1, LinkedNullChild(project, 1, cast, 0))
++        if (method.kind != "Field" || method.text != "as_int" || method.edge_count != 1) { return 0 }
++        lookup = LinkedNullChild(project, 1, method, 0)
++    }
++    call = LinkedNullNode(project, 1, lookup)
+     if (call.kind != "Call" || call.edge_count != 3) { return 0 }
+     field = LinkedNullNode(project, 1, LinkedNullChild(project, 1, call, 0))
+@@ -231,14 +241,5 @@
+     root = LinkedNullNode(project, 1, LinkedNullChild(project, 1, field, 0))
+     if (dictionarySlot(state, root) == 0) { return 0 }
+-    return id
+-}
+-
+-fn dictionaryChecked(&project: LinkedNullProject, &state: LinkedNullState, &unwrap: Node): int {
+-    if (unwrap.kind != "TryUnwrap" || unwrap.edge_count != 1) { return 0 }
+-    cast = LinkedNullNode(project, 1, LinkedNullChild(project, 1, unwrap, 0))
+-    if (cast.kind != "Call" || cast.edge_count != 1) { return 0 }
+-    method = LinkedNullNode(project, 1, LinkedNullChild(project, 1, cast, 0))
+-    if (method.kind != "Field" || method.text != "as_int" || method.edge_count != 1) { return 0 }
+-    return dictionaryLookup(project, state, LinkedNullChild(project, 1, method, 0))
++    return lookup
+ }
+
+@@ -330,7 +331,5 @@
+     left = LinkedNullNode(project, 1, source)
+     checked = left.kind == "TryUnwrap"
+-    found = 0
+-    if (checked) { found = dictionaryChecked(project, state, left) }
+-    else { found = dictionaryLookup(project, state, source) }
++    found = dictionarySource(project, state, source, checked)
+     if (found == 0) {
+         if (depth == 0) { return LowerLinkedPredicate(project, state, id) }
+@@ -352,30 +351,4 @@
+     compare = "(" + payload.value.text + " " + node.text.clone() + " " + other.value.text + ")"
+     return ok(LinkedReadonlyExpression(other.state, LinkedBuiltin("bool", DeclarationSpan(node)), compare))
+-}
+-
+-fn RequireCursor(&state: LinkedNullState, i: int, &step: Node): null! {
+-    return RequireLinkedMutableBinding(state.slots[i].binding, state.slots[i].source_parameter, DeclarationSpan(step))
+-}
+-
+-fn ArrayOwnerAt(&state: LinkedNullState, slot: int): bool {
+-    return LinkedNullIntArrayOwner(state.slots[slot - 1].value.ty)
+-        || LinkedNullOwnedArray(state.slots[slot - 1].value.ty)
+-        || state.slots[slot - 1].value.ty.declaration_kind == "OwnedStringArray"
+-}
+-
+-fn LinkedCountdownIndex(&project: LinkedNullProject, &state: LinkedNullState, &loop: Node, &step: Node): int! {
+-    guard = LinkedNullNode(project, 1, LinkedNullChild(project, 1, loop, 0))
+-    if (guard.kind != "Binary" || guard.text != ">" || guard.edge_count != 2) { return ok(0) }
+-    zero = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, 1))
+-    if (zero.kind != "Int" || zero.int_value != 0 || zero.edge_count != 0) { return ok(0) }
+-    cursor = LinkedNullNode(project, 1, LinkedNullChild(project, 1, guard, 0))
+-    slot = LinkedLiveIntBinding(state, cursor)
+-    at = DeclarationSpan(step)
+-    if (slot == 0 || step.kind != "Assign" || step.edge_count != 1 || step.text != cursor.text) {
+-        RejectLayout("unsupported_linked_countdown", "countdown requires a live int cursor and its final assignment", at.clone())?
+-    }
+-    CheckLinkedUnitDecrement(project, step, cursor, at)?
+-    RejectLinkedLoopWrite(project, loop, cursor.text, "linked_loop_cursor_write", "countdown can change its cursor only at the end")?
+-    return ok(slot)
+ }
+
+@@ -395,2 +368,29 @@
+     return ok(LinkedForLoop { state: body, outer: opened.outer, before: opened.before, direct_break: false })
+ }
++
++// A checked int read needs no local when its only use is builtin println.
++// Resolve callable identity before emitting anything and evaluate the
++// dictionary read just once, with the same owner and fallback checks.
++fn LowerDictionaryStatementCall(&project: LinkedNullProject, state: LinkedNullState, &statement: Node): LinkedNullState! {
++    if (statement.kind == "ExprStmt" && statement.edge_count == 1) {
++        call = LinkedNullNode(project, 1, LinkedNullChild(project, 1, statement, 0))
++        if (call.kind == "Call" && call.edge_count == 2 && LinkedChildKindIs(project, call, 1, "TryUnwrap")) {
++            target = LinkedNullNode(project, 1, LinkedNullChild(project, 1, call, 0))
++            if (LinkedOutputBuiltin(project, state, target)) {
++                argument = LinkedNullChild(project, 1, call, 1)
++                found = dictionarySource(project, state, argument, true)
++                if (found != 0) {
++                    read = LinkedNullNode(project, 1, found)
++                    if (LinkedChildKindIs(project, read, 1, "Field")) {
++                        scope = state.slots.len()
++                        payload = dictionaryRead(project, state, found, true)?
++                        payload.state.uses_print = true
++                        payload.state.code += EmitLinkedOutput(payload.value.text, true, true)
++                        return ok(DropLinkedNullScope(payload.state, scope))
++                    }
++                }
++            }
++        }
++    }
++    return LowerLinkedStatementCall(project, state, statement)
++}
+--- a/bootstrap/semantics/linked_null_c.ku
++++ b/bootstrap/semantics/linked_null_c.ku
+@@ -1,3 +1,4 @@
+-import { LinkedCountdownIndex, OpenLinkedConditionalWhile, ArrayOwnerAt, RequireCursor, BindDictionaryLocal, DictionaryPredicate, SetDictionaryTarget } from "./project_manifest.ku"
++import { LinkedCountdownIndex, ArrayOwnerAt, RequireCursor } from "./linked_queue.ku"
++import { LowerDictionaryStatementCall, OpenLinkedConditionalWhile, BindDictionaryLocal, DictionaryPredicate, SetDictionaryTarget } from "./project_manifest.ku"
+ import { LinkedSlotPrefix } from "./scalar_project_c.ku"
+ import { FinishLinkedOwnedReader, LinkedRetainedViewPlan, PlanLinkedRetainedView, ReadLinkedOwnedReader } from "./linked_nullable_reader_c.ku"
+@@ -20,5 +21,5 @@
+ import { ResolveLinkedCursor, FinishLinkedAppendThunk, IsLinkedAppendThunk, LowerLinkedArrayAppend, LowerLinkedLocal, LowerLinkedOwnerRebind, LowerLinkedTypedArrayLocal, ReadLinkedAppendThunk } from "./linked_owner_assignment_c.ku"
+ import { ReadLinkedCatchParts } from "./scalar_result_null.ku"
+-import { CountedScope, CheckLinkedFinallyContext, EnterLinkedCatchBeforeFinally, FinishLinkedFinally, LeaveLinkedProtectedScope, LowerLinkedFailure, LowerLinkedStatementCall, OpenLinkedNamedCatch, ReadLinkedWhileCondition, LinkedCountedBreak, IsLinkedDirectBreak, LowerLinkedDirectBreak, LowerLinkedRetainedPair } from "./linked_statement_c.ku"
++import { CountedScope, CheckLinkedFinallyContext, EnterLinkedCatchBeforeFinally, FinishLinkedFinally, LeaveLinkedProtectedScope, LowerLinkedFailure, OpenLinkedNamedCatch, ReadLinkedWhileCondition, LinkedCountedBreak, IsLinkedDirectBreak, LowerLinkedDirectBreak, LowerLinkedRetainedPair } from "./linked_statement_c.ku"
+ import { ContainsIndex } from "./struct_projection_c.ku"
+
+@@ -368,5 +369,5 @@
+                 }
+             } else if ((statement.kind == "ExprStmt" || statement.kind == "Print") && statement.edge_count == 1) {
+-                next = LowerLinkedStatementCall(project, next, statement)?
++                next = LowerDictionaryStatementCall(project, next, statement)?
+             } else {
+                 RejectLayout("unsupported_linked_statement", "expected a fresh local, guarded statement, counted while or checked call", DeclarationSpan(statement))?

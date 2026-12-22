@@ -1,0 +1,66 @@
+import { Filter, FilterIndices, FindIndex, Any, All, Reduce, TryReduce, Take, Skip, Zip, ZipWith, GroupBy } from "array"
+
+fn even(&x: int): bool { return x % 2 == 0 }
+fn positive(&x: int): bool { return x > 0 }
+fn negative(&x: float): bool { return x < 0.0 }
+fn truth(&x: bool): bool { return x }
+fn add(total: int, &x: int): int { return total + x }
+fn append(text: str, &x: int): str { return text + str(x) }
+fn label(&name: str, &n: int): str { return name + str(n) }
+fn longer(&text: str): bool { return text.len() > 1 }
+fn checked(&x: int): bool {
+    if (x == 99) panic("predicate failed to short circuit")
+    return x > 0
+}
+fn parseAdd(total: int, &text: str): int! {
+    if (text == "unused") panic("continued past error")
+    return ok(total + text.parse_int()?)
+}
+fn parity(&x: int): str {
+    if (x % 2 == 0) return "even"
+    return "odd"
+}
+
+fn main(): null! {
+    numbers = [1, 2, 4, 3, 1]
+    labels = ["甲", "乙乙", "", "Ku", "末"]
+    if (json.encode(Filter(numbers, even))? != "[2,4]") fail "integer filter"
+    if (json.encode(Filter([true, false, true], truth))? != "[true,true]") fail "boolean filter"
+    if (json.encode(Filter([2.5, -1.75], negative))? != "[-1.75]") fail "float filter"
+    if (json.encode(Filter(labels, longer))? != "[\"乙乙\",\"Ku\"]") fail "text filter"
+    if (json.encode(FilterIndices(numbers, even))? != "[1,2]") fail "filter positions"
+    if (!Any([1, 99], checked) || All([0, 99], checked) || FindIndex([1, 99], checked) != 0) fail "short circuit"
+    if (TryReduce(["7", "-9"], 3, parseAdd)? != 1) fail "fallible fold"
+    if (FindIndex(numbers, even) != 1 || FindIndex(labels, longer) != 1) fail "find index"
+    if (!Any(numbers, even) || All(numbers, even) || !All(numbers, positive)) fail "predicate"
+    if (Reduce(numbers, 10, add) != 21) fail "integer fold"
+    if (Reduce(numbers, "", append) != "12431") fail "owned fold"
+    if (json.encode(Take(numbers, 2)?)? != "[1,2]") fail "take"
+    if (json.encode(Skip(labels, 3)?)? != "[\"Ku\",\"末\"]") fail "skip"
+    if (json.encode(Zip([1, 3], [2, 4])?)? != "[[1,2],[3,4]]") fail "integer zip"
+    pairs = Zip(labels, labels)?
+    if (pairs.len() != 5 || pairs[1][0] != "乙乙" || pairs[4][1] != "末") fail "zip"
+    joined = ZipWith(labels, numbers, label)?
+    if (joined[0] != "甲1" || joined[4] != "末1") fail "zip with"
+    groups = GroupBy(numbers, parity)?
+    if (groups.len() != 2 || groups[0].key != "odd" || groups[1].key != "even") fail "group order"
+    if (json.encode(groups[0].indices)? != "[0,3,4]" || json.encode(groups[1].indices)? != "[1,2]") fail "member order"
+    if (numbers[0] != 1 || labels[0] != "甲") fail "input changed"
+
+    empty: [int] = []
+    if (FindIndex(empty, even) != -1 || Any(empty, even) || !All(empty, even)) fail "empty predicate"
+    if (Reduce(empty, 5, add) != 5) fail "empty fold"
+    if (json.encode(GroupBy(empty, parity)?)? != "[]") fail "empty groups"
+    if (json.encode(Zip(empty, empty)?)? != "[]") fail "empty zip"
+    if (json.encode(Take(numbers, 99)?)? != "[1,2,4,3,1]") fail "long take"
+    if (json.encode(Skip(labels, 99)?)? != "[]") fail "long skip"
+    errors = 0
+    try { _x = Take(numbers, -1)? } catch (_e) { errors += 1 }
+    try { _x = Skip(labels, -1)? } catch (_e) { errors += 1 }
+    try { _x = Zip(numbers, empty)? } catch (_e) { errors += 1 }
+    try { _x = ZipWith(labels, empty, label)? } catch (_e) { errors += 1 }
+    try { _x = TryReduce(["3", "bad", "unused"], 0, parseAdd)? } catch (_e) { errors += 1 }
+    if (errors != 5) fail "boundary errors"
+    println("collections ok")
+    return ok(null)
+}

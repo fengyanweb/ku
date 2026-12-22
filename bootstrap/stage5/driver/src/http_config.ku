@@ -1,0 +1,81 @@
+// Resolve a checked standard namespace before calling this module. Inputs
+// are original, zero-based ProductTree nodes, prior to layout synthesis.
+import { Op, TextLiteral } from "./numeric.ku"
+
+fn serverMaximum(&key:str):int! {
+    if (key=="max_connections") return ok(32768)
+    if (key=="max_active_requests") return ok(16384)
+    if (key=="max_pending_requests") return ok(8192)
+    if (key=="max_header_bytes") return ok(65536)
+    if (key=="max_body_bytes") return ok(16777216)
+    if (key=="max_buffer_bytes") return ok(1073741824)
+    if (key=="handler_timeout_ms" || key=="idle_timeout_ms" || key=="read_header_timeout_ms" ||
+        key=="read_body_timeout_ms" || key=="write_timeout_ms") return ok(300000)
+    fail "unknown http config field '"+key.clone()+"'"
+}
+
+fn configScalar(&ops:[Op],value:int,&key:str,ceiling:int):str! {
+    kind=ops[value].kind.clone()
+    if (kind=="Unary" && ops[value].text=="-") fail "http config field '"+key.clone()+"' must be a positive int"
+    if (ops[value].args.len()!=0 || ops[value].body.len()!=0 || ops[value].other.len()!=0)
+        fail "http config expected a literal int or null"
+    // The native config reader uses its default for a present null.
+    if (kind=="Null") return ok("ku_v_null()")
+    if (kind!="Int") fail "http config expected a literal int or null"
+    n=ops[value].value
+    if (n<=0) fail "http config field '"+key.clone()+"' must be a positive int"
+    if (n>ceiling) fail "http config field '"+key.clone()+"' must be at most "+str(ceiling)
+    return ok("ku_v_int(INT64_C("+str(n)+"))")
+}
+
+// Emit one owned insertion. The runtime consumes both operands on success.
+// Its fallible API leaves both and the partial dictionary live on failure.
+fn serverField(&ops:[Op],object:int,index:int):str! {
+    field=ops[object].args[index]
+    if (field<0 || field>=object || ops[field].kind!="ObjectLiteralField" || ops[field].args.len()!=1 ||
+        ops[field].body.len()!=0 || ops[field].other.len()!=0) fail "http config expected a field"
+    key=ops[field].text.clone()
+    ceiling=serverMaximum(key)?
+    // At most eleven distinct names. No extra hash table or key snapshots.
+    for prior in index {
+        if (ops[ops[object].args[prior]].text==key) fail "duplicate http config field '"+key.clone()+"'"
+    }
+    value=ops[field].args[0]
+    if (value<0 || value>=field) fail "http config invalid field value"
+    if (index>0 && value<=ops[object].args[index-1]) fail "http config invalid field order"
+    scalar=configScalar(ops,value,key,ceiling)?
+    return ok("        {\n"+TextLiteral(0,key)?
+        + "            KuString key = ku_string_static(ku_const_0,sizeof(ku_const_0)-1);\n"
+        + "            KuValue value = "+scalar+";\n"
+        + "            if (!ku_object_try_set_owned(config,&key,&value)) {\n"
+        + "                ku_string_drop(&key); ku_value_drop(&value);\n"
+        + "                ku_object_drop(config); ku_object_hard_fail_oom();\n"
+        + "            }\n        }\n")
+}
+
+// Produce only the constructor. No route, listener or process entry here.
+// ku_http_server_new_cfg borrows the map and rechecks every native limit.
+fn HttpServerInit(&ops:[Op],call:int):str! {
+    if (ops.len()>2048 || call<0 || call>=ops.len() || ops[call].kind!="Call" ||
+        ops[call].body.len()!=0 || ops[call].other.len()!=0 ||
+        ops[call].args.len()<1 || ops[call].args.len()>2) fail "http config invalid constructor"
+    field=ops[call].args[0]
+    if (field<0 || field>=call || ops[field].kind!="Field" || ops[field].args.len()!=1 ||
+        ops[field].body.len()!=0 || ops[field].other.len()!=0 ||
+        (ops[field].text!="server" && ops[field].text!="service")) fail "http config expected service constructor"
+    owner=ops[field].args[0]
+    if (owner<0 || owner>=field || ops[owner].kind!="Variable" || ops[owner].args.len()!=0 ||
+        ops[owner].body.len()!=0 || ops[owner].other.len()!=0 || ops[owner].text!="http")
+        fail "http config expected standard http"
+    if (ops[call].args.len()==1) return ok("    KuHttpServer* app = ku_http_server_new();\n")
+    object=ops[call].args[1]
+    if (object<=field || object>=call || ops[object].kind!="ObjectLiteral" ||
+        ops[object].body.len()!=0 || ops[object].other.len()!=0)
+        fail "http route requires default options or a literal config object"
+    code="    KuHttpServer* app;\n    {\n        KuObject* config = NULL;\n"
+        + "        if (!ku_object_try_new(0,&config)) ku_object_hard_fail_oom();\n"
+    for i in ops[object].args.len() {
+        code+=serverField(ops,object,i)?
+    }
+    return ok(code+"        app = ku_http_server_new_cfg(config);\n        ku_object_drop(config);\n    }\n")
+}

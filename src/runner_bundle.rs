@@ -328,7 +328,8 @@ impl RuntimeBundle {
             } else {
                 &root
             };
-            if fs::canonicalize(&profile).ok().as_deref() == Some(actual_profile)
+            if !profile.as_os_str().is_empty()
+                && fs::canonicalize(&profile).ok().as_deref() == Some(actual_profile)
                 && Path::new(env!("KU_BUILD_SOURCE_ROOT"))
                     .join("Cargo.toml")
                     .is_file()
