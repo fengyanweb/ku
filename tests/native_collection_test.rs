@@ -471,6 +471,12 @@ fn AggregateArgument(): int {
     values = values.push(Row { label: "owned" + " string" })
     return values.len()
 }
+fn AggregateEffect(): int {
+    values:[Row] = []
+    piece = "owned" + " string"
+    values = values.push(Row { label: piece.clone() })
+    return values.len()
+}
 fn Captured(): int {
     values = [1]
     observe = () => { return values.len() }
@@ -504,12 +510,20 @@ fn main() {}
         intrinsic_count(&program, "Captured", "__ku_array_push_reuse"),
         1
     );
+    assert_eq!(
+        intrinsic_count(&program, "AggregateArgument", "__ku_array_push_reuse"),
+        1
+    );
+    assert_eq!(
+        intrinsic_count(&program, "AggregateArgument", "array.push"),
+        0
+    );
     for function in [
         "DifferentLocal",
         "SelfReference",
         "CallArgument",
         "CloneArgument",
-        "AggregateArgument",
+        "AggregateEffect",
     ] {
         assert_eq!(
             intrinsic_count(&program, function, "__ku_array_push_reuse"),

@@ -603,11 +603,20 @@ fn task_float_copy_slot_and_result_require_exact_types() {
 
 #[test]
 fn native_task_frame_ir_rejects_types_outside_the_r1_contract() {
+    let mut floats = minimal();
+    floats.functions[0].slots.push(TaskSlot {
+        ty: TaskSlotType::Value {
+            ty: IrType::Array(Box::new(IrType::Float)),
+            borrowed: false,
+        },
+    });
+    accepted(&floats);
+
     for unsupported in [
         IrType::Unknown,
         IrType::Void,
         IrType::Function,
-        IrType::Array(Box::new(IrType::Float)),
+        IrType::Array(Box::new(IrType::Void)),
         IrType::Named("NotAFrameType".into()),
         IrType::Cell(Box::new(IrType::Int)),
         result(result(IrType::Int)),

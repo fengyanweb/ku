@@ -10591,6 +10591,10 @@ fn Dynamic(&req:HttpRequest) {
  box={value:{status:202,headers:{"x-path":req.path.clone(),"ignored":7},body:req.body.clone()}}
  return box["value"]
 }
+fn Checked(&req:HttpRequest) {
+ box={value:{status:201,headers:{},body:req.path.clone()}}
+ return ok(box["value"])
+}
 fn Invalid(&req:HttpRequest) {
  box={value:{status:200,headers:{"x-bad":req.path.clone()},body:17}}
  return box["value"]
@@ -10601,6 +10605,7 @@ fn main():null! {
  app=http.server({handler_timeout_ms:20,max_buffer_bytes:1048576})
  app.post("/view",Borrowed)
  app.post("/dynamic",Dynamic)
+ app.get("/checked",Checked)
  app.get("/invalid",Invalid)
  app.get("/failed",Failed)
  app.get("/slow",Slow)
@@ -10615,7 +10620,7 @@ fn main():null! {
         source,
         &address,
         None,
-        Some(8),
+        Some(9),
         &[],
         true,
     ) else {
@@ -10623,6 +10628,8 @@ fn main():null! {
     };
     let generated = fs::read_to_string(server.c_source()).unwrap();
     assert!(generated.contains("(KuHttpViewInvoke){.response="));
+    assert!(generated.contains("(KuHttpViewInvoke){.value="));
+    assert!(generated.contains("(KuHttpViewInvoke){.result="));
     assert!(generated.contains("(KuHttpViewInvoke){.value_result="));
     // A View callback is never cast to the request-by-value ABI.
     assert!(!generated.contains("(void*)(Reply__thunk)"));
@@ -10630,6 +10637,7 @@ fn main():null! {
     for (method, path, body, status, expected) in [
         ("POST", "/view", "中文🙂", 200, "/view:中文🙂"),
         ("POST", "/dynamic", "dynamic 中文🙂", 202, "dynamic 中文🙂"),
+        ("GET", "/checked", "", 201, "/checked"),
         ("GET", "/invalid", "", 500, "Internal Server Error"),
         ("GET", "/ok", "", 200, "still-alive"),
         ("GET", "/failed", "", 500, "Internal Server Error"),
