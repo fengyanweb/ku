@@ -10,7 +10,7 @@ Use `ku -v` to print the version and `ku --help` for the installed CLI's top-lev
 
 ## Install dependencies
 
-Use `ku i ./vendor/my_lib` to add a local package. Use `ku i --locked --prod` to restore the production lock and `ku i --offline` to restore from verified local files. See the [foreign library guide](/en/docs/guide/foreign-libraries/).
+`ku i` is short for `ku package install`. Use `ku i ./vendor/my_lib` to add a local package. Use `ku i --locked --prod` to restore the production lock and `ku i --offline` to restore from verified local files. See the [foreign library guide](/en/docs/guide/foreign-libraries/).
 
 ## Everyday commands
 

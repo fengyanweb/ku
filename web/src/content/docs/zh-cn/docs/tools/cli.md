@@ -10,7 +10,7 @@ sources: ['src/cli.rs', 'docs/package.md', 'docs/process-execution.md']
 
 ## 安装依赖
 
-使用 `ku i ./vendor/my_lib` 添加项目本地依赖。使用 `ku i --locked --prod` 按锁文件还原生产依赖，`ku i --offline` 从已校验的本地文件还原。外部库适配器见[外库接入指南](/zh-cn/docs/guide/foreign-libraries/)。
+`ku i` 是 `ku package install` 的简写。使用 `ku i ./vendor/my_lib` 添加项目本地依赖。使用 `ku i --locked --prod` 按锁文件还原生产依赖，`ku i --offline` 从已校验的本地文件还原。外部库适配器见[外库接入指南](/zh-cn/docs/guide/foreign-libraries/)。
 
 ## 日常命令
 
