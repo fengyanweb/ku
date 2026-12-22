@@ -5883,9 +5883,15 @@ fn main(): null! {
             assert_status(&response, "HTTP/1.1 200 OK");
             assert!(response.ends_with("ready"));
         }
-        let forbidden = http_response(&address,
-            "POST /__ku/drain HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", Duration::from_secs(3));
-        assert_status(&forbidden, "HTTP/1.1 403 Forbidden");
+        // Receiving Content-Length bytes does not synchronize with the owner's
+        // final job release. Each owner here has accept slots. Rotate once
+        // through all of them on fresh management connections before sampling
+        // the live queues. These requests must never admit business handlers.
+        for _ in 0..count {
+            let forbidden = http_response(&address,
+                "POST /__ku/drain HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", Duration::from_secs(3));
+            assert_status(&forbidden, "HTTP/1.1 403 Forbidden");
+        }
         let metrics = http_response(&address,
             "GET /__ku/metrics HTTP/1.1\r\nHost: localhost\r\nX-Ku-Control-Token: regression-token\r\nConnection: close\r\n\r\n", Duration::from_secs(3));
         assert_status(&metrics, "HTTP/1.1 200 OK");
