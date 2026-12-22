@@ -1,3 +1,5 @@
 /.github/fixtures/native-three-os/fs-relative/src/asset.txt text eol=lf
 # The browser import generator reads CLI source using LF-delimited markers.
 /src/cli.rs text eol=lf
+# Time code generation splits this template at LF-terminated section markers.
+/src/backend/c_time_runtime.c text eol=lf

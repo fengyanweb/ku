@@ -1234,7 +1234,23 @@ fn generate_c_source_with_frames_attempt(
         database_budget::emit(&mut out);
     }
     if program_uses_http_server(program) || frames.is_some() {
+        // This startup-only parser reads the borrowed getenv result immediately.
+        // Keep MS headers' _dupenv_s suggestion local to the resource config.
+        if cfg!(windows) {
+            out.push_str(
+                "#if defined(_MSC_VER) && defined(__clang__)\n\
+                 #pragma clang diagnostic push\n\
+                 #pragma clang diagnostic ignored \"-Wdeprecated-declarations\"\n\
+                 #elif defined(_MSC_VER)\n#pragma warning(push)\n#pragma warning(disable:4996)\n#endif\n",
+            );
+        }
         out.push_str(include_str!("c_runtime_config.c"));
+        if cfg!(windows) {
+            out.push_str(
+                "\n#if defined(_MSC_VER) && defined(__clang__)\n#pragma clang diagnostic pop\n\
+                 #elif defined(_MSC_VER)\n#pragma warning(pop)\n#endif\n",
+            );
+        }
     }
     if program_uses_http_server(program) {
         // Only native route registrations with a structural or checked Value
