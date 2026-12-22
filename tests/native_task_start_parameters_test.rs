@@ -102,7 +102,28 @@ fn move_to_slot_63(function: &mut TaskFunction, from: SlotId) {
                     map(dst);
                     map(src);
                 }
-                TaskOp::ArrayTake { dst, array, index }
+                TaskOp::TextSpan {
+                    dst,
+                    source,
+                    left,
+                    right,
+                    ..
+                } => {
+                    for slot in [dst, source, left, right] {
+                        map(slot);
+                    }
+                }
+                TaskOp::ArrayStore {
+                    array,
+                    index,
+                    value,
+                } => {
+                    map(array);
+                    map(index);
+                    map(value);
+                }
+                TaskOp::ArrayRead { dst, array, index }
+                | TaskOp::ArrayTake { dst, array, index }
                 | TaskOp::ArrayTryGet { dst, array, index } => {
                     map(dst);
                     map(array);
