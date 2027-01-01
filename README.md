@@ -4,6 +4,7 @@
 
 | 轮次 | 报告 | 技术问答 | 综合验收 | 并发验收 | 直接读取 |
 |---|---:|---:|---|---|---|
+| [第二十二轮](round-22/README.md) | 4 | 6 | 25 通过，11 部分通过 | 36 通过 | [Raw](https://raw.githubusercontent.com/fengyanweb/ku/technical-reports/round-22/README.md) |
 | [第二十一轮](round-21/README.md) | 11 | 40 | 24 通过，12 部分通过 | 36 通过 | [Raw](https://raw.githubusercontent.com/fengyanweb/ku/technical-reports/round-21/README.md) |
 | [第二十轮](round-20/README.md) | 10 | 60 | 25 通过，11 部分通过 | 35 通过，1 失败 | [Raw](https://raw.githubusercontent.com/fengyanweb/ku/technical-reports/round-20/README.md) |
 | [第十九轮](round-19/README.md) | 9 | 27 | 25 通过，11 部分通过 | 36 通过 | [Raw](https://raw.githubusercontent.com/fengyanweb/ku/technical-reports/round-19/README.md) |
